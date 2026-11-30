@@ -143,12 +143,19 @@ class Iap2BluetoothClient(
          */
         fun <T> autoCandidates(
             bonded: List<T>,
+            online: (T) -> Boolean,
             gate: (T) -> SdpGate,
         ): List<T> {
             val decisions = bonded.map { it to gate(it) }
             val withService = decisions.filter { it.second == SdpGate.CONNECT }.map { it.first }
-            if (withService.isEmpty()) return bonded
-            return withService + decisions.filter { it.second == SdpGate.CONNECT_DESPITE_SDP }.map { it.first }
+            val candidates =
+                if (withService.isEmpty()) {
+                    bonded
+                } else {
+                    withService + decisions.filter { it.second == SdpGate.CONNECT_DESPITE_SDP }.map { it.first }
+                }
+            // 筛选后优先尝试 ACL 在线设备；同组保持原顺序（2026-11-27 上游）
+            return candidates.sortedByDescending(online)
         }
 
         private fun looksLikeHeadUnit(services: List<UUID>): Boolean =
@@ -331,11 +338,12 @@ class Iap2BluetoothClient(
     private fun reportTargetServices(
         device: BluetoothDevice,
         name: String,
-        diagnosticEpoch: Long,
     ) {
-        val (completed, uuids) = probeServices(device, diagnosticEpoch)
+        // 读缓存不做 SDP 查询：实测 SDP 每次要等满 2.5s 超时，拨号前探测把首连硬生生拖慢
+        // （2026-11-30 报告 5/5 会话超时）。实际 SDP 由 RFCOMM 拨号本身发起。
+        val uuids = cachedUuids(device)
         if (uuids.contains(ACCESSORY_IAP2_UUID)) iap2ServiceCache[device.address] = true
-        log("BT-C: 目标「$name」SDP ${describeServices(uuids, completed)}")
+        log("BT-C: 目标「$name」SDP 缓存：${describeServices(uuids, completed = true)}")
     }
 
     /** 出站探测窗口（车机 ACL 离线且无会话时停止探测，见 [OutboundProbePolicy]）。 */
@@ -522,7 +530,7 @@ class Iap2BluetoothClient(
                 // 其它在线设备）——确认提供 …caff 才进入「断开+连接」流程。选定目标
                 // 的设备不过闸（用户显式指定，保持原路径与时序）。
                 if (targetProvider() != null && targetServicesReported.add(device.address)) {
-                    reportTargetServices(device, name, diagnosticEpoch)
+                    reportTargetServices(device, name)
                 }
                 if (targetProvider() == null && !awaitIap2Service(device, diagnosticEpoch)) {
                     val deviceClass = runCatching { device.bluetoothClass?.deviceClass }.getOrNull()
@@ -653,7 +661,7 @@ class Iap2BluetoothClient(
             }
             return hit
         }
-        return autoCandidates(bonded) { device ->
+        return autoCandidates(bonded, online = { BtAclTracker.observe(it.address)?.connected == true }) { device ->
             val services = cachedUuids(device)
             sdpGateDecision(
                 hasIap2Service = ACCESSORY_IAP2_UUID in services,

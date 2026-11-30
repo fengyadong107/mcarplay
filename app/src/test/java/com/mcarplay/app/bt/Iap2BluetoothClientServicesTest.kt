@@ -102,7 +102,7 @@ class Iap2BluetoothClientServicesTest {
             )
         assertEquals(
             listOf("old-receiver", "passat"),
-            Iap2BluetoothClient.autoCandidates(listOf("headset", "passat", "old-receiver")) { gates.getValue(it) },
+            Iap2BluetoothClient.autoCandidates(listOf("headset", "passat", "old-receiver"), online = { false }) { gates.getValue(it) },
         )
     }
 
@@ -111,6 +111,6 @@ class Iap2BluetoothClientServicesTest {
         // 没有任何设备缓存了 …caff：沿用全部已配对设备，由连接循环里的 SDP 闸门逐台判断
         val bonded = listOf("headset", "passat")
         val gates = mapOf("headset" to Iap2BluetoothClient.SdpGate.SKIP, "passat" to Iap2BluetoothClient.SdpGate.CONNECT_DESPITE_SDP)
-        assertEquals(bonded, Iap2BluetoothClient.autoCandidates(bonded) { gates.getValue(it) })
+        assertEquals(bonded, Iap2BluetoothClient.autoCandidates(bonded, online = { false }) { gates.getValue(it) })
     }
 }

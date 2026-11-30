@@ -20,7 +20,7 @@ enum class InternetNetwork(
  * already-established session, hence "next connection".
  */
 object InternetNetworkPrefs {
-    val DEFAULT = InternetNetwork.CAR
+    val DEFAULT = InternetNetwork.PHONE
 
     private const val PREFS_NAME = "settings"
     private const val KEY_NETWORK = "internet_network"
