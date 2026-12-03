@@ -598,10 +598,7 @@ class Iap2BluetoothClient(
                     }
                 }
                 // 出站 RFCOMM 尝试本身可能拉起又拆掉 ACL：同样标记为自己引起（connect() 可阻塞数十秒）
-                val socket =
-                    BtSessionGate.dial(
-                        device.address,
-                    ) { selfLinkChange { tryConnect(device, name, myGeneration, diagnosticEpoch) } }
+                val socket = selfLinkChange { tryConnect(device, name, myGeneration, diagnosticEpoch) }
                 if (socket != null) {
                     log("BT-C: ✓ 已连入 $name 的无线 iAP2 服务（RFCOMM 建立）")
                     Iap2ReceiverMemory.remember(context, device.address)
@@ -854,27 +851,7 @@ object BtSessionGate {
     @Volatile
     var sessionActive: Boolean = false
 
-    /** 正在出站拨号的车机地址：同一地址的回连直接拒收（换车机照收），避免两条 RFCOMM 互踩。 */
-    @Volatile
-    private var dialingAddress: String? = null
-
-    /** 同一车机已在拨号时返回 false，调用方应拒收这条回连（2026-11-23 上游）。 */
-    fun admitInbound(address: String?): Boolean {
-        val dialing = dialingAddress ?: return true
-        return !dialing.equals(address, ignoreCase = true)
-    }
-
-    /** 包住一次出站拨号；拨号期间 [admitInbound] 对同一地址返回 false。 */
-    fun <T> dial(
-        address: String,
-        connect: () -> T?,
-    ): T? {
-        if (inboundActive || sessionActive) return null
-        dialingAddress = address
-        try {
-            return connect()
-        } finally {
-            dialingAddress = null
-        }
-    }
+    // 不在拨号期间拒收回连（上游 8217081 曾这样做，2026-12-03 已回退）：瑞虎 8Plus 的车机
+    // 从不接受手机主动连入（RFCOMM 建链后约 0.5s 关闭），回连是唯一可用路径；它的回连恰好
+    // 与我们的拨号并发到达（2026-12-03 07:40:11 实测差 3ms），拒收直接导致整轮连不上。
 }
