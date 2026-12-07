@@ -774,8 +774,21 @@ class AirPlayClient(
         socket: Socket,
         cipher: ControlCipher?,
     ) {
-        eventCommandSocket = socket
-        eventCommandCipher = cipher
+        synchronized(eventCommandLock) {
+            eventCommandSocket = socket
+            eventCommandCipher = cipher
+        }
+    }
+
+    /** 事件读线程退出（含解密异常）后注销并关闭通道：否则命令继续写死 socket，触摸/媒体键静默失效。 */
+    private fun unregisterEventCommandChannel(socket: Socket) {
+        synchronized(eventCommandLock) {
+            if (eventCommandSocket === socket) {
+                eventCommandSocket = null
+                eventCommandCipher = null
+            }
+        }
+        runCatching { socket.close() }
     }
 
     /** 在事件通道上发 POST /command（通道加密时加密）。通道未就绪时返回 false。 */
@@ -824,6 +837,7 @@ class AirPlayClient(
         val cipher = eventCommandCipher
         try {
             synchronized(eventCommandLock) {
+                if (eventCommandSocket !== socket) return
                 val head =
                     "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n" +
                         (cseq?.let { "CSeq: $it\r\n" } ?: "") + "\r\n"
@@ -833,7 +847,7 @@ class AirPlayClient(
                     flush()
                 }
             }
-        } catch (_: IOException) {
+        } catch (_: Exception) {
         }
     }
 
@@ -2054,7 +2068,6 @@ class AirPlayClient(
                 "mainBuffered",
                 "altScreen",
                 "enhancedSiri",
-                "hevc",
                 "sessionManagement",
                 "logTransfer",
                 "iAPChannel",
@@ -2853,9 +2866,10 @@ class AirPlayClient(
                             }
                         }
                     }
-                } catch (error: IOException) {
-                    log("EVENT: 读取结束 - ${error.message}")
+                } catch (error: Exception) {
+                    log("EVENT: 读取结束 - ${error.javaClass.simpleName}: ${error.message}")
                 } finally {
+                    unregisterEventCommandChannel(socket)
                     log(
                         "EVENT: 本轮车机命令统计 " +
                             eventCommandCounts.entries
@@ -3202,9 +3216,10 @@ class AirPlayClient(
                 if (count < 0) break
                 val encryption = cipher
                 if (encryption != null && !encryptedMode) {
-                    // 切换点：清掉明文侧残留，之后一律走帧解密
+                    // 切换点：清掉明文侧残留，之后一律走帧解密（残留是明文，混进密文流会错帧）
                     encryptedMode = true
                     cipherPending = ByteArray(0)
+                    buffer = ByteArray(0)
                 }
                 val data =
                     if (encryption == null) {
