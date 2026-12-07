@@ -1462,7 +1462,15 @@ object SessionController {
                 Triple(client, secret, currentAudioHost)
             }
         appendLog("MODE: 会话进行中，动态补启音频通道…")
-        startAudioAndRecord(context, ready.first, ready.second, ready.third, "AUDIO: 动态加入音频流——检查会话激活")
+        val started =
+            startAudioAndRecord(context, ready.first, ready.second, ready.third, "AUDIO: 动态加入音频流——检查会话激活")
+        if (!started) return
+        // 会话中才开声音时补做自动起播（上游 19895fb）：连接入口的自动播放只覆盖连接时已开声。
+        // 开关关闭必须提前返回——armAutoPlayBehavior 在关闭时会重新布防抑制，误调会改变现有行为。
+        val carLife = currentCarLifeSession ?: return
+        if (!MediaPrefs.autoPlayOnConnect(context)) return
+        appendLog("AUTO-PLAY: 中途开启声音——等待音频桥就绪后补做自动起播")
+        armAutoPlayBehavior(carLife)
     }
 
     /** 启动音频并在成功后补 RECORD；连接、动态补启和仲裁重试三条入口共用。 */
