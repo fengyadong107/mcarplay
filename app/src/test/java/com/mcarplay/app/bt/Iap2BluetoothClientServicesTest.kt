@@ -107,6 +107,16 @@ class Iap2BluetoothClientServicesTest {
     }
 
     @Test
+    fun handshakeDropsBackOffAfterTen() {
+        assertEquals(3_000L, Iap2BluetoothClient.handshakeDropDelayMillis(0))
+        assertEquals(3_000L, Iap2BluetoothClient.handshakeDropDelayMillis(Iap2BluetoothClient.HANDSHAKE_DROP_BACKOFF_AFTER - 1))
+        assertEquals(
+            Iap2BluetoothClient.HANDSHAKE_DROP_BACKOFF_DELAY_MILLIS,
+            Iap2BluetoothClient.handshakeDropDelayMillis(Iap2BluetoothClient.HANDSHAKE_DROP_BACKOFF_AFTER),
+        )
+    }
+
+    @Test
     fun withoutCachedIap2EveryBondedDeviceStaysCandidate() {
         // 没有任何设备缓存了 …caff：沿用全部已配对设备，由连接循环里的 SDP 闸门逐台判断
         val bonded = listOf("headset", "passat")

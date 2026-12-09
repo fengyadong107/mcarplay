@@ -17,6 +17,7 @@ import com.mcarplay.app.transport.Iap2LinkChannel
 import com.mcarplay.app.transport.StreamDuplexStream
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -76,6 +77,16 @@ class Iap2BluetoothClient(
         private const val SESSION_TIMEOUT_MILLIS = 90_000L
         private const val RETRY_DELAY_MILLIS = 3_000L
         private const val FAILURE_LOG_THROTTLE_MILLIS = 15_000L
+
+        /** 连续这么多次「RFCOMM 建链后协商期被车机关闭」后，提示用户去车机点选本机。 */
+        const val HANDSHAKE_DROP_HINT_AFTER = 5
+
+        /** 连续这么多次之后拨号间隔退避：车机迟迟不回连时不再每 3 秒空拨（2026-12-09 实测 25 分钟 145 次）。 */
+        const val HANDSHAKE_DROP_BACKOFF_AFTER = 10
+        const val HANDSHAKE_DROP_BACKOFF_DELAY_MILLIS = 20_000L
+
+        fun handshakeDropDelayMillis(consecutiveDrops: Int): Long =
+            if (consecutiveDrops >= HANDSHAKE_DROP_BACKOFF_AFTER) HANDSHAKE_DROP_BACKOFF_DELAY_MILLIS else RETRY_DELAY_MILLIS
 
         /** 「蓝牙已连接→已断开」日志节流（车机可能反复自动重连，避免刷屏）。 */
         private const val PROFILE_LOG_THROTTLE_MILLIS = 15_000L
@@ -482,6 +493,9 @@ class Iap2BluetoothClient(
             } ?: return
         var lastFailureLogAt = 0L
         val profileTrials = HashSet<String>()
+        // 连续「建链成功但协商期被车机关闭、且车机未回连」的次数；有入站会话或端点交付即清零
+        var handshakeDrops = 0
+        var connectedName = ""
         while (running && generation.get() == myGeneration) {
             // 静默降噪（2026-10-10 用户实测后启用）——会话期间完全静默，不产生任何连接尝试/日志：
             //  - inboundActive：接收端正在连我们（两条 RFCOMM 会互相踩；Audi 实测双会话混乱）
@@ -489,6 +503,7 @@ class Iap2BluetoothClient(
             //    典型场景：连着 Redmi/DiPlay 时不再无脑探测车机 Audi（消除日志噪音与蓝牙churn）；
             //    会话结束（任一端 BT 会话终结 / 手动断开）时自动恢复。
             if (BtSessionGate.inboundActive || BtSessionGate.sessionActive) {
+                handshakeDrops = 0
                 sleepQuietly(2_000)
                 continue
             }
@@ -603,6 +618,7 @@ class Iap2BluetoothClient(
                     log("BT-C: ✓ 已连入 $name 的无线 iAP2 服务（RFCOMM 建立）")
                     Iap2ReceiverMemory.remember(context, device.address)
                     connected = socket
+                    connectedName = name
                     break
                 } else {
                     val now = android.os.SystemClock.uptimeMillis()
@@ -623,7 +639,19 @@ class Iap2BluetoothClient(
                 return
             }
             runSession(connected)
-            sleepQuietly(RETRY_DELAY_MILLIS)
+            if (endpointDelivered.getAndSet(false)) {
+                handshakeDrops = 0
+            } else {
+                handshakeDrops++
+                if (handshakeDrops == HANDSHAKE_DROP_HINT_AFTER) {
+                    log(
+                        "BT-C: 「$connectedName」连续 $HANDSHAKE_DROP_HINT_AFTER 次建链后被车机关闭且车机未回连" +
+                            "——请在车机蓝牙/CarPlay 设备列表中点选本机，或重启车机蓝牙",
+                    )
+                    onAwaitingReceiverTap(connectedName)
+                }
+            }
+            sleepQuietly(handshakeDropDelayMillis(handshakeDrops))
         }
         log("BT-C: 客户端已停止")
     }
@@ -757,6 +785,9 @@ class Iap2BluetoothClient(
         onAwaitingReceiverTap(name)
     }
 
+    /** 本轮出站会话是否交付过端点；runSession 返回后由拨号循环读取并清零。 */
+    private val endpointDelivered = AtomicBoolean(false)
+
     private fun runSession(socket: BluetoothSocket) {
         val stream =
             StreamDuplexStream(socket.inputStream, socket.outputStream) {
@@ -769,7 +800,10 @@ class Iap2BluetoothClient(
                 context,
                 SESSION_TIMEOUT_MILLIS,
                 log,
-                onEndpoint,
+                { endpoint ->
+                    endpointDelivered.set(true)
+                    onEndpoint(endpoint)
+                },
                 onWifiCredentials,
                 onEndpointUpdate,
                 onLinkClosed,
