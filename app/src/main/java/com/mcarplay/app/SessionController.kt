@@ -283,6 +283,9 @@ object SessionController {
     /** 等待 CarWith MEDIA 通道 INIT 的上限：硬按键在此前会被静默拒绝（实测 37 s 才 INIT）。 */
     private const val AUTO_PLAY_MEDIA_READY_TIMEOUT_MS = 60_000L
 
+    /** 车机不交主屏（视频被门控暂停）超过这么久就提示用户去车机点 CarPlay 图标。 */
+    private const val SCREEN_WITHHELD_HINT_MS = 10_000L
+
     /**
      * 「上车自动播放音乐」关闭时，在 CarWith 连接后的一小段窗口内抑制自动播放：
      *  - 前 [AutoPlaySuppressor.KEY_WINDOW_MILLIS] 内丢弃车机的播放键；
@@ -780,6 +783,38 @@ object SessionController {
     /** 挂屏 UI 钩子：重要连接提示（WiFi 未开启/热点加入限制等）弹给用户看。 */
     @Volatile
     var uiHintSink: ((String) -> Unit)? = null
+
+    private val screenWithheldHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var screenWithheldRunnable: Runnable? = null
+    private var screenWithheldHintShown = false
+
+    /**
+     * 车机迟迟不交主屏（视频被门控暂停、车机仍停在原车界面）时提示用户；归还主屏即取消。
+     * 2026-12-10 实测：车机 1 分 46 秒不交主屏，手机侧无任何提示，用户只能干等。
+     */
+    private fun armScreenWithheldHint(
+        client: AirPlayClient,
+        suspended: Boolean,
+    ) {
+        screenWithheldRunnable?.let { screenWithheldHandler.removeCallbacks(it) }
+        screenWithheldRunnable = null
+        if (!suspended) {
+            if (screenWithheldHintShown) phaseHint = null
+            screenWithheldHintShown = false
+            return
+        }
+        val runnable =
+            Runnable {
+                screenWithheldRunnable = null
+                if (currentClient !== client || client.modes.phoneOwnsScreen) return@Runnable
+                appendLog("SCREEN: 车机 ${SCREEN_WITHHELD_HINT_MS / 1000}s 未交出主屏——提示用户去车机点 CarPlay 图标")
+                phaseHint = t(R.string.sc_screen_withheld)
+                uiHintSink?.invoke(t(R.string.sc_screen_withheld))
+                screenWithheldHintShown = true
+            }
+        screenWithheldRunnable = runnable
+        screenWithheldHandler.postDelayed(runnable, SCREEN_WITHHELD_HINT_MS)
+    }
 
     /** 弹窗规格（加入热点确认等两按钮询问）。 */
     data class DialogSpec(
@@ -4128,6 +4163,7 @@ object SessionController {
                                                 phoneOwnsScreen = { client.modes.phoneOwnsScreen },
                                                 onScreenOutputSuspended = { suspended ->
                                                     ConnectionDiagnostics.timeline.screenOutput(diagnosticAttempt, suspended)
+                                                    armScreenWithheldHint(client, suspended)
                                                 },
                                                 onExternalFrameSent = { bytes ->
                                                     ConnectionDiagnostics.timeline.media(diagnosticAttempt, true, bytes)

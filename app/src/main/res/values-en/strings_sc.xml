@@ -7,6 +7,7 @@
     <string name="sc_bt_ready">Bluetooth ready, waiting for the head unit to connect back…</string>
     <string name="sc_tap_phone_on_receiver">Waiting for \"%1$s\" to connect back; select this phone on the head unit…</string>
     <string name="sc_tap_phone_on_receiver_hint">\"%1$s\" does not accept connections from the phone; select this phone in the head unit\'s Bluetooth or CarPlay device list</string>
+    <string name="sc_screen_withheld">The head unit has not switched to CarPlay; tap the CarPlay icon on the head unit</string>
     <string name="sc_got_credentials">Got the car hotspot credentials, binding Wi-Fi…</string>
     <string name="sc_bind_failed">Joined the car hotspot but could not bind the network; reconnect</string>
     <string name="sc_silent_join">Joining car hotspot %1$s in the background…</string>
