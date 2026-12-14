@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -46,14 +47,68 @@ class OverflowKeyFrameRecoveryTest {
     }
 
     @Test
+    fun retryIsBoundedToOnePerUnresolvedOverflowAndEndsAtNewIdr() {
+        val requests = AtomicInteger()
+        val recovery = recovery(request = { true }, onRequest = { requests.incrementAndGet() })
+        recovery.start()
+        try {
+            assertFalse(recovery.retryWhileWaiting(1_000))
+            assertTrue(recovery.signal(1_000))
+            awaitCondition { requests.get() == 1 }
+            assertFalse(recovery.retryWhileWaiting(1_999))
+            assertTrue(recovery.retryWhileWaiting(2_000))
+            awaitCondition { requests.get() == 2 }
+            assertFalse(recovery.retryWhileWaiting(3_000))
+            assertEquals(2_200L, recovery.recovered(3_200))
+            assertFalse(recovery.retryWhileWaiting(4_200))
+            assertTrue(recovery.signal(4_300))
+            awaitCondition { requests.get() == 3 }
+            assertEquals(500L, recovery.recovered(4_800))
+            assertFalse(recovery.retryWhileWaiting(6_000))
+        } finally {
+            recovery.stop()
+        }
+        assertFalse(recovery.retryWhileWaiting(8_000))
+    }
+
+    @Test
+    fun blockedCommandCannotQueueAnImmediateSecondRequest() {
+        val time =
+            java.util.concurrent.atomic
+                .AtomicLong(0L)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val completed = CountDownLatch(1)
+        val recovery =
+            recovery(
+                request = {
+                    entered.countDown()
+                    release.await(2, TimeUnit.SECONDS)
+                },
+                now = time::get,
+                onRequest = { completed.countDown() },
+            )
+        recovery.start()
+        try {
+            assertTrue(recovery.signal())
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            time.set(1_400)
+            assertFalse(recovery.retryWhileWaiting())
+            release.countDown()
+            assertTrue(completed.await(2, TimeUnit.SECONDS))
+            assertFalse(recovery.retryWhileWaiting(2_399))
+            assertTrue(recovery.retryWhileWaiting(2_400))
+        } finally {
+            release.countDown()
+            recovery.stop()
+        }
+    }
+
+    @Test
     fun repeatedOverflowWithinTheWindowIsThrottled() {
         var now = 0L
         val requests = AtomicInteger()
-        val recovery =
-            recovery(request = {
-                requests.incrementAndGet()
-                true
-            }, now = { now })
+        val recovery = recovery(request = { true }, now = { now }, onRequest = { requests.incrementAndGet() })
         recovery.start()
         try {
             assertTrue(recovery.signal())

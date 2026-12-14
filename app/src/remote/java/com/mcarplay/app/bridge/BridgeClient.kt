@@ -343,10 +343,10 @@ object BridgeClient {
                 val maxKB = msg.optInt("maxKB", 512).coerceIn(16, 4096)
                 Bg.run("bridge-log-file") {
                     val ctx = appContext ?: return@run
-                    val raw =
+                    val result =
                         com.mcarplay.app.util.DebugFileLog
                             .readTail(ctx, maxKB * 1024)
-                            ?: ByteArray(0)
+                    val raw = result ?: ByteArray(0)
                     val gz =
                         java.io.ByteArrayOutputStream().use { bos ->
                             java.util.zip
@@ -361,8 +361,13 @@ object BridgeClient {
                             .put("rawSize", raw.size)
                             .put("truncated", raw.size >= maxKB * 1024)
                             .put("gzB64", android.util.Base64.encodeToString(gz, android.util.Base64.NO_WRAP))
+                    if (result == null) payload.put("error", "LOG_READ_FAILED")
                     send(payload)
-                    debugLog("文件日志已回传（原始 ${raw.size / 1024}KB → gzip ${gz.size / 1024}KB）")
+                    if (result == null) {
+                        debugLog("文件日志读取失败或超时")
+                    } else {
+                        debugLog("文件日志已回传（原始 ${raw.size / 1024}KB → gzip ${gz.size / 1024}KB）")
+                    }
                 }
             }
         }

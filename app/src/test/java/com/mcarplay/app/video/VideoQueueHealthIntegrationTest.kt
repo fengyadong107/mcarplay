@@ -160,6 +160,55 @@ class VideoQueueHealthIntegrationTest {
     }
 
     @Test
+    fun blockedDrainChecksCurrentScreenOwnershipBeforeRetryingSourceIdr() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val clock = AtomicLong(1_000L)
+            val logs = CopyOnWriteArrayList<String>()
+            val requests = AtomicInteger()
+            val owns = AtomicBoolean(true)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val sender =
+                sender(
+                    receiver,
+                    clock,
+                    logs,
+                    onKeyFrame = { requests.incrementAndGet() },
+                    phoneOwnsScreen = {
+                        if (Thread.currentThread().name == DRAIN_THREAD) {
+                            entered.countDown()
+                            release.await(10, TimeUnit.SECONDS)
+                        }
+                        owns.get()
+                    },
+                )
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use {
+                    assertTrue(sender.submitExternalFrame(keyFrame(1)))
+                    assertTrue(entered.await(2, TimeUnit.SECONDS))
+                    owns.set(false)
+                    fillToOverflow(sender)
+                    assertTrue(awaitLog(logs, "补要源 IDR submitted=false"))
+                    assertEquals(0, requests.get())
+                    clock.addAndGet(1_000)
+                    sender.onWaitingForSourceIdr()
+                    owns.set(true)
+                    sender.onWaitingForSourceIdr()
+                    assertTrue(awaitLog(logs, "补要源 IDR submitted=true"))
+                    assertEquals(1, requests.get())
+                    clock.addAndGet(377)
+                    assertTrue(sender.submitExternalFrame(keyFrame(42)))
+                    assertTrue(awaitLog(logs, "waitMs=1377 evicted=16"))
+                }
+            } finally {
+                release.countDown()
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
     fun aMainScreenPauseKeepsBothTheWatchdogAndTheOverflowWorkerQuiet() {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
             val clock = AtomicLong(1_000)

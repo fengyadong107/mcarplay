@@ -16,6 +16,16 @@ class SpsLevelPatchTest {
     private fun spsOf(level: Int) = byteArrayOf(0x67, 0x64, 0x00, level.toByte(), 0x11, 0x22)
 
     @Test
+    fun packingUsesBigEndianLengthsAndPatchesOnlyTheOutputSps() {
+        val sps = spsOf(31)
+        val slice = ByteArray(65_537) { 0x65 }
+        val expected = byteArrayOf(0, 0, 0, 6) + spsOf(40) + byteArrayOf(0, 1, 0, 1) + slice
+        assertTrue(expected.contentEquals(packLengthPrefixed(listOf(sps, slice))))
+        assertTrue(sps.contentEquals(spsOf(31)))
+        assertTrue(packLengthPrefixed(emptyList()).isEmpty())
+    }
+
+    @Test
     fun levelBelow40IsRaised() {
         // 3.1(31) 与 3.2(32) 都应补到 40
         for (level in listOf(31, 32)) {

@@ -160,12 +160,12 @@ internal class CarWithTranscoder(
     /**
      * 上游队列丢了帧（[VideoSender] 的透传队列满）：之后的 P 帧参考已缺，等 IDR。
      *
-     * 由投喂线程（[submit] 的调用线程）在执行下一次投喂前调用，与内部丢帧同一条路径，
-     * 因此不需要额外同步。空实现时行为不变。
+     * 上游已异步补要 IDR，只标记断流。若随标记到达的是 IDR，直接接入；
+     * 若仍是 P 帧，由 [submit] 的等待分支按已有间隔补要。
      */
     internal fun notifyDiscontinuity() {
         if (!running.get()) return
-        dropped()
+        resync.discontinuity()
     }
 
     private fun requestSourceKeyFrameIfDue() {

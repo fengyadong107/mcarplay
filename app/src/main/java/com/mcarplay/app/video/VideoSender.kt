@@ -12,6 +12,7 @@ import com.mcarplay.app.net.TcpLiveness
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -245,14 +246,16 @@ class VideoSender(
         OverflowKeyFrameRecovery(
             request = {
                 // 会话已停止/在拆：后台线程不得再向 CarWith 发命令。
-                if (stopped.get() || quiescing.get() || !running.get()) {
+                if (stopped.get() || quiescing.get() || !running.get() || !ownsMainScreen()) {
                     false
                 } else {
-                    requestKeyFrame(fromReceiver = false)
+                    // 这里断的是源参考链。即使已经转码，也要向 CarWith 索取解码输入。
+                    externalVideoSource?.requestKeyFrame() == true
                 }
             },
             // 与屏幕门控/统计共用同一个单调时钟（SystemClock.uptimeMillis）。
             nowMillis = uptimeMs,
+            onRequest = { log("VIDEO: 透传队满补要源 IDR submitted=$it") },
             log = log,
         )
 
@@ -307,15 +310,19 @@ class VideoSender(
 
     /** 转码路径：门控已确认暂停时不再解码/编码；读取失败按暂停处理，与 [admitScreenFrame] 一致。 */
     private fun screenFeedPaused(): Boolean {
-        val owns =
-            try {
-                phoneOwnsScreen()
-            } catch (_: Exception) {
-                false
-            }
-        if (owns) return false
+        if (ownsMainScreen()) return false
         return synchronized(screenOutputGate) { screenOutputGate.isSuspended }
     }
+
+    private fun ownsMainScreen(): Boolean =
+        try {
+            phoneOwnsScreen()
+        } catch (error: Exception) {
+            if (screenOwnershipErrorLogged.compareAndSet(false, true)) {
+                log("VIDEO: 主屏归属读取失败，按车机持有处理（暂停发帧）- ${error.message}")
+            }
+            false
+        }
 
     /**
      * 视频输出停滞看门狗（issue #72 任务 C）。
@@ -911,15 +918,7 @@ class VideoSender(
     ): Boolean {
         // 读取失败时按“车机持有”暂停：宁可晚一帧恢复，也不要把画面继续推给正在显示
         // 原车界面/倒车影像的车机（失败方向必须保守）。
-        val ownsScreen =
-            try {
-                phoneOwnsScreen()
-            } catch (error: Exception) {
-                if (screenOwnershipErrorLogged.compareAndSet(false, true)) {
-                    log("VIDEO: 主屏归属读取失败，按车机持有处理（暂停发帧）- ${error.message}")
-                }
-                false
-            }
+        val ownsScreen = ownsMainScreen()
         val decision =
             synchronized(screenOutputGate) {
                 screenOutputGate.admit(ownsScreen, keyFrame, uptimeMs())
@@ -1010,7 +1009,11 @@ class VideoSender(
         if (externalVideoSource == null || !running.get() || quiescing.get()) {
             false
         } else {
-            val offer = externalQueue.offer(frame)
+            val now = uptimeMs()
+            val offer = externalQueue.offer(frame, now)
+            if (frame.keyFrame) {
+                overflowKeyFrameRecovery.recovered(now)?.let { log("VIDEO: 队满后新 IDR 已入队 waitMs=$it evicted=${offer.evicted}") }
+            }
             when (offer.outcome) {
                 PassthroughFrameQueue.Outcome.ACCEPTED -> true
 
@@ -1018,7 +1021,7 @@ class VideoSender(
                     val replacements = queueReplacements.incrementAndGet()
                     if (replacements <= 3 || replacements % 50 == 0L) {
                         log(
-                            "VIDEO: 透传队列已满（深度 ${offer.depth}/${PassthroughFrameQueue.DEFAULT_CAPACITY}），" +
+                            "VIDEO: 透传队列换入恢复帧（深度 ${offer.depth}/${PassthroughFrameQueue.DEFAULT_CAPACITY}），" +
                                 "丢弃已排队旧帧 ${offer.evicted} 帧以换入新 IDR（旧 IDR 不再作为恢复点），" +
                                 "累计 $replacements 次",
                         )
@@ -1041,15 +1044,15 @@ class VideoSender(
                                 "最近写入=${streamStats.lastWriteMillis()}ms），累计 $drops 次（随后等下一个 IDR）",
                         )
                     }
-                    requestOverflowKeyFrame()
+                    overflowKeyFrameRecovery.signal(now)
                     false
                 }
             }
         }
 
-    /** 队满后的补要关键帧：限流在 [OverflowKeyFrameRecovery] 内，真正的请求走它的后台线程。 */
-    private fun requestOverflowKeyFrame() {
-        overflowKeyFrameRecovery.signal()
+    /** 等待期间只在上游仍出帧时触发，避免断流、暂停或退出后定时重试。 */
+    internal fun onWaitingForSourceIdr() {
+        if (running.get() && !quiescing.get() && ownsMainScreen()) overflowKeyFrameRecovery.retryWhileWaiting()
     }
 
     /** Align the CarPlay canvas to the SPS dimensions from CarWith. */
@@ -1157,8 +1160,11 @@ class VideoSender(
                     continue
                 }
                 val frame = entry.frame
-                var nalUnits = splitAnnexB(frame.data)
-                if (nalUnits.isEmpty()) continue
+                val dequeuedAt = uptimeMs()
+                if (frame.data.isEmpty()) continue
+                // 恢复用的 IDR 先校验。车机持屏期间占绝大多数的 P 帧无须拆 NAL。
+                val idr = if (frame.keyFrame) splitAnnexB(frame.data) else null
+                if (idr != null && idr.isEmpty()) continue
                 markSourceInput()
                 // 透传路径不消费断流标记：它已经随这一帧取出并就此消失，不会残留到
                 // 之后的转码切换（透传丢帧的恢复由调用方 reset 入流门控完成）。
@@ -1166,6 +1172,8 @@ class VideoSender(
                     maybeSendKeepAlive(output)
                     continue
                 }
+                var nalUnits = idr ?: splitAnnexB(frame.data)
+                if (nalUnits.isEmpty()) continue
                 if (frame.keyFrame && reprimePending.compareAndSet(true, false)) {
                     val inlined = withParameterSets(nalUnits, frame.sps, frame.pps)
                     log(
@@ -1188,10 +1196,22 @@ class VideoSender(
                 }
                 if (!configSent) continue
                 val packed = packLengthPrefixed(nalUnits)
-                val writeStart = android.os.SystemClock.uptimeMillis()
-                if (!sendPlainFrame(packed, frame.keyFrame, output)) continue
-                val now = android.os.SystemClock.uptimeMillis()
-                streamStats.onFrameSent(nalUnits, frame.keyFrame, now, packed.size, now - writeStart, externalQueue.depth)
+                val writeStart = uptimeMs()
+                if (!sendPlainFrame(packed, output, writeStart)) continue
+                val now = uptimeMs()
+                val sent = framesSent
+                streamStats.onFrameSent(
+                    nalUnits,
+                    frame.keyFrame,
+                    now,
+                    packed.size,
+                    now - writeStart,
+                    externalQueue.depth,
+                    queueMillis = dequeuedAt - entry.queuedAtMs,
+                )
+                if (frame.keyFrame || sent <= 3 || sent % 150 == 0L) {
+                    log("VIDEO: CarWith 帧 #$sent ${packed.size}B${if (frame.keyFrame) " (key)" else ""} 已发送")
+                }
                 if (framesSent == STREAM_STATS_EARLY_FRAMES) {
                     lastStreamStatsLogAt = now
                     log("VIDEO: 透传码流统计（前 $framesSent 帧）${streamStats.summary()}")
@@ -1208,19 +1228,6 @@ class VideoSender(
             stop()
             if (endedNotified.compareAndSet(false, true)) runCatching { onEnded?.invoke() }
         }
-    }
-
-    private fun packLengthPrefixed(nalUnits: List<ByteArray>): ByteArray {
-        val out = ByteArrayOutputStream()
-        for (nal in nalUnits) {
-            val value = if (nal.isNotEmpty() && (nal[0].toInt() and 0x1F) == 7) patchSpsLevel(nal) else nal
-            out.write((value.size ushr 24) and 0xFF)
-            out.write((value.size ushr 16) and 0xFF)
-            out.write((value.size ushr 8) and 0xFF)
-            out.write(value.size and 0xFF)
-            out.write(value)
-        }
-        return out.toByteArray()
     }
 
     private fun buildAvcC(
@@ -1273,12 +1280,16 @@ class VideoSender(
     /** 返回是否已发出（已切换转码时丢弃）。 */
     private fun sendPlainFrame(
         plain: ByteArray,
-        keyFrame: Boolean,
         output: java.io.OutputStream,
-    ): Boolean =
+        startedAt: Long,
+    ): Boolean {
+        val acquiredAt: Long
+        val writeAt: Long
+        val writtenAt: Long
         synchronized(writeLock) {
             // 已切换转码：透传线程在切换前取到的旧格式帧不得跨配置发出
-            if (transcoder != null || quiescing.get()) return@synchronized false
+            if (transcoder != null || quiescing.get()) return false
+            acquiredAt = uptimeMs()
             val header =
                 buildHeader(
                     OP_FRAME,
@@ -1299,20 +1310,21 @@ class VideoSender(
             // 写入开始前取快照：写入期间或之后到达的源输入/编码器输出都会大于它
             val sourceSeqBeforeWrite = sourceInputSeq.get()
             val encoderSeqBeforeWrite = encoderOutputSeq.get()
+            writeAt = uptimeMs()
             trackedWrite {
                 output.write(header)
                 output.write(sealed)
                 output.flush()
             }
+            writtenAt = uptimeMs()
             markVideoWriteSucceeded(sourceSeqBeforeWrite, encoderSeqBeforeWrite)
             framesSent++
             framesSinceKeepAlive++
             bytesSinceKeepAlive += plain.size.toLong()
-            if (keyFrame || framesSent <= 3 || framesSent % 150 == 0L) {
-                log("VIDEO: CarWith 帧 #$framesSent ${plain.size}B${if (keyFrame) " (key)" else ""} 已发送")
-            }
-            true
         }
+        streamStats.onTransportTiming(acquiredAt - startedAt, writeAt - acquiredAt, writtenAt - writeAt)
+        return true
+    }
 
     private fun drainEncoder() {
         val codec = encoder ?: return
@@ -1495,17 +1507,7 @@ class VideoSender(
 
             // 关键帧内嵌的 SPS 同步打 level 补丁：车机会用帧内 SPS 更新解码器参数，
             // 只改 csd 不改帧内 SPS 的话，收到第一个关键帧就又变回低 level 了
-            val packed = ByteArrayOutputStream(size)
-            for (nal in nalUnits) {
-                val out =
-                    if (nal.isNotEmpty() && (nal[0].toInt() and 0x1F) == 7) patchSpsLevel(nal) else nal
-                packed.write((out.size ushr 24) and 0xFF)
-                packed.write((out.size ushr 16) and 0xFF)
-                packed.write((out.size ushr 8) and 0xFF)
-                packed.write(out.size and 0xFF)
-                packed.write(out)
-            }
-            val plain = packed.toByteArray()
+            val plain = packLengthPrefixed(nalUnits)
 
             // 加密方式按会话的 et 选择（catplay ScreenFrameCodec）：
             //  - ChaCha：header 作 AAD，body 长度含 16B tag；
@@ -1741,4 +1743,14 @@ internal fun patchSpsLevel(sps: ByteArray): ByteArray {
     val patched = sps.copyOf()
     patched[3] = TARGET_LEVEL_IDC.toByte()
     return patched
+}
+
+/** 透传和转码共用 4 字节大端长度。SPS 补丁不改变长度，直接填充最终缓冲区。 */
+internal fun packLengthPrefixed(nalUnits: List<ByteArray>): ByteArray {
+    val out = ByteBuffer.allocate(nalUnits.sumOf { 4 + it.size })
+    for (nal in nalUnits) {
+        val value = if (nal.isNotEmpty() && (nal[0].toInt() and 0x1F) == 7) patchSpsLevel(nal) else nal
+        out.putInt(value.size).put(value)
+    }
+    return out.array()
 }

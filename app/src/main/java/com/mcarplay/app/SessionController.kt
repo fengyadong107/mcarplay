@@ -1025,7 +1025,11 @@ object SessionController {
                     // （2026-11-25 22:00 会话：timeline 记 965 帧，实际输入约 1900 帧）。
                     ConnectionDiagnostics.timeline.sourceFrame(output.attempt)
                     val joinsBefore = output.gate.joins
-                    val frame = output.gate.admit(unit) ?: return@onAccessUnit
+                    val frame = output.gate.admit(unit)
+                    if (frame == null) {
+                        if (joinsBefore > 0) output.sender.onWaitingForSourceIdr()
+                        return@onAccessUnit
+                    }
                     if (output.gate.joins != joinsBefore) {
                         appendLog(
                             "CARLIFE: 入流门控第 ${output.gate.joins} 次接入（此前等 IDR 丢弃 ${output.gate.droppedBeforeLastJoin} 帧，" +

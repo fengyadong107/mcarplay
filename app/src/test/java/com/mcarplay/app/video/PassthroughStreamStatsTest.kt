@@ -14,6 +14,17 @@ class PassthroughStreamStatsTest {
     private val bSlice = byteArrayOf(0x41, 0x9C.toByte())
 
     @Test
+    fun transportStagesKeepIndependentHighWaterMarks() {
+        val stats = PassthroughStreamStats()
+        stats.onTransportTiming(15, 3, 25)
+        stats.onFrameSent(listOf(idrSlice), true, 1_000, queueMillis = 88)
+        stats.onTransportTiming(4, 8, 672)
+        stats.onFrameSent(listOf(pSlice), false, 1_700, queueMillis = 72)
+        val summary = stats.summary()
+        assertTrue(summary, "queueMaxMs=88 lockMaxMs=15 sealMaxMs=8 socketMaxMs=672" in summary)
+    }
+
+    @Test
     fun countsSliceTypesAndInbandParameterSets() {
         val stats = PassthroughStreamStats()
         stats.onFrameSent(listOf(byteArrayOf(0x09, 0x10), sps, pps, byteArrayOf(0x06, 0x05), idrSlice), keyFrame = true, nowMillis = 0)

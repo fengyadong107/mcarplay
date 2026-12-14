@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 透传队列缩短到 8 帧后的端到端行为：实际写进数据口的帧顺序、队满补要关键帧的时机，
+ * 透传队列的端到端行为：实际写进数据口的帧顺序、队满补要关键帧的时机，
  * 以及并发关闭时不把网络请求留在 CarLife 读线程上。
  *
  * 队列满时如果直接丢掉新 IDR、或让某个更早的旧关键帧留在队首，车机会把旧恢复点当新边界
@@ -93,6 +93,7 @@ class VideoPassthroughQueueTest {
             val gateEntered = CountDownLatch(1)
             val releaseGate = CountDownLatch(1)
             val clock = AtomicLong()
+            val firstCompleted = CountDownLatch(1)
             val keyFrameRequests = AtomicInteger()
             val sender =
                 sender(
@@ -103,6 +104,7 @@ class VideoPassthroughQueueTest {
                     },
                     phoneOwnsScreen = { blockDrainOnce(gateEntered, releaseGate) },
                     uptimeMillis = { clock.get() },
+                    log = { if ("补要源 IDR submitted=true" in it) firstCompleted.countDown() },
                 )
             try {
                 assertTrue(sender.start {})
@@ -111,7 +113,7 @@ class VideoPassthroughQueueTest {
                     assertTrue(gateEntered.await(2, TimeUnit.SECONDS))
                     fillQueue(sender)
                     repeat(20) { sender.submitExternalFrame(pFrame(100 + it)) }
-                    awaitCondition { keyFrameRequests.get() == 1 }
+                    assertTrue(firstCompleted.await(2, TimeUnit.SECONDS))
 
                     // 同一秒内的连续队满不再发请求
                     clock.addAndGet(OverflowKeyFrameRecovery.DEFAULT_INTERVAL_MS - 1)
@@ -152,6 +154,12 @@ class VideoPassthroughQueueTest {
             try {
                 assertTrue(sender.start {})
                 receiver.accept().use {
+                    // 先让一次真实溢出完成派发。并发生产者的新 IDR 可以合法撤销未派发的请求。
+                    assertTrue(sender.submitExternalFrame(keyFrame(0)))
+                    assertTrue(gateEntered.await(2, TimeUnit.SECONDS))
+                    fillQueue(sender)
+                    assertFalse(sender.submitExternalFrame(pFrame(50)))
+                    awaitCondition { keyFrameRequests.get() == 1 }
                     val producerNames = java.util.Collections.synchronizedSet(HashSet<String>())
                     val started = CountDownLatch(1)
                     val producers =
@@ -171,8 +179,7 @@ class VideoPassthroughQueueTest {
                         }
                     producers.forEach { it.start() }
                     started.countDown()
-                    // 队列很快打满并触发一次补要，然后在生产者仍在提交时停止。
-                    awaitCondition { keyFrameRequests.get() >= 1 }
+                    awaitCondition { producerNames.size == producers.size }
                     sender.stop()
                     producers.forEach { it.join(5_000) }
 
@@ -270,13 +277,14 @@ class VideoPassthroughQueueTest {
         externalSource: () -> Boolean,
         phoneOwnsScreen: () -> Boolean = { true },
         uptimeMillis: () -> Long = { 0L },
+        log: (String) -> Unit = {},
     ) = VideoSender(
         "127.0.0.1",
         receiver.localPort,
         StreamFrameCipher.ChaCha(key),
         640,
         480,
-        log = {},
+        log = log,
         externalVideoSource =
             object : ExternalVideoSource {
                 override fun requestKeyFrame(): Boolean = externalSource()

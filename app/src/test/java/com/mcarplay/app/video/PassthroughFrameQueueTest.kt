@@ -31,6 +31,27 @@ class PassthroughFrameQueueTest {
     }
 
     @Test
+    fun newIdrSkipsTheRemainingBacklogOnlyAfterActualLoss() {
+        val queue = PassthroughFrameQueue(capacity = 3)
+        queue.offer(pFrame(1))
+        queue.offer(keyFrame(2))
+        queue.offer(pFrame(3))
+        assertEquals(listOf(1L, 2L, 3L), queue.snapshot().map { it.frame.timestampUs })
+        assertEquals(PassthroughFrameQueue.Outcome.DROPPED_FULL, queue.offer(pFrame(4)).outcome)
+        assertEquals(1L, queue.poll(0)!!.frame.timestampUs)
+
+        val recovery = queue.offer(keyFrame(5), nowMs = 1_567L)
+        assertEquals(PassthroughFrameQueue.Outcome.REPLACED_STALE, recovery.outcome)
+        assertEquals(2, recovery.evicted)
+        queue.offer(pFrame(6))
+        val first = queue.poll(0)!!
+        assertEquals(1_567L, first.queuedAtMs)
+        assertEquals(5L, first.frame.timestampUs)
+        assertTrue(first.discontinuityBefore)
+        assertFalse(queue.poll(0)!!.discontinuityBefore)
+    }
+
+    @Test
     fun fullQueueDropsAPFrameAndKeepsTheBacklogIntact() {
         val queue = PassthroughFrameQueue(capacity = 2)
         queue.offer(pFrame(1))

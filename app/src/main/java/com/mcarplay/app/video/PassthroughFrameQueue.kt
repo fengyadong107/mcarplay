@@ -48,6 +48,7 @@ internal class PassthroughFrameQueue(
     data class Entry(
         val frame: ExternalVideoFrame,
         val discontinuityBefore: Boolean = false,
+        val queuedAtMs: Long = 0L,
     )
 
     data class Offer(
@@ -72,10 +73,16 @@ internal class PassthroughFrameQueue(
     val depth: Int get() = frames.size
 
     /** 入队（非阻塞）；返回本次结果与为关键帧腾位而丢弃的旧帧数。 */
-    fun offer(frame: ExternalVideoFrame): Offer =
+    fun offer(
+        frame: ExternalVideoFrame,
+        nowMs: Long = 0L,
+    ): Offer =
         synchronized(this) {
-            val admitted = Entry(frame, discontinuityBefore = armNextFrame)
-            if (frames.offer(admitted)) {
+            val admitted = Entry(frame, discontinuityBefore = armNextFrame, queuedAtMs = nowMs)
+            // 已丢 P 帧后，哪怕消费者刚腾出空位，也别让新 IDR 在旧画面后排队。
+            // 未断流时继续按序发送，避免正常 GOP 交界处产生不必要的跳帧。
+            val recovering = armNextFrame && frame.keyFrame && frames.isNotEmpty()
+            if (!recovering && frames.offer(admitted)) {
                 armNextFrame = false
                 return@synchronized Offer(
                     Outcome.ACCEPTED,
@@ -91,7 +98,7 @@ internal class PassthroughFrameQueue(
             // 关键帧晚于队列里的所有帧：清掉旧帧不会破坏解码，反而让新 IDR 立即成为恢复点。
             val evicted = ArrayList<Entry>(capacity)
             frames.drainTo(evicted)
-            frames.offer(Entry(frame, discontinuityBefore = true))
+            frames.offer(Entry(frame, discontinuityBefore = true, queuedAtMs = nowMs))
             armNextFrame = false
             Offer(Outcome.REPLACED_STALE, evicted.size, frames.size, discontinuityBefore = true)
         }

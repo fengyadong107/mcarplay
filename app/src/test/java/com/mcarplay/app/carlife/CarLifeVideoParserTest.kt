@@ -24,6 +24,23 @@ class CarLifeVideoParserTest {
         )
 
     @Test
+    fun trailingSliceOnlyReadsItsOwnHeaderAcrossLargeAndFragmentedNals() {
+        val parser = CarLifeVideoParser()
+        val start = byteArrayOf(0, 0, 0, 1)
+        val idr = byteArrayOf(0x65, 0x80.toByte()) + ByteArray(130_000) { 0x55 }
+        val slice = byteArrayOf(0x41, 0x80.toByte()) + ByteArray(60_000) { 0x22 }
+        val units =
+            parser.push(1, start + idr + start + slice.copyOf(1)) +
+                parser.push(1, slice.copyOfRange(1, slice.size)) + parser.flush()
+        assertEquals(2, units.size)
+        assertTrue((start + idr).contentEquals(units[0].data))
+        assertTrue((start + slice).contentEquals(units[1].data))
+        assertTrue(units[0].keyFrame)
+        assertFalse(units[1].keyFrame)
+        assertNull(firstMbInSlice(start + byteArrayOf(0x41), offset = start.size))
+    }
+
+    @Test
     fun statsCountPacketsFramesAndScanAmplification() {
         val parser = CarLifeVideoParser()
         // 一帧 IDR 拆成两个小包：第二个包才补齐 NAL 的 body。

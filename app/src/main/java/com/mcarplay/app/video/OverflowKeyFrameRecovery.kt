@@ -24,16 +24,14 @@ internal class OverflowKeyFrameRecovery(
 ) {
     private val running = AtomicBoolean(false)
 
-    /**
-     * 是否有已限流放行、尚未派发的补要（0/1）。
-     *
-     * 合并为一次：关键帧请求是幂等的「请尽快出一个 IDR」。限流已经保证 1 s 内最多一次；
-     * 若上一次请求仍阻塞在命令通道上，继续累积只会让它在解除阻塞后连发一串命令。
-     */
-    private val pendingSignal = AtomicBoolean(false)
+    // 只在 lock 内修改状态，COMMAND 写入始终在锁外。work 只负责唤醒。
+    private var pendingAt: Long? = null
+    private var inFlight = false
     private val work = LinkedBlockingQueue<Unit>(1)
     private val lock = Any()
     private var lastRequestAt: Long? = null
+    private var waitingSince: Long? = null
+    private var retried = false
     private var worker: Thread? = null
 
     init {
@@ -65,9 +63,11 @@ internal class OverflowKeyFrameRecovery(
             if (!running.getAndSet(false)) return
             thread = worker
             worker = null
+            pendingAt = null
+            waitingSince = null
+            retried = false
+            work.clear()
         }
-        pendingSignal.set(false)
-        work.clear()
         thread?.interrupt()
     }
 
@@ -79,12 +79,38 @@ internal class OverflowKeyFrameRecovery(
     fun signal(now: Long = nowMillis()): Boolean {
         if (!running.get()) return false
         synchronized(lock) {
-            val last = lastRequestAt
-            if (last != null && now - last < intervalMillis) return false
-            lastRequestAt = now
+            if (!running.get()) return false
+            if (waitingSince == null) waitingSince = now
+            return enqueue(now)
         }
-        pendingSignal.set(true)
-        // 队列容量 1：已经有一项在排队时 offer 失败也无妨，pendingSignal 已置位。
+    }
+
+    // 队满后入流门控拦截 P 帧，后续帧不再进入队列，原来的 signal 不会再被触发。
+    // 仅在源仍有帧、且确实还没有可解码的 IDR 时再补要一次。
+    fun retryWhileWaiting(now: Long = nowMillis()): Boolean =
+        synchronized(lock) {
+            val start = waitingSince ?: return false
+            if (!running.get() || retried || now - start < intervalMillis) return false
+            if (!enqueue(now)) return false
+            retried = true
+            true
+        }
+
+    /** 返回从溢出到新 IDR 入队的时间。撤销尚未派发的请求。 */
+    fun recovered(now: Long = nowMillis()): Long? =
+        synchronized(lock) {
+            val start = waitingSince ?: return null
+            waitingSince = null
+            retried = false
+            pendingAt = null
+            now - start
+        }
+
+    private fun enqueue(now: Long): Boolean {
+        if (inFlight || pendingAt != null) return false
+        val last = lastRequestAt
+        if (last != null && now - last < intervalMillis) return false
+        pendingAt = now
         work.offer(Unit)
         return true
     }
@@ -97,8 +123,14 @@ internal class OverflowKeyFrameRecovery(
                 Thread.currentThread().interrupt()
                 return
             }
-            if (!running.get()) return
-            if (!pendingSignal.getAndSet(false)) continue
+            val queuedAt =
+                synchronized(lock) {
+                    if (!running.get()) return
+                    val queued = pendingAt ?: return@synchronized null
+                    pendingAt = null
+                    inFlight = true
+                    queued
+                } ?: continue
             val requested =
                 try {
                     request()
@@ -106,6 +138,11 @@ internal class OverflowKeyFrameRecovery(
                     log("VIDEO: 透传队列溢出补要关键帧失败 - ${error.message}")
                     false
                 }
+            synchronized(lock) {
+                // 写 COMMAND 自身也可能阻塞。由完成时间开始限流，解除阻塞后不能连发。
+                lastRequestAt = maxOf(queuedAt, nowMillis())
+                inFlight = false
+            }
             runCatching { onRequest(requested) }
         }
     }

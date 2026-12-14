@@ -45,6 +45,10 @@ internal class PassthroughStreamStats {
     private var lastWriteMs = 0L
     private var slowWrites = 0L
     private var maxQueueDepth = 0
+    private var maxQueueMs = 0L
+    private var maxLockMs = 0L
+    private var maxSealMs = 0L
+    private var maxSocketMs = 0L
     private var queueDrops = 0L
     private var pendingRequestAt = 0L
     private val idrResponseMs = ArrayList<Long>()
@@ -62,6 +66,7 @@ internal class PassthroughStreamStats {
         bytes: Int = nalUnits.sumOf { it.size + 4 },
         writeMillis: Long = 0L,
         queueDepth: Int = 0,
+        queueMillis: Long = 0,
     ) {
         frames++
         totalBytes += bytes
@@ -76,6 +81,7 @@ internal class PassthroughStreamStats {
         lastWriteMs = writeMillis
         if (writeMillis >= SLOW_WRITE_MILLIS) slowWrites++
         if (queueDepth > maxQueueDepth) maxQueueDepth = queueDepth
+        maxQueueMs = maxOf(maxQueueMs, queueMillis)
         if (keyFrame) {
             if (keyFrames > 0) {
                 minIdrIntervalFrames = minOf(minIdrIntervalFrames, framesSinceIdr)
@@ -185,6 +191,18 @@ internal class PassthroughStreamStats {
     @Synchronized
     fun lastWriteMillis(): Long = lastWriteMs
 
+    /** 各阶段单独取峰值，可能来自不同帧，不能将其相加作为单帧延时。 */
+    @Synchronized
+    fun onTransportTiming(
+        lockMillis: Long,
+        sealMillis: Long,
+        socketMillis: Long,
+    ) {
+        maxLockMs = maxOf(maxLockMs, lockMillis)
+        maxSealMs = maxOf(maxSealMs, sealMillis)
+        maxSocketMs = maxOf(maxSocketMs, socketMillis)
+    }
+
     @Synchronized
     fun summary(): String {
         val idrInterval =
@@ -196,6 +214,7 @@ internal class PassthroughStreamStats {
             "\n  ↳ 体积：共 ${totalBytes / 1024}KB 单帧最大 ${maxFrameBytes}B IDR 最大 ${maxIdrBytes}B；" +
             "发送：最大帧间隔 ${maxSendGapMs}ms（≥${STALL_MILLIS}ms 停顿 $sendStalls 次） 最慢写入 ${maxWriteMs}ms" +
             "（≥${SLOW_WRITE_MILLIS}ms $slowWrites 次） 队列最深 $maxQueueDepth 队满丢帧 $queueDrops" +
+            "\n  ↳ 透传阶段峰值 queueMaxMs=$maxQueueMs lockMaxMs=$maxLockMs sealMaxMs=$maxSealMs socketMaxMs=$maxSocketMs" +
             "\n  ↳ 车机要帧 $requests 次（首个 IDR 前 $requestsBeforeFirstIdr、转码后 $requestsWhileTranscoding）；" +
             "透传时距上个 IDR ${distribution(requestGaps)}；要帧后 CarWith 出 IDR ${distribution(idrResponseMs)}，" +
             "${IDR_RESPONSE_LIMIT_MILLIS}ms 内未出 IDR $requestsWithoutIdr 次" +

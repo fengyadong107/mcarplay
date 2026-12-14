@@ -2,6 +2,7 @@ package com.mcarplay.app.carlife
 
 import com.mcarplay.app.video.ExternalVideoFrame
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 
 /** A complete Annex B access unit delivered by the CarLife video socket. */
 data class CarLifeVideoAccessUnit(
@@ -158,8 +159,8 @@ class CarLifeVideoParser {
         if (!final) {
             val (start, prefixLength) = starts.last()
             if (start + prefixLength < annexBBuffer.size) {
-                val trailing = annexBBuffer.copyOfRange(start + prefixLength, annexBBuffer.size)
-                val type = trailing[0].toInt() and 0x1F
+                val body = start + prefixLength
+                val type = annexBBuffer[body].toInt() and 0x1F
                 val startsAccessUnit =
                     pendingHasVcl &&
                         (
@@ -167,7 +168,7 @@ class CarLifeVideoParser {
                                 type == 6 ||
                                 type == 7 ||
                                 type == 8 ||
-                                ((type == 1 || type == 5) && firstMbInSlice(trailing) == 0)
+                                ((type == 1 || type == 5) && firstMbInSlice(annexBBuffer, body) == 0)
                         )
                 startsAccessUnitBeforeTrailing = startsAccessUnit
             }
@@ -176,6 +177,8 @@ class CarLifeVideoParser {
         annexBBuffer =
             if (final) {
                 ByteArray(0)
+            } else if (lastStart == 0) {
+                annexBBuffer
             } else {
                 annexBBuffer.copyOfRange(lastStart, annexBBuffer.size)
             }
@@ -234,15 +237,15 @@ class CarLifeVideoParser {
             resetAccessUnit()
             return
         }
-        val bytes = ByteArrayOutputStream()
+        val bytes = ByteBuffer.allocate(pendingNals.sumOf { ANNEX_B_START_CODE.size + it.size })
         pendingNals.forEach { nal ->
-            bytes.write(ANNEX_B_START_CODE)
-            bytes.write(nal)
+            bytes.put(ANNEX_B_START_CODE)
+            bytes.put(nal)
         }
         target +=
             CarLifeVideoAccessUnit(
                 timestamp = timestamp,
-                data = bytes.toByteArray(),
+                data = bytes.array(),
                 keyFrame = pendingHasIdr,
                 // Repeated parameter sets are not required in every frame, but
                 // keeping the latest pair lets VideoSender build avcC reliably.
@@ -250,8 +253,8 @@ class CarLifeVideoParser {
                 pps = pendingPps ?: latestPps,
             )
         statAccessUnits++
-        statAccessUnitBytes += bytes.size()
-        if (bytes.size() > statAccessUnitMax) statAccessUnitMax = bytes.size()
+        statAccessUnitBytes += bytes.position()
+        if (bytes.position() > statAccessUnitMax) statAccessUnitMax = bytes.position()
         resetAccessUnit()
     }
 
@@ -311,7 +314,10 @@ internal fun annexBStartCodes(data: ByteArray): List<Pair<Int, Int>> {
  * Reads the unsigned Exp-Golomb value immediately after the one-byte NAL
  * header. Emulation-prevention bytes are removed from the small prefix only.
  */
-internal fun firstMbInSlice(nal: ByteArray): Int? = sliceHeaderUe(nal, index = 0)
+internal fun firstMbInSlice(
+    nal: ByteArray,
+    offset: Int = 0,
+): Int? = sliceHeaderUe(nal, index = 0, offset = offset)
 
 /** slice_type（0–9；%5：0=P 1=B 2=I 3=SP 4=SI），只解析切片头前缀。 */
 internal fun sliceType(nal: ByteArray): Int? = sliceHeaderUe(nal, index = 1)
@@ -319,11 +325,12 @@ internal fun sliceType(nal: ByteArray): Int? = sliceHeaderUe(nal, index = 1)
 private fun sliceHeaderUe(
     nal: ByteArray,
     index: Int,
+    offset: Int = 0,
 ): Int? {
-    if (nal.size < 2) return null
-    val type = nal[0].toInt() and 0x1F
+    if (nal.size - offset < 2) return null
+    val type = nal[offset].toInt() and 0x1F
     if (type != 1 && type != 5) return null
-    val bits = BitReader(unescapeRbsp(nal, limit = 32))
+    val bits = BitReader(unescapeRbsp(nal, limit = 32, offset = offset))
     return runCatching {
         repeat(index) { bits.readUe() }
         bits.readUe()
@@ -334,10 +341,12 @@ private fun sliceHeaderUe(
 private fun unescapeRbsp(
     nal: ByteArray,
     limit: Int = nal.size,
+    offset: Int = 0,
 ): ByteArray {
-    val rbsp = ByteArrayOutputStream(minOf(nal.size, limit))
+    val length = minOf(nal.size - offset, limit)
+    val rbsp = ByteArrayOutputStream(length)
     var zeros = 0
-    for (index in 1 until minOf(nal.size, limit)) {
+    for (index in offset + 1 until offset + length) {
         val value = nal[index].toInt() and 0xFF
         if (zeros >= 2 && value == 3) {
             zeros = 0
