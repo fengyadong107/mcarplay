@@ -4,6 +4,19 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 
+internal interface AacEncoder {
+    val inputDrops: Long
+
+    fun start(): Boolean
+
+    fun encode(
+        pcm: ByteArray,
+        size: Int,
+    ): List<ByteArray>
+
+    fun stop()
+}
+
 /**
  * PCM → AAC-LC 编码器（type=102 MainHighAudio 通路用）。
  *
@@ -26,7 +39,7 @@ class AacLcEncoder(
     /** 是否给每帧补 7 字节 ADTS 头（见 [AudioTuning.ADTS]）。 */
     private val wrapAdts: Boolean = false,
     private val log: (String) -> Unit,
-) {
+) : AacEncoder {
     companion object {
         /** AAC-LC 一帧固定 1024 个采样（每声道）。 */
         const val FRAME_SAMPLES = 1024
@@ -188,13 +201,13 @@ class AacLcEncoder(
     /** 每帧 PCM 输入字节数。 */
     val inputFrameBytes: Int = pcmBytes(channels)
 
-    internal var inputDrops = 0L
+    override var inputDrops = 0L
         private set
 
     var started: Boolean = false
         private set
 
-    fun start(): Boolean {
+    override fun start(): Boolean {
         if (started) return true
         // configure/start 抛异常时 created 还没赋给 codec，close() 拿不到它——必须在这里释放，
         // 否则重连反复失败会累积编码器实例（同 decodePeak() 的释放写法）。
@@ -223,6 +236,7 @@ class AacLcEncoder(
             )
             true
         } catch (error: Exception) {
+            codec = null
             runCatching { created?.stop() }
             runCatching { created?.release() }
             log("AUDIO: AAC-LC 编码器启动失败 - ${error.message}（本档位放弃）")
@@ -237,7 +251,7 @@ class AacLcEncoder(
      * 编码器内部有延迟（首帧通常要喂 1~2 帧才吐第一包），所以返回值可能为空，
      * 调用方按「拿到的帧逐个发包」处理即可。
      */
-    fun encode(
+    override fun encode(
         pcm: ByteArray,
         size: Int,
     ): List<ByteArray> {
@@ -342,7 +356,7 @@ class AacLcEncoder(
     /** 组 7 字节 ADTS 头（无 CRC）：MPEG-4 / LC / 对应采样率与声道。 */
     private fun buildAdts(raw: ByteArray): ByteArray = adtsHeader(raw.size, sampleRate, channels) + raw
 
-    fun stop() {
+    override fun stop() {
         val encoder = codec ?: return
         codec = null
         started = false

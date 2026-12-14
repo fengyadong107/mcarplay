@@ -129,16 +129,7 @@ internal class ExternalAudioPacer(
         }
         val late = now - deadline(slots)
         if (late < 0) return Step.Wait(-late, awaitPcm = !frameReady)
-        if (late > maxLateNanos) {
-            // 跳到「落后不足一帧」的帧槽
-            var frames = late / frameNanos
-            while (frames > 0 && deadline(slots + frames) > now) frames--
-            if (frames > 0) {
-                slots += frames
-                skippedFrames += frames
-                return Step.Skip(frames)
-            }
-        }
+        if (late > maxLateNanos) skipIfLate(now)?.let { return it }
         // 断流后上游恢复时按实时速率从「现在」接着送，不会补回断流期间的样本；
         // 先把落后的帧槽也补成静音，真实帧才能落在准点的帧槽上
         if (frameReady && !(filling && late >= frameNanos)) {
@@ -153,5 +144,18 @@ internal class ExternalAudioPacer(
             return Step.Fill
         }
         return Step.Wait(fillAfterNanos - late)
+    }
+
+    /** 编码也可能阻塞。吐包之前只检查严重超时，不提前消费下一帧 PCM。 */
+    fun skipIfLate(now: Long): Step.Skip? {
+        if (!started) return null
+        val late = now - deadline(slots)
+        if (late <= maxLateNanos) return null
+        var frames = late / frameNanos
+        while (frames > 0 && deadline(slots + frames) > now) frames--
+        if (frames <= 0) return null
+        slots += frames
+        skippedFrames += frames
+        return Step.Skip(frames)
     }
 }

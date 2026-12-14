@@ -2557,6 +2557,15 @@ object SessionController {
         }
         val projection = CarPlayService.mediaProjection
         val useNativeCarLifeAudio = CarLifeLauncher.isAvailable(context)
+        // SETUP 可能耗时数秒。原生 PCM 必须仍属于开始协商时的正式会话，允许同源更换屏幕发送器。
+        val audioSource = if (useNativeCarLifeAudio) currentCarLifeSession else null
+
+        fun sourceCurrent() =
+            !useNativeCarLifeAudio || (audioSource != null && audioSource === currentCarLifeSession && audioSource.isRunning)
+        if (!sourceCurrent()) {
+            appendLog("AUDIO: CarWith 正式会话未运行，跳过原生音频协商")
+            return false
+        }
         if (projection == null && !useNativeCarLifeAudio) {
             appendLog(
                 "AUDIO: 缺少投屏权限（播放捕获依赖 MediaProjection）——音频通道未启动。" +
@@ -2621,12 +2630,13 @@ object SessionController {
             var chosen: AudioProfile? = null
             var streamInfo: AirPlayClient.AudioStreamInfo? = null
             for (candidate in ordered) {
-                if (!client.isConnectionCurrent(connectionGeneration)) return false
+                if (!client.isConnectionCurrent(connectionGeneration) || !sourceCurrent()) return false
                 if (!client.modes.phoneOwnsAudio) {
                     appendLog("AUDIO: 主音频资源在协商期间转为车机占用——停止候选轮换，不记为格式失败")
                     return false
                 }
                 val result = client.runAudioStream(sharedSecret, candidate, tuning, expectedEpoch = connectionGeneration)
+                if (!sourceCurrent()) return false
                 if (result != null) {
                     chosen = candidate
                     streamInfo = result
@@ -2685,7 +2695,7 @@ object SessionController {
                 }
             startingBridge = bridge
             synchronized(this) {
-                if (!client.isConnectionCurrent(connectionGeneration) || currentClient !== client) return false
+                if (!client.isConnectionCurrent(connectionGeneration) || currentClient !== client || !sourceCurrent()) return false
                 audioSender = sender
                 nativeAudioBridge = bridge
                 activeAudioProfile = profile
@@ -2698,11 +2708,11 @@ object SessionController {
             }
             val started =
                 if (bridge != null) {
-                    sender.startExternalSource().also { if (it) bridge.start() }
+                    sender.startExternalSource() && bridge.start()
                 } else {
                     projection != null && sender.start(projection)
                 }
-            if (!started || !client.isConnectionCurrent(connectionGeneration) || currentClient !== client) {
+            if (!started || !client.isConnectionCurrent(connectionGeneration) || currentClient !== client || !sourceCurrent()) {
                 bridge?.stop()
                 sender.stop()
                 synchronized(this) {

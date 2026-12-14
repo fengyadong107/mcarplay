@@ -14,9 +14,60 @@ class AacOutputTimelineTest {
     ) {
         slot += timeline.onInput(accepted)
         repeat(outputs) {
+            val after = timeline.onOutput()
+            if (after == AacOutputTimeline.DISCARD) return@repeat
             sentSlots.add(slot++)
-            slot += timeline.onOutput()
+            slot += after
         }
+    }
+
+    @Test
+    fun skipAccountsForPendingAudioAndGapsBeforeSendingFreshOutput() {
+        encode(true) // A 待输出
+        encode(false) // B 拒收
+        slot += timeline.onSkip(50)
+        encode(true, 2) // A、C 一起吐出
+        assertEquals(listOf(52L), sentSlots)
+        assertEquals(1L, timeline.expiredFrames)
+        assertEquals(53L, slot)
+    }
+
+    @Test
+    fun repeatedSkipsDoNotDoubleCountUndrainedPackets() {
+        encode(true)
+        encode(false)
+        encode(true)
+        encode(false)
+        slot += timeline.onSkip(44)
+        slot += timeline.onSkip(45)
+        encode(false, 1) // 拒收时也会吐出旧包
+        encode(true)
+        slot += timeline.onSkip(50)
+        encode(true)
+        encode(false, 2) // 两个旧包都不能消费最新的缺口
+        encode(true, 2)
+        assertEquals(listOf(145L, 147L), sentSlots)
+        assertEquals(3L, timeline.expiredFrames)
+        assertEquals(148L, slot)
+    }
+
+    @Test
+    fun encodingStallCanExpireTheCurrentBatchBeforeSendingIt() {
+        val pacer = ExternalAudioPacer(1024, 44100)
+        assertEquals(null, pacer.skipIfLate(9_000_000_000L))
+        assertEquals(ExternalAudioPacer.Step.Send, pacer.next(0, true))
+        encode(true)
+        val now = pacer.deadline(45)
+        assertEquals(null, pacer.skipIfLate(pacer.deadline(1) + ExternalAudioPacer.MAX_LATE_NANOS))
+        val skip = requireNotNull(pacer.skipIfLate(now))
+        slot += timeline.onSkip(skip.frames)
+        assertEquals(AacOutputTimeline.DISCARD, timeline.onOutput())
+        assertEquals(45L, slot)
+        assertEquals(44L, pacer.skippedFrames)
+        assertEquals(ExternalAudioPacer.Step.Send, pacer.next(now, true))
+        encode(true, 1)
+        assertEquals(listOf(45L), sentSlots)
+        assertEquals(pacer.slots, slot)
     }
 
     @Test

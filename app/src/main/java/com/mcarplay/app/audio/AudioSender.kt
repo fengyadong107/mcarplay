@@ -12,7 +12,6 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * CarPlay 主音频发送端（手机 → 车机，RTP over UDP）。
@@ -104,19 +103,17 @@ class AudioSender(
         }
     }
 
-    private val running = AtomicBoolean(false)
-    private val externalRunning = AtomicBoolean(false)
+    private enum class Phase { NEW, STARTING_EXTERNAL, STARTING_CAPTURE, EXTERNAL, CAPTURE, STOPPED }
 
-    /** stop() 幂等闸门（多条收尾路径都会调 stop）。 */
-    private val stopped = AtomicBoolean(false)
+    private val lifecycle = Any()
+
+    @Volatile private var phase = Phase.NEW
     private var socket: DatagramSocket? = null
     private var syncSocket: DatagramSocket? = null
-    private var record: AudioRecord? = null
+
+    @Volatile private var record: AudioRecord? = null
     private var thread: Thread? = null
     private var syncThread: Thread? = null
-
-    /** AAC-LC 编码器（仅 [AudioCodec.AAC_LC] 时创建）。 */
-    private var aacEncoder: AacLcEncoder? = null
 
     /**
      * RTP 游标（原本是采集循环里的局部变量）。提到字段上是因为**同步包线程**要读
@@ -157,7 +154,11 @@ class AudioSender(
     private var readFailures = 0
     private val externalPcm = ExternalPcmQueue(sampleRate)
 
-    val isRunning: Boolean get() = running.get()
+    val isRunning: Boolean get() =
+        when (phase) {
+            Phase.CAPTURE, Phase.EXTERNAL -> true
+            else -> false
+        }
 
     /** 静音前的手机媒体音量 index（-1 = 未静音）。 */
     private var mutedOriginalVolume = -1
@@ -233,177 +234,174 @@ class AudioSender(
         mutedOriginalVolume = -1
     }
 
-    /**
-     * 启动音频发送。需要 MediaProjection（AudioPlaybackCapture 的授权来源）。
-     * 返回是否成功进入采集循环。
-     */
-    fun start(projection: MediaProjection): Boolean {
-        if (running.get()) return true
-        stopped.set(false)
-        return try {
-            val client = DatagramSocket()
-            client.connect(InetAddress.getByName(host), dataPort)
-            socket = client
+    /** 一个发送端只对应一次协商。断开可发生在初始化期间，停止后不复用密钥和 RTP 游标。 */
+    fun start(projection: MediaProjection): Boolean = startStream(projection)
 
-            // AAC 通路先把编码器立起来：编不出来就没必要采集（也避免「有包无声」的假象）
+    /** CarWith 原生音频无需播放捕获授权。 */
+    fun startExternalSource(): Boolean = startStream(null)
+
+    internal fun startStream(
+        projection: MediaProjection?,
+        createEncoder: () -> AacEncoder = { AacLcEncoder(sampleRate, CHANNELS, wrapAdts = adtsFrames, log = log) },
+    ): Boolean {
+        val external = projection == null
+        val target = if (external) Phase.EXTERNAL else Phase.CAPTURE
+        synchronized(lifecycle) {
+            if (phase != Phase.NEW) return phase == target
+            phase = if (external) Phase.STARTING_EXTERNAL else Phase.STARTING_CAPTURE
+        }
+
+        var encoder: AacEncoder? = null
+        var handedOff = false
+        try {
+            val client = DatagramSocket()
+            socket = client
+            client.connect(InetAddress.getByName(host), dataPort)
             if (codec == AudioCodec.AAC_LC) {
-                val encoder = AacLcEncoder(sampleRate, CHANNELS, wrapAdts = adtsFrames, log = log)
-                if (!encoder.start()) {
-                    client.close()
-                    socket = null
+                encoder = createEncoder()
+                if (!encoder.start()) return false
+            }
+            if (phase == Phase.STOPPED) return false
+            val recorder = projection?.let { buildRecorder(it) }
+            record = recorder
+            if (recorder != null) {
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    log("AUDIO: AudioRecord 初始化失败（state=${recorder.state}）")
                     return false
                 }
-                aacEncoder = encoder
+                if (phase == Phase.STOPPED) return false
+                mutePhoneMedia()
             }
-
-            val captureConfig = buildCaptureConfig(projection)
-            val audioFormat =
-                AudioFormat
-                    .Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                    .build()
-            val recorder =
-                AudioRecord
-                    .Builder()
-                    .setAudioPlaybackCaptureConfig(captureConfig)
-                    .setAudioFormat(audioFormat)
-                    .setBufferSizeInBytes(framePcmBytes * 8)
-                    .build()
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                log("AUDIO: AudioRecord 初始化失败（state=${recorder.state}）")
-                runCatching { recorder.release() }
-                aacEncoder?.stop()
-                aacEncoder = null
-                client.close()
-                socket = null
-                return false
+            prepareSyncLoop()
+            val worker =
+                Thread(
+                    { runWorker(recorder, encoder) },
+                    if (external) "audio-external" else "audio-capture",
+                ).apply { isDaemon = true }
+            // 只在交接时持锁。初始化、编码、释放和回调均不占用生命周期锁。
+            synchronized(lifecycle) {
+                if (phase == Phase.STOPPED) return false
+                thread = worker
+                phase = target
+                try {
+                    syncThread?.start()
+                    worker.start()
+                    handedOff = true
+                } finally {
+                    if (!handedOff) phase = Phase.STOPPED
+                }
             }
-            record = recorder
-            running.set(true)
-            mutePhoneMedia()
-            log(
-                "AUDIO: 已启动（播放捕获 ${sampleRate}Hz 立体声 → $host:$dataPort，" +
-                    "通路=t$streamType/${codec.name}，" +
-                    if (codec == AudioCodec.AAC_LC) {
-                        "每包 1 个 AAC 帧（${AacLcEncoder.FRAME_SAMPLES} 采样" +
-                            (if (adtsFrames) "，ADTS 封装））" else "，裸帧））")
-                    } else {
-                        "每包 ${SAMPLES_PER_PACKET} 帧 PCM）"
-                    },
-            )
-
-            // 同步包线程先起：锚点越早建立，接收端越早能排播
-            startSyncLoop()
-
-            Thread(
-                {
-                    try {
-                        recorder.startRecording()
-                    } catch (error: Exception) {
-                        log("AUDIO: 启动采集失败 - ${error.message}")
-                        stop()
-                        return@Thread
-                    }
-                    runCaptureLoop()
-                },
-                "audio-capture",
-            ).apply {
-                isDaemon = true
-                start()
-                thread = this
+            if (external) {
+                log("AUDIO: 已启动外部 PCM 源 → $host:$dataPort（${sampleRate}Hz 立体声）")
+            } else {
+                log(
+                    "AUDIO: 已启动（播放捕获 ${sampleRate}Hz 立体声 → $host:$dataPort，" +
+                        "通路=t$streamType/${codec.name}，" +
+                        if (codec == AudioCodec.AAC_LC) {
+                            "每包 1 个 AAC 帧（${AacLcEncoder.FRAME_SAMPLES} 采样" +
+                                (if (adtsFrames) "，ADTS 封装））" else "，裸帧））")
+                        } else {
+                            "每包 ${SAMPLES_PER_PACKET} 帧 PCM）"
+                        },
+                )
             }
-            true
+            return isRunning
         } catch (error: Exception) {
+            if (handedOff) stop()
             log("AUDIO: 启动失败 - ${error.message}")
-            stop()
-            false
+            return false
+        } finally {
+            if (!handedOff) {
+                synchronized(lifecycle) { phase = Phase.STOPPED }
+                try {
+                    closeTransport()
+                } finally {
+                    releaseAudioResources(encoder)
+                }
+            }
         }
     }
 
-    /**
-     * 停止音频。
-     *
-     * 收尾路径不止一条（采集线程 finally、会话结束回调、手动断开），会重复调用；
-     * 必须幂等——否则「已恢复手机媒体音量」会打两遍，且在用户于会话期间手动改过
-     * 音量时，第二次恢复会用旧值把它覆盖回去。
-     */
+    private fun buildRecorder(projection: MediaProjection): AudioRecord {
+        val audioFormat =
+            AudioFormat
+                .Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+        return AudioRecord
+            .Builder()
+            .setAudioPlaybackCaptureConfig(buildCaptureConfig(projection))
+            .setAudioFormat(audioFormat)
+            .setBufferSizeInBytes(framePcmBytes * 8)
+            .build()
+    }
+
+    private fun runWorker(
+        recorder: AudioRecord?,
+        encoder: AacEncoder?,
+    ) {
+        try {
+            if (!isRunning) return
+            if (recorder == null) {
+                requestAudioThreadPriority(log)
+                runExternalLoop(encoder)
+            } else {
+                recorder.startRecording()
+                runCaptureLoop(recorder, encoder)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (error: Exception) {
+            if (isRunning) log("AUDIO: 音频线程退出 - ${error.message}")
+        } finally {
+            try {
+                stop()
+            } finally {
+                // MediaCodec 的直接缓冲区一直归这个线程使用，不能由断开线程提前销毁。
+                releaseAudioResources(encoder)
+            }
+        }
+    }
+
+    private fun releaseAudioResources(encoder: AacEncoder?) {
+        encoder?.stop()
+        record?.let { recorder ->
+            synchronized(recorder) {
+                record = null
+                runCatching { recorder.release() }
+            }
+        }
+    }
+
+    /** 不等待编码线程。初始化未交接时由启动者收尾，否则只关闭传输并唤醒工作线程。 */
     fun stop() {
-        if (!stopped.compareAndSet(false, true)) return
-        running.set(false)
-        externalRunning.set(false)
-        runCatching { record?.stop() }
-        runCatching { record?.release() }
-        record = null
-        aacEncoder?.stop()
-        aacEncoder = null
+        synchronized(lifecycle) {
+            val active = isRunning
+            phase = Phase.STOPPED
+            if (!active) return
+        }
+        closeTransport()
+    }
+
+    private fun closeTransport() {
+        record?.let { recorder ->
+            synchronized(recorder) {
+                if (record === recorder) runCatching { recorder.stop() }
+            }
+        }
         runCatching { socket?.close() }
         socket = null
         runCatching { syncSocket?.close() }
         syncSocket = null
         syncThread?.interrupt()
         syncThread = null
-        thread?.interrupt()
+        if (thread !== Thread.currentThread()) thread?.interrupt()
         thread = null
         restorePhoneMedia()
         externalPcm.clear()
         log("AUDIO: 已停止（共发 $packetsSent 包 / ${bytesSent / 1024}KB）")
-    }
-
-    /**
-     * Starts an already-negotiated stream from an external PCM producer. Used
-     * by the CarWith native-audio bridge, without playback capture.
-     */
-    fun startExternalSource(): Boolean {
-        if (running.get()) return true
-        if (!externalRunning.compareAndSet(false, true)) return true
-        stopped.set(false)
-        return try {
-            val client = DatagramSocket()
-            client.connect(InetAddress.getByName(host), dataPort)
-            socket = client
-            if (codec == AudioCodec.AAC_LC) {
-                val encoder = AacLcEncoder(sampleRate, CHANNELS, wrapAdts = adtsFrames, log = log)
-                if (!encoder.start()) {
-                    stop()
-                    return false
-                }
-                aacEncoder = encoder
-            }
-            running.set(true)
-            markerPending = true
-            sequence = 0
-            timestamp = 0L
-            nonceCounter = 0L
-            startSyncLoop()
-            Thread(
-                {
-                    try {
-                        requestAudioThreadPriority(log)
-                        runExternalLoop()
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                    } catch (error: Exception) {
-                        log("AUDIO: 外部 PCM 线程退出 - ${error.message}")
-                    } finally {
-                        stop()
-                    }
-                },
-                "audio-external",
-            ).apply {
-                isDaemon = true
-                start()
-                thread = this
-            }
-            log("AUDIO: 已启动外部 PCM 源 → $host:$dataPort（${sampleRate}Hz 立体声）")
-            true
-        } catch (error: Exception) {
-            externalRunning.set(false)
-            log("AUDIO: 外部 PCM 源启动失败 - ${error.message}")
-            stop()
-            false
-        }
     }
 
     /** 来源不明的外部音频与独立提示一样保留。 */
@@ -414,7 +412,7 @@ class AudioSender(
         kind: ExternalPcmKind,
         receivedNs: Long = System.nanoTime(),
     ) {
-        if (!running.get() || !externalRunning.get() || pcm.isEmpty()) return
+        if (phase != Phase.EXTERNAL || pcm.isEmpty()) return
         require(pcm.size % (CHANNELS * 2) == 0) { "Incomplete external stereo PCM frame" }
         externalPcm.offer(pcm, kind, System.nanoTime(), receivedNs)
     }
@@ -424,14 +422,17 @@ class AudioSender(
     }
 
     fun stopExternalSource() {
-        if (externalRunning.get()) stop()
+        when (phase) {
+            Phase.STARTING_EXTERNAL, Phase.EXTERNAL -> stop()
+            else -> Unit
+        }
     }
 
     /**
      * 外部 PCM 发送循环：节拍与断流补静音见 [ExternalAudioPacer]。
      * 每个帧槽喂一帧 PCM（AAC 通路可能吐出 0~N 包）。仅确认跳过或未接收的输入需要额外推进时间线。
      */
-    private fun runExternalLoop() {
+    private fun runExternalLoop(encoder: AacEncoder?) {
         val frame = ByteArray(framePcmBytes)
         val silence = ByteArray(framePcmBytes)
         val pacer = ExternalAudioPacer(samplesPerPacket.toInt(), sampleRate)
@@ -440,7 +441,7 @@ class AudioSender(
         var stats = AudioTimingStats()
         var gapFrames = 0L
         var gapCount = 0L
-        while (running.get() && externalRunning.get()) {
+        while (phase == Phase.EXTERNAL) {
             val start = System.nanoTime()
             when (val step = externalPcm.next(pacer, frame, start)) {
                 is ExternalAudioPacer.Step.Wait -> {
@@ -465,18 +466,14 @@ class AudioSender(
                         gapFrames = 0
                     }
                     stats.real++
-                    if (!sendExternalFrame(frame, true, stats, aacTimeline)) return
+                    if (!sendExternalFrame(frame, true, stats, aacTimeline, encoder, pacer)) return
                 }
                 ExternalAudioPacer.Step.Fill -> {
                     gapFrames++
                     stats.fill++
-                    if (!sendExternalFrame(silence, false, stats, aacTimeline)) return
+                    if (!sendExternalFrame(silence, false, stats, aacTimeline, encoder, pacer)) return
                 }
-                is ExternalAudioPacer.Step.Skip -> {
-                    // 发送线程被拖住：按丢包处理，seq 与时间戳一起前进
-                    advanceRtp(step.frames)
-                    log("AUDIO: 外部 PCM 发送线程落后过多，跳过 ${step.frames} 帧（seq/ts 同步前进）")
-                }
+                is ExternalAudioPacer.Step.Skip -> skipExternalSlots(step, aacTimeline)
             }
             val now = System.nanoTime()
             if (now - lastStatsAt >= 30_000_000_000L) {
@@ -484,11 +481,21 @@ class AudioSender(
                 log(
                     "AUDIO: 外部 PCM 推流中（累计 $packetsSent 包，${bytesSent / 1024}KB，seq=$sequence ts=$timestamp，" +
                         "补静音 ${pacer.filledFrames} 帧，跳过 ${pacer.skippedFrames} 帧）" +
-                        " ${stats.summary()} ${externalPcm.summary()} aacInputDropTotal=${aacEncoder?.inputDrops ?: 0}",
+                        " ${stats.summary()} ${externalPcm.summary()} aacInputDropTotal=${encoder?.inputDrops ?: 0}" +
+                        " aacExpiredTotal=${aacTimeline.expiredFrames}",
                 )
                 stats = AudioTimingStats()
             }
         }
+    }
+
+    private fun skipExternalSlots(
+        step: ExternalAudioPacer.Step.Skip,
+        timeline: AacOutputTimeline,
+    ) {
+        val advance = timeline.onSkip(step.frames)
+        advanceRtp(advance)
+        log("AUDIO: 外部 PCM 发送线程落后过多，跳过 ${step.frames} 帧（seq/ts 同步前进） pendingSlots=${advance - step.frames}")
     }
 
     /** 编码（AAC 通路）并发出一帧；返回 false 表示链路已断。 */
@@ -497,19 +504,26 @@ class AudioSender(
         real: Boolean,
         stats: AudioTimingStats,
         aacTimeline: AacOutputTimeline,
+        encoder: AacEncoder?,
+        pacer: ExternalAudioPacer,
     ): Boolean {
-        if (codec != AudioCodec.AAC_LC) return running.get() && sendPayload(pcm, stats)
-        val encoder = aacEncoder ?: return false
+        if (codec != AudioCodec.AAC_LC) return isRunning && sendPayload(pcm, stats)
+        if (encoder == null) return false
         val dropsBefore = encoder.inputDrops
         val start = System.nanoTime()
         val payloads = encoder.encode(pcm, pcm.size)
-        stats.maxEncodeNs = maxOf(stats.maxEncodeNs, System.nanoTime() - start)
+        val encodedAt = System.nanoTime()
+        stats.maxEncodeNs = maxOf(stats.maxEncodeNs, encodedAt - start)
         val before = aacTimeline.onInput(encoder.inputDrops == dropsBefore)
         if (before > 0) advanceRtp(before)
         for (index in payloads.indices) {
-            val payload = payloads[index]
-            if (!running.get() || !sendPayload(payload, stats)) return false
+            // 首包发送或回调也可能阻塞。同批后续包发出前重新检查，避免把过期帧补发到车机。
+            val now = if (index == 0) encodedAt else System.nanoTime()
+            pacer.skipIfLate(now)?.let { skipExternalSlots(it, aacTimeline) }
             val after = aacTimeline.onOutput()
+            if (after == AacOutputTimeline.DISCARD) continue
+            val payload = payloads[index]
+            if (!isRunning || !sendPayload(payload, stats)) return false
             if (after > 0) advanceRtp(after)
             if (real && !selfChecked) {
                 selfChecked = true
@@ -541,19 +555,23 @@ class AudioSender(
 
     // ---- 音频同步包（RTP 时间戳 ↔ NTP，每秒一个） ----
 
-    private fun startSyncLoop() {
+    private fun prepareSyncLoop() {
         if (controlPort <= 0) {
             log("AUDIO: 车机未下发 controlPort——不发同步包（只能靠音频包自带时间戳）")
             return
         }
         val client =
             try {
-                DatagramSocket().apply { connect(InetAddress.getByName(host), controlPort) }
+                DatagramSocket().apply {
+                    syncSocket = this
+                    connect(InetAddress.getByName(host), controlPort)
+                }
             } catch (error: Exception) {
+                syncSocket?.close()
+                syncSocket = null
                 log("AUDIO: 同步包套接字创建失败 - ${error.message}")
                 return
             }
-        syncSocket = client
         log("AUDIO: 同步包已启用 → $host:$controlPort（每 ${SYNC_INTERVAL_MILLIS}ms 一个，建立 RTP↔NTP 锚点）")
         val syncGate = UdpSendGate()
         val worker =
@@ -564,7 +582,7 @@ class AudioSender(
                     var syncFailures = 0L
                     var syncRecoveries = 0L
                     try {
-                        while (running.get() && !client.isClosed) {
+                        while (isRunning && !client.isClosed) {
                             val next = timestamp
                             val current = (next - samplesPerPacket).coerceAtLeast(0L)
                             val ntp = TimingServer.ntpNow()
@@ -600,26 +618,27 @@ class AudioSender(
                             Thread.sleep(SYNC_INTERVAL_MILLIS)
                         }
                     } catch (error: Exception) {
-                        if (running.get()) log("AUDIO: 同步包发送停止 - ${error.message}")
+                        if (isRunning) log("AUDIO: 同步包发送停止 - ${error.message}")
                     }
                 },
                 "audio-sync",
             )
         worker.isDaemon = true
-        worker.start()
         syncThread = worker
     }
 
     // ---- 采集循环 → 封包发送 ----
 
-    private fun runCaptureLoop() {
-        val recorder = record ?: return
+    private fun runCaptureLoop(
+        recorder: AudioRecord,
+        encoder: AacEncoder?,
+    ) {
         val frameBytes = framePcmBytes
         val pcm = ByteArray(frameBytes)
         // 诊断抽样节拍：PCM 约 125 包/s（每 20s 一次）；AAC 约 47 帧/s
         val diagnosticStride = if (codec == AudioCodec.AAC_LC) 600 else 1875
         try {
-            while (running.get()) {
+            while (isRunning) {
                 val read =
                     try {
                         recorder.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
@@ -663,7 +682,7 @@ class AudioSender(
                 // PCM 通路：采一段 = 发一包；AAC 通路：喂一帧 PCM，编码器可能吐出 0~N 帧
                 val payloads: List<ByteArray> =
                     if (codec == AudioCodec.AAC_LC) {
-                        val encoder = aacEncoder ?: break
+                        if (encoder == null) break
                         encoder.encode(pcm, frameBytes)
                     } else {
                         listOf(pcm)
@@ -673,14 +692,14 @@ class AudioSender(
                 // 一次性自检：把编码结果自己解一遍，证明比特流有效且非静音。
                 // 这是「车机无声」最需要的一条证据——如果自解码峰值是 0，问题在编码器，
                 // 如果自解码有声音而车机静音，问题在车机侧（会话/音量/路由）。
-                if (!selfChecked) {
+                if (encoder != null && !selfChecked) {
                     selfChecked = true
                     verifyEncodedFrame(payloads.first())
                 }
 
                 var sendFailed = false
                 for (payload in payloads) {
-                    if (!sendPayload(payload)) {
+                    if (!isRunning || !sendPayload(payload)) {
                         sendFailed = true
                         break
                     }
@@ -698,8 +717,6 @@ class AudioSender(
         } catch (error: Throwable) {
             // 后台线程未捕获异常会杀死整个进程——音频异常绝不允许冒泡
             log("AUDIO: 采集线程异常退出 - ${error.message}")
-        } finally {
-            stop()
         }
     }
 

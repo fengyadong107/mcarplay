@@ -25,6 +25,7 @@ class CarLifeAudioBridge(
 
     private val queue = LinkedBlockingQueue<Pending>(QUEUE_LIMIT)
     private val running = AtomicBoolean(false)
+    private var stopped = false
     private var thread: Thread? = null
     private var accepted = 0L
     private var dropped = 0L
@@ -42,14 +43,16 @@ class CarLifeAudioBridge(
     var mediaInitAtMs: Long = 0L
         private set
 
-    fun start() {
-        if (!running.compareAndSet(false, true)) return
-        sender.startExternalSource()
+    /** 发送端由会话在启动桥之前初始化。初始化期间若已断开，不再启动消费线程。 */
+    @Synchronized
+    fun start(): Boolean {
+        if (stopped || !sender.isRunning) return false
+        if (!running.compareAndSet(false, true)) return true
         val worker =
             Thread(
                 {
                     try {
-                        while (running.get()) {
+                        while (running.get() && sender.isRunning) {
                             val next = queue.poll(POLL_MILLIS, TimeUnit.MILLISECONDS)
                             if (next == null) {
                                 // 音乐停发但没有 STOP 时，靠空闲轮询把等待中的提示放出去。
@@ -61,6 +64,7 @@ class CarLifeAudioBridge(
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                     } finally {
+                        running.set(false)
                         mixer.reset()
                         sender.stopExternalSource()
                     }
@@ -70,6 +74,7 @@ class CarLifeAudioBridge(
         worker.isDaemon = true
         thread = worker
         worker.start()
+        return true
     }
 
     /** 会话中调整提示期间的音乐压低幅度；由工作线程在下一次处理时应用。 */
@@ -172,7 +177,9 @@ class CarLifeAudioBridge(
         )
     }
 
+    @Synchronized
     fun stop() {
+        stopped = true
         if (!running.compareAndSet(true, false)) return
         thread?.interrupt()
         thread = null
