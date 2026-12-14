@@ -69,6 +69,13 @@ still-redacted recent runtime history.
   on-device checks are in [the Arrizo 8 regression matrix](ARRIZO8-PROTOCOL-REGRESSION.md).
 - Source H.264 frames, video transport writes, native PCM chunks and sent audio
   packets are separate evidence. Writes do not prove receiver display or sound.
+- When available, `MEDIA_SAMPLE` includes process totals for `gcCount`, `gcTimeMs`,
+  `blockingGcCount` and `blockingGcTimeMs`. Compare consecutive records with the
+  same process ID. These background samples cannot attribute an individual stall to GC.
+- File logging uses one bounded writer. `debugLogDropped`, `debugLogWriteFailures`
+  and `debugLogReadFailures` count rejected lines and storage failures since process
+  start. An export waits up to two seconds for a queued file read before falling
+  back to available UI logs. A forced process exit can lose pending lines.
 - `SCREEN_OUTPUT` events and the snapshot field `screenSuspended` distinguish an
   intentional main-screen pause from transport stalling. While the head unit owns
   the screen, the report states that video is suspended instead of warning that no
@@ -147,12 +154,19 @@ still-redacted recent runtime history.
     At ~20 s the watchdog stops auto-remediation, logs `自动补救已用尽`, keeps the transport open and leaves the peer
     death decision to `TcpLiveness`. Main-screen pauses, orderly shutdown and session stop reset the watchdog without
     warning. These lines contain counts and classifications only.
-  - `VIDEO: 透传队列已满` when the 8-frame passthrough backlog overflows: current depth, whether the dropped frame was
-    a key frame, whether the path was passthrough or transcoding and the last socket write duration (to tell a slow
-    receiver/link from a slow local pipeline; both the passthrough and the encoded/transcoded write paths update it).
-    A newer IDR replaces the queued stale frames so it becomes the only recovery point, and the decoder-discontinuity
-    flag travels atomically with the first frame queued after a drop. Overflow also asks CarWith for a key frame, at
-    most once per second, off the CarLife reader thread;
+  - `VIDEO: 透传队列已满` records overflow of the 16-frame queue. A fresh IDR replaces the remaining backlog after
+    a dropped frame. While the phone owns the screen and the source keeps producing frames, the sender can retry
+    an unanswered IDR request once, at least one second after the previous request completed. `waitMs` measures
+    overflow to IDR admission. The stage maxima `queueMaxMs`, `lockMaxMs`, `sealMaxMs`, and `socketMaxMs` measure
+    queue residence, lock wait, packet preparation including encryption, and transport writes including flush.
+    Peaks can come from different frames.
+  - `AUDIO: 外部 PCM 推流中` includes a 30-second window of real and silence input slots, maximum delay after a
+    scheduled wake-up, AAC and UDP peak durations in microseconds, the gap between mixed PCM submissions,
+    queued audio duration and oldest consumed chunk age in milliseconds. For MEDIA blocks that reach the sender,
+    `sourceGapMaxMs` measures gaps at the bridge input, excluding STOP, and `bridgeMaxMs` includes waiting for
+    the bridge worker, resampling and mixing. `staleDropMs` counts trimmed music,
+    `overflowChunks` counts queue overflows and `aacInputDropTotal` is cumulative for the encoder. Check MEDIA
+    STOP and INIT around a gap before treating silence slots as lost music.
   - `VIDEO: 车机经屏幕数据口回传` / `车机关闭了屏幕数据口` when the receiver writes to or closes the video data port;
   - `TIMING:` drift of the receiver's clock against the phone's monotonic clock, and the timesync request interval;
   - `EVENT: 首次收到车机命令` (the structure of each new command type, never its values), `EVENT: 本轮车机命令统计`,
@@ -347,6 +361,11 @@ does not prove that attempt created the failing thread. Inspect the stack and ti
 报告包含最近进程关键事件、阶段错误码、输入/发送计数、内存采样、堆栈和系统退出记录；
 无需电脑、root 或 Shizuku，不会自动上传。“显示日志”只影响界面；长按日志导出按钮可取更大历史。
 维护者可用上述离线脚本生成摘要。
+
+排查断音时，先对照 MEDIA 停止、初始化和手机解锁时间，再看音频 30 秒窗口内的输入间隔、队龄、过期音乐回收量、
+唤醒延迟、AAC 和 UDP 耗时。视频队满后的 `waitMs` 记录新关键帧入队前的等待时间。排队、锁等待、加密封包和
+网络写入的峰值可能来自不同帧。对比同一进程相邻 `MEDIA_SAMPLE` 的 GC 累计值可辅助排查。
+若 `debugLogDropped`、`debugLogWriteFailures` 或 `debugLogReadFailures` 大于零，请同时核对日志完整性。
 
 推流时运行日志还会记录 CarWith 与手机编码器的 SPS/PPS 特征、透传/转码码流统计（含车机要关键帧距上个 IDR 的时间）、
 车机时钟漂移、车机命令统计与结构、屏幕数据口回传或关闭，以及每分钟的 Wi-Fi 信号/速率、温控与电量（不含 SSID/BSSID）。

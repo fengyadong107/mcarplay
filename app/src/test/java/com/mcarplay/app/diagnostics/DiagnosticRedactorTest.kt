@@ -1,11 +1,33 @@
 package com.mcarplay.app.diagnostics
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiagnosticRedactorTest {
+    @Test
+    fun performanceCountersRemainNumericAndMissingCountersStayAbsent() {
+        val record = JSONObject()
+        addGcStats(record) {
+            when (it) {
+                "art.gc.gc-count" -> "0"
+                "art.gc.gc-time" -> "42"
+                "art.gc.blocking-gc-count" -> "unsupported"
+                else -> error("unavailable")
+            }
+        }
+        val redactor = DiagnosticRedactor()
+        val safe = JSONObject(redactor.redact(record.toString()))
+        assertEquals(0L, safe.getLong("gcCount"))
+        assertEquals(42L, safe.getLong("gcTimeMs"))
+        assertFalse(safe.has("blockingGcCount"))
+        assertFalse(safe.has("blockingGcTimeMs"))
+        val counters = "debugLogDropped=3 debugLogWriteFailures=0 debugLogReadFailures=1 queueMaxMs=520 ageMaxMs=800"
+        assertEquals(counters, redactor.redact(counters))
+    }
+
     @Test
     fun sourceStartupDiagnosticsRetainFixedPortAndPermissionEvidence() {
         val text =

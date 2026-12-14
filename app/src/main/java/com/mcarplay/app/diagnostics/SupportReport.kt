@@ -43,6 +43,8 @@ object SupportReport {
         maxLogBytes: Int = 512_000,
         knownNames: List<String> = emptyList(),
     ): String {
+        // runtimeLog 先经过诊断队列再进入文件队列，按同一顺序等待，避免漏掉导出前的日志。
+        val journal = ConnectionDiagnostics.history()
         val log = DebugFileLog.readRecent(context, maxLogBytes, currentSessionOnly).orEmpty()
         val summary =
             listOfNotNull(
@@ -64,11 +66,11 @@ object SupportReport {
                         emptyMap()
                     },
             summary = summary,
-            journal = ConnectionDiagnostics.history(),
+            journal = journal,
             log = if (log.isBlank()) "[file log unavailable; using UI fallback]\n$fallback" else log,
             exitInfo = exitInfo(context),
             scope = scope,
-            storage = ConnectionDiagnostics.storageStatus(),
+            storage = "${ConnectionDiagnostics.storageStatus()} ${DebugFileLog.storageStatus()}",
             knownNames = knownNames,
             redact = !DiagnosticExportPolicy.unredacted,
         )

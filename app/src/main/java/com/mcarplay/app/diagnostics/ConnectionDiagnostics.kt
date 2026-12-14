@@ -158,9 +158,29 @@ object ConnectionDiagnostics {
                 .put("javaHeapUsedBytes", runtime.totalMemory() - runtime.freeMemory())
                 .put("nativeHeapBytes", android.os.Debug.getNativeHeapAllocatedSize())
                 .put("threadCountApprox", Thread.activeCount())
+            if (record.optString("event") == "MEDIA_SAMPLE") {
+                // 仅在后台采样，按同一进程相邻样本求差。ROM 不支持时留空，不把未知记成 0。
+                addGcStats(record) { android.os.Debug.getRuntimeStat(it) }
+            }
             journal?.append(record.toString())
         } catch (_: Exception) {
             writeFailures++
         }
     }
+}
+
+internal fun addGcStats(
+    record: JSONObject,
+    read: (String) -> String?,
+) {
+    fun counter(
+        key: String,
+        stat: String,
+    ) {
+        runCatching { read("art.gc.$stat")?.toLongOrNull() }.getOrNull()?.takeIf { it >= 0 }?.let { record.put(key, it) }
+    }
+    counter("gcCount", "gc-count")
+    counter("gcTimeMs", "gc-time")
+    counter("blockingGcCount", "blocking-gc-count")
+    counter("blockingGcTimeMs", "blocking-gc-time")
 }

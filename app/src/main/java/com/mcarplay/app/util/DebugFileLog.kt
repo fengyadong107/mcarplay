@@ -3,34 +3,27 @@ package com.mcarplay.app.util
 import android.content.Context
 import com.mcarplay.app.diagnostics.RotatingTextFile
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * 全局调试文件日志（files/main_debug.log）。
  *
  * 荣耀机型 logcat 被 HKS 加密，本文件是 adb 侧唯一调试通道（run-as 读取）。
- * MainActivity 与 CarPlayService（投影生命周期诊断）共用同一把锁，避免同文件并发写交叉。
+ * MainActivity 与 CarPlayService 共用一个后台队列，避免文件读写阻塞音视频和界面线程。
  */
 object DebugFileLog {
-    private val lock = Any()
-    private val timestamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private val writer = AsyncLogWriter()
 
     /**
-     * 调试桥 tap：每条落盘的日志同步交给监听者（**远程调试变体**在 Application 里安装；
-     * 日常/发布变体恒为 null，零开销）。seq 单调递增——断线重连按 seq 回补。
-     * 监听者在写锁外被调用、异常被吞：绝不能让它拖慢或打断文件写入。
+     * 调试桥 tap：入队时记住 remote 监听者，落盘成功后在写线程依次回调，异常隔离。
+     * 仅有监听者时分配连续 seq，供断线重连回补。
      */
     @Volatile
     var tap: ((seq: Long, line: String) -> Unit)? = null
 
-    private val sequence =
-        java.util.concurrent.atomic
-            .AtomicLong(0)
+    /** 最近交给监听者的序号（0 = 本进程尚无回调）。 */
+    val lastSeq: Long get() = writer.lastSeq
 
-    /** 最近一条已落盘日志的序号（0 = 本进程尚无日志）。 */
-    val lastSeq: Long get() = sequence.get()
+    internal fun storageStatus(): String = writer.storageStatus()
 
     /**
      * 「本次进程启动」标记行。日志文件跨进程保留（最多 2MB），用户反馈问题时
@@ -49,24 +42,24 @@ object DebugFileLog {
 
     /**
      * 读文件尾部原始字节（远程调试桥 `log_file.req` 用，最大 [maxBytes]）。
-     * 与写线程并发安全：只读不写；文件不存在返回 null。
+     * 文件不存在时返回空数组。读取失败或队列等待超时返回 null。
      */
     fun readTail(
         context: Context,
         maxBytes: Int,
     ): ByteArray? =
-        runCatching {
+        writer.readAfterPending {
             val file = File(context.filesDir, "main_debug.log")
-            if (!file.isFile) return null
+            if (!file.isFile) return@readAfterPending ByteArray(0)
             val len = file.length()
             val start = if (len <= maxBytes) 0L else len - maxBytes
             file.inputStream().use { input ->
                 input.channel.position(start)
                 input.readBytes()
             }
-        }.getOrNull()
+        }
 
-    /** 进程内唯一实例（在 [lock] 内惰性创建）：每行日志不再新建 File/RotatingTextFile。 */
+    /** 只由 [writer] 的后台线程访问，连首次获取 filesDir 也不占用调用线程。 */
     private var store: RotatingTextFile? = null
 
     private fun store(context: Context): RotatingTextFile =
@@ -82,7 +75,7 @@ object DebugFileLog {
         currentSessionOnly: Boolean,
     ): String? =
         runCatching {
-            val text = synchronized(lock) { store(context).read(maxBytes) }
+            val text = writer.readAfterPending { store(context).read(maxBytes) } ?: return null
             if (currentSessionOnly) currentSessionSlice(text) else text
         }.getOrNull()
 
@@ -100,15 +93,8 @@ object DebugFileLog {
         message: String,
     ) {
         try {
-            val stamped =
-                synchronized(lock) {
-                    val line = "[" + timestamp.format(Date()) + "] " + message
-                    store(context).append(line)
-                    line
-                }
-            tap?.let { listener ->
-                runCatching { listener(sequence.incrementAndGet(), stamped) }
-            }
+            val app = context.applicationContext
+            writer.append(message, tap) { store(app).append(it) }
         } catch (_: Throwable) {
         }
     }
