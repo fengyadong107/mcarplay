@@ -3,6 +3,7 @@ package com.mcarplay.app.carlife
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -99,6 +100,84 @@ class CarLifeVideoParserTest {
         assertTrue(frame.isCodecConfig)
         assertTrue(frame.keyFrame)
         assertEquals(1280 to 720, frame.dimensions())
+    }
+
+    @Test
+    fun dimensionsFollowSpsChangesWithinOnePacketAndCacheInvalidResults() {
+        val parser = CarLifeVideoParser()
+        val start = byteArrayOf(0, 0, 0, 1)
+        val slice = start + byteArrayOf(0x41, 0x98.toByte())
+        // 长度可装入 avcC，但位流不足以解出尺寸，同样缓存解析失败的结果。
+        val invalid = sps.copyOf(4)
+        val smaller =
+            H264BitWriter()
+                .bits(66, 8)
+                .bits(0, 8)
+                .bits(31, 8)
+                .ue(0)
+                .ue(0)
+                .ue(0)
+                .ue(0)
+                .ue(1)
+                .bit(0)
+                .ue(39)
+                .ue(29)
+                .bit(1)
+                .bit(1)
+                .bit(0)
+                .bit(0)
+                .nal(0x67)
+        val frames =
+            parser.push(
+                1,
+                start + sps + slice + slice + start + sps + slice + start + smaller + slice +
+                    start + invalid + slice + slice + start + sps + slice,
+            ) + parser.flush()
+        val first = frames[0].dimensions()
+        assertEquals(1280 to 720, first)
+        assertSame(first, frames[0].dimensions())
+        assertSame(first, frames[1].dimensions())
+        assertSame(first, frames[2].dimensions())
+        assertEquals(640 to 480, frames[3].dimensions())
+        assertNull(frames[4].dimensions())
+        assertNull(frames[5].dimensions())
+        assertEquals(first, frames[6].dimensions())
+        assertEquals(640 to 480, frames[0].copy(sps = smaller).dimensions())
+        assertNull(frames[0].copy(sps = null).dimensions())
+    }
+
+    @Test
+    fun oversizedFragmentedAccessUnitDoesNotReplaceLastEmittedParameterSets() {
+        val parser = CarLifeVideoParser()
+        val start = byteArrayOf(0, 0, 0, 1)
+        val idr = start + byteArrayOf(0x65, 0x88.toByte())
+        val pps = byteArrayOf(0x68, 0xCE.toByte(), 0x06, 0xE2.toByte())
+        val first = (parser.push(1, start + sps + start + pps + idr) + parser.flush()).single()
+
+        assertTrue(parser.push(2, start + byteArrayOf(0x68, 0x11) + start + byteArrayOf(0x67, 0x42)).isEmpty())
+        assertTrue(parser.push(2, ByteArray(4 * 1024 * 1024) { 0x55 }).isEmpty())
+        val recovered = (parser.push(2, idr) + parser.flush()).single()
+        assertTrue(idr.contentEquals(recovered.data))
+        assertSame(first.sps, recovered.sps)
+        assertSame(first.pps, recovered.pps)
+        assertSame(first.dimensions(), recovered.dimensions())
+    }
+
+    @Test
+    fun onlyParserConfirmedSingleNonIdrSlicesSkipSplitting() {
+        val parser = CarLifeVideoParser()
+        val start = byteArrayOf(0, 0, 1)
+        val slice = start + byteArrayOf(0x41, 0x98.toByte())
+        val more = start + byteArrayOf(0x41, 0x40)
+        val idr = start + byteArrayOf(0x65, 0x88.toByte())
+        val aud = start + byteArrayOf(0x09, 0x10)
+        val units = parser.push(1, idr + slice + slice + more + aud + slice) + parser.flush()
+        assertEquals(listOf(false, true, false, false), units.map { it.toExternalVideoFrame().singleNonIdrSlice })
+        val single = units[1]
+        val external = single.toExternalVideoFrame()
+        assertSame(single.data, external.data)
+        assertFalse(single.copy(data = aud + slice).toExternalVideoFrame().singleNonIdrSlice)
+        assertFalse(external.copy(data = slice + more).singleNonIdrSlice)
     }
 
     @Test

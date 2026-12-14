@@ -1,6 +1,7 @@
 package com.mcarplay.app.carlife
 
 import com.mcarplay.app.video.ExternalVideoFrame
+import com.mcarplay.app.video.hasInvalidAvcCParameter
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 
@@ -11,7 +12,12 @@ data class CarLifeVideoAccessUnit(
     val keyFrame: Boolean,
     val sps: ByteArray?,
     val pps: ByteArray?,
+    private val parsedDimensions: Pair<Int, Int>? = sps?.let(::spsDimensions),
+    private val parsedSps: ByteArray? = sps,
 ) {
+    // 不放进主构造器：copy(data = ...) 换过内容后不能再沿用原始 NAL 布局。
+    internal var singleNonIdrSlice = false
+
     val isCodecConfig: Boolean
         get() = sps != null && pps != null
 
@@ -22,9 +28,10 @@ data class CarLifeVideoAccessUnit(
             timestampUs = timestamp * 1_000_000L,
             sps = sps,
             pps = pps,
-        )
+        ).also { it.singleNonIdrSlice = singleNonIdrSlice }
 
-    fun dimensions(): Pair<Int, Int>? = sps?.let(::spsDimensions)
+    // JoinGate 只补 data 时可沿用缓存（含解析失败的 null），替换 SPS 时重新解析。
+    fun dimensions(): Pair<Int, Int>? = if (sps === parsedSps) parsedDimensions else sps?.let(::spsDimensions)
 }
 
 /**
@@ -45,6 +52,7 @@ class CarLifeVideoParser {
     private var annexBBuffer = ByteArray(0)
     private var annexBTimestamp: Long? = null
     private var latestSps: ByteArray? = null
+    private var latestDimensions: Pair<Int, Int>? = null
     private var latestPps: ByteArray? = null
 
     /** 包/帧尺寸诊断（取走即清零）。用于判断 CarWith 是否把一帧拆成很多小包——
@@ -207,28 +215,14 @@ class CarLifeVideoParser {
         pendingHasVcl = pendingHasVcl || isVcl
         when (type) {
             5 -> pendingHasIdr = true
-            7 -> {
-                pendingSps = nal
-                latestSps = nal
-            }
-
-            8 -> {
-                pendingPps = nal
-                latestPps = nal
-            }
+            7 -> pendingSps = nal
+            8 -> pendingPps = nal
         }
         val total =
             pendingNals.sumOf {
                 it.size + ANNEX_B_START_CODE.size
             }
-        if (total > MAX_ACCESS_UNIT_BYTES) {
-            pendingNals.clear()
-            pendingTimestamp = null
-            pendingHasVcl = false
-            pendingHasIdr = false
-            pendingSps = null
-            pendingPps = null
-        }
+        if (total > MAX_ACCESS_UNIT_BYTES) resetAccessUnit()
     }
 
     private fun flushAccessUnit(target: MutableList<CarLifeVideoAccessUnit>) {
@@ -242,6 +236,15 @@ class CarLifeVideoParser {
             bytes.put(ANNEX_B_START_CODE)
             bytes.put(nal)
         }
+        // CarWith 后续 IDR 可能不再带参数集。整帧通过长度检查才更新缓存，避免新旧参数混用。
+        val invalidParameters = (pendingSps != null || pendingPps != null) && hasInvalidAvcCParameter(pendingNals)
+        if (!invalidParameters) {
+            pendingSps?.let { sps ->
+                if (!sps.contentEquals(latestSps)) latestDimensions = spsDimensions(sps)
+                latestSps = sps
+            }
+            pendingPps?.let { latestPps = it }
+        }
         target +=
             CarLifeVideoAccessUnit(
                 timestamp = timestamp,
@@ -249,9 +252,10 @@ class CarLifeVideoParser {
                 keyFrame = pendingHasIdr,
                 // Repeated parameter sets are not required in every frame, but
                 // keeping the latest pair lets VideoSender build avcC reliably.
-                sps = pendingSps ?: latestSps,
-                pps = pendingPps ?: latestPps,
-            )
+                sps = latestSps,
+                pps = latestPps,
+                parsedDimensions = if (invalidParameters) null else latestDimensions,
+            ).also { it.singleNonIdrSlice = pendingNals.size == 1 && pendingHasVcl && !pendingHasIdr }
         statAccessUnits++
         statAccessUnitBytes += bytes.position()
         if (bytes.position() > statAccessUnitMax) statAccessUnitMax = bytes.position()
@@ -320,7 +324,10 @@ internal fun firstMbInSlice(
 ): Int? = sliceHeaderUe(nal, index = 0, offset = offset)
 
 /** slice_type（0–9；%5：0=P 1=B 2=I 3=SP 4=SI），只解析切片头前缀。 */
-internal fun sliceType(nal: ByteArray): Int? = sliceHeaderUe(nal, index = 1)
+internal fun sliceType(
+    nal: ByteArray,
+    offset: Int = 0,
+): Int? = sliceHeaderUe(nal, index = 1, offset = offset)
 
 private fun sliceHeaderUe(
     nal: ByteArray,

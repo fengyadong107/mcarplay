@@ -57,7 +57,7 @@ internal class PassthroughStreamStats {
     private var transcodedKeyFrames = 0L
     private val transcodeRequestGaps = ArrayList<Long>()
 
-    /** 记一帧已发出的透传访问单元（NAL 不含起始码）。 */
+    /** 记一帧已发出的透传访问单元。常规 NAL 不含起始码，单片快路径直接读带 4 字节起始码的原始帧。 */
     @Synchronized
     fun onFrameSent(
         nalUnits: List<ByteArray>,
@@ -67,6 +67,7 @@ internal class PassthroughStreamStats {
         writeMillis: Long = 0L,
         queueDepth: Int = 0,
         queueMillis: Long = 0,
+        singleNonIdrSlice: ByteArray? = null,
     ) {
         frames++
         totalBytes += bytes
@@ -102,17 +103,16 @@ internal class PassthroughStreamStats {
         var hasPps = false
         var hasAud = false
         var hasSei = false
+        if (singleNonIdrSlice != null) {
+            slices++
+            recordSlice(singleNonIdrSlice, offset = 4)
+        }
         for (nal in nalUnits) {
             if (nal.isEmpty()) continue
             when (val type = nal[0].toInt() and 0x1F) {
                 1, 5 -> {
                     slices++
-                    when (sliceType(nal)?.rem(5)) {
-                        0 -> sliceP++
-                        1 -> sliceB++
-                        2 -> sliceI++
-                        else -> sliceOther++
-                    }
+                    recordSlice(nal)
                 }
                 6 -> hasSei = true
                 7 -> hasSps = true
@@ -128,6 +128,18 @@ internal class PassthroughStreamStats {
         if (hasAud) audFrames++
         if (hasSei) seiFrames++
         if (keyFrame && firstIdrNals == null) firstIdrNals = describeNals(nalUnits)
+    }
+
+    private fun recordSlice(
+        nal: ByteArray,
+        offset: Int = 0,
+    ) {
+        when (sliceType(nal, offset)?.rem(5)) {
+            0 -> sliceP++
+            1 -> sliceB++
+            2 -> sliceI++
+            else -> sliceOther++
+        }
     }
 
     /** 记一次车机 `forceKeyFrame`；返回距上一个已发 IDR 的毫秒数（尚无 IDR 时为 null）。 */

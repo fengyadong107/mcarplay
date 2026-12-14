@@ -39,6 +39,18 @@ class PassthroughStreamStatsTest {
     }
 
     @Test
+    fun singleSliceAnnexBStatsMatchSplitNals() {
+        val split = PassthroughStreamStats()
+        val direct = PassthroughStreamStats()
+        for (slice in listOf(pSlice, bSlice, byteArrayOf(0x41, 0x88.toByte(), 0x80.toByte()), byteArrayOf(0x41))) {
+            val data = byteArrayOf(0, 0, 0, 1) + slice
+            split.onFrameSent(listOf(slice), false, 50)
+            direct.onFrameSent(emptyList(), false, 50, bytes = data.size, singleNonIdrSlice = data)
+        }
+        assertEquals(split.summary(), direct.summary())
+    }
+
+    @Test
     fun keyFrameRequestGapIsMeasuredFromLastSentIdr() {
         val stats = PassthroughStreamStats()
         assertNull(stats.onReceiverKeyFrameRequest(10, transcoding = false))

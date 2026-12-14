@@ -2,8 +2,13 @@ package com.mcarplay.app.video
 
 import com.mcarplay.app.airplay.AirPlayCrypto
 import com.mcarplay.app.airplay.StreamFrameCipher
+import com.mcarplay.app.carlife.CarLifeJoinGate
+import com.mcarplay.app.carlife.CarLifeVideoParser
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.EOFException
@@ -33,6 +38,148 @@ class VideoPassthroughQueueTest {
     }
 
     private val key = ByteArray(32) { (it * 13 + 7).toByte() }
+
+    @Test
+    fun bareIdrRecoversLastGoodParserConfigAfterMalformedAndDuplicateParameters() {
+        val parser = CarLifeVideoParser()
+        val gate = CarLifeJoinGate()
+        val start = byteArrayOf(0, 0, 0, 1)
+        val sps = byteArrayOf(0x67, 0x42, 0x80.toByte(), 31, 0xDA.toByte(), 1, 0x40, 0x16, 0xE9.toByte(), 0xA8.toByte(), 0x28, 0x30)
+        val pps = byteArrayOf(0x68, 0xCE.toByte(), 6, 0xE2.toByte())
+        val badSps = start + byteArrayOf(0x67, 0x42)
+        val headerOnlyPps = start + byteArrayOf(0x68)
+        val badPps = headerOnlyPps + ByteArray(65_535) { 0x55 }
+        val otherSps = start + sps.copyOf().also { it[3] = 42 }
+        val otherPps = start + byteArrayOf(0x68, 0x11)
+
+        fun idr(tag: Int) = start + byteArrayOf(0x65, tag.toByte())
+
+        fun slice(tag: Int) = start + byteArrayOf(0x41, tag.toByte())
+
+        // 首帧之后的恢复点都是裸 IDR。重复参数在首项、末项损坏时都应丢整帧。
+        val stream =
+            start + sps + start + pps + idr(0x80) +
+                badSps + slice(0x81) + idr(0x82) + slice(0x83) +
+                otherSps + badSps + otherPps + idr(0x84) + slice(0x85) +
+                badSps + otherSps + otherPps + idr(0x86) + idr(0x87) +
+                otherSps + otherPps + badPps + slice(0x88) + idr(0x89) + slice(0x8A) +
+                headerOnlyPps + slice(0x8B) + idr(0x8C) + slice(0x8D)
+        val units = (parser.push(1, stream) + parser.flush()).map { gate.admit(it)!! }
+        val first = units.first()
+        assertEquals(1280 to 720, first.dimensions())
+        for (index in listOf(1, 4, 6, 8, 11)) assertNull(units[index].dimensions())
+        for (index in listOf(2, 5, 7, 9, 12)) {
+            assertSame(first.sps, units[index].sps)
+            assertSame(first.pps, units[index].pps)
+            assertSame(first.dimensions(), units[index].dimensions())
+        }
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val sender = sender(receiver, externalSource = { true })
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use { car ->
+                    car.soTimeout = 2_000
+                    units.forEach { assertTrue(sender.submitExternalFrame(it.toExternalVideoFrame())) }
+                    val configs = mutableListOf<ByteArray>()
+                    val received = readVideoFrames(car, expected = 8, configs = configs)
+                    assertEquals(listOf(0x80, 0x82, 0x83, 0x87, 0x89, 0x8A, 0x8C, 0x8D), received.map { it.sliceTag })
+                    assertEquals(5, configs.size)
+                    assertTrue(configs.all { it.contentEquals(configs.first()) })
+                    for (index in listOf(1, 3, 4, 6)) {
+                        val frame = received[index]
+                        val expected = packLengthPrefixed(listOf(sps, pps, byteArrayOf(0x65, frame.sliceTag.toByte())))
+                        assertArrayEquals(expected, frame.plain)
+                    }
+                }
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
+    fun invalidParameterLengthsWaitForFreshConfigAndIdrWithoutStoppingTheStream() {
+        val start = byteArrayOf(0, 0, 0, 1)
+        val sps = keyFrame(0).sps!!
+        val pps = keyFrame(0).pps!!
+        val oversized = ByteArray(65_536) { 0x55 }
+
+        fun invalid(
+            badSps: ByteArray,
+            badPps: ByteArray,
+        ) = ExternalVideoFrame(start + badSps + start + badPps + start + byteArrayOf(0x65, 0x01), true, 0)
+
+        val frames =
+            listOf(
+                invalid(sps.copyOf(1), pps),
+                invalid(sps.copyOf(2), pps),
+                invalid(sps.copyOf(3), pps),
+                keyFrame(10),
+                invalid(oversized.copyOf().also { it[0] = 0x67 }, pps),
+                ExternalVideoFrame(start + byteArrayOf(0x65, 11), true, 0),
+                ExternalVideoFrame(start + sps + start + pps, false, 0),
+                ExternalVideoFrame(start + byteArrayOf(0x41, 12), false, 0),
+                ExternalVideoFrame(start + byteArrayOf(0x65, 13), true, 0),
+                invalid(sps, oversized.also { it[0] = 0x68 }),
+                ExternalVideoFrame(start + byteArrayOf(0x41, 14), false, 0),
+                ExternalVideoFrame(start + byteArrayOf(0x65, 15), true, 0, sps, pps),
+                pFrame(16),
+            )
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val sender = sender(receiver, externalSource = { true })
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use { car ->
+                    car.soTimeout = 2_000
+                    frames.forEach { assertTrue(sender.submitExternalFrame(it)) }
+                    val configs = mutableListOf<ByteArray>()
+                    val received = readVideoFrames(car, expected = 4, configs = configs)
+                    assertEquals(listOf(10, 13, 15, 16), received.map { it.sliceTag })
+                    assertEquals(3, configs.size)
+                    assertTrue(configs.all { it.contentEquals(configs.first()) })
+                    assertTrue(sender.isRunning)
+                }
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
+    fun joinedIdrSingleAndMultiSliceFramesKeepWireBytesAndOriginalAnnexB() {
+        val parser = CarLifeVideoParser()
+        parser.push(1, keyFrame(0).data)
+        parser.flush()
+        val start = byteArrayOf(0, 0, 1)
+        val idr = start + byteArrayOf(0x65, 0x88.toByte())
+        val slice = start + byteArrayOf(0x41, 0x98.toByte()) + ByteArray(65_535) { 0x55 }
+        val multi = start + byteArrayOf(0x41, 0x98.toByte()) + start + byteArrayOf(0x41, 0x40)
+        val gate = CarLifeJoinGate()
+        val frames =
+            (parser.push(2, idr + slice + multi) + parser.flush())
+                .map { gate.admit(it)!!.toExternalVideoFrame() }
+        assertEquals("SPS+PPS", gate.filledAtLastJoin)
+        assertEquals(listOf(false, true, false), frames.map { it.singleNonIdrSlice })
+        val originals = frames.map { it.data.copyOf() }
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val sender = sender(receiver, externalSource = { true })
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use { car ->
+                    car.soTimeout = 2_000
+                    frames.forEach { assertTrue(sender.submitExternalFrame(it)) }
+                    val received = readVideoFrames(car, frames.size)
+                    assertEquals(frames.size, received.size)
+                    for (index in frames.indices) {
+                        assertArrayEquals(packLengthPrefixed(AnnexB.split(originals[index])), received[index].plain)
+                        assertArrayEquals(originals[index], frames[index].data)
+                    }
+                }
+            } finally {
+                sender.stop()
+            }
+        }
+    }
 
     @Test
     fun aNewerIdrReplacesQueuedStaleFramesAndIsTheOnlyRecoveryPoint() {
@@ -295,12 +442,14 @@ class VideoPassthroughQueueTest {
 
     private data class VideoFrame(
         val sliceTag: Int,
+        val plain: ByteArray,
     )
 
     /** 从数据口读 [expected] 个视频帧（跳过 keepAlive/config），解密后返回每帧的切片 tag。 */
     private fun readVideoFrames(
         socket: Socket,
         expected: Int,
+        configs: MutableList<ByteArray>? = null,
     ): List<VideoFrame> {
         val input: InputStream = socket.getInputStream()
         val frames = ArrayList<VideoFrame>()
@@ -310,10 +459,11 @@ class VideoPassthroughQueueTest {
             val bodySize = ByteBuffer.wrap(header, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int
             val opcode = header[4].toInt() and 0xFF
             val body = readExactly(input, bodySize) ?: break
+            if (opcode == 1) configs?.add(body)
             if (opcode != 0) continue
             val plain = AirPlayCrypto.chachaOpen(key, AirPlayCrypto.nonce64(counter), body, header)
             counter++
-            frames += VideoFrame(sliceTagOf(plain))
+            frames += VideoFrame(sliceTagOf(plain), plain)
         }
         return frames
     }

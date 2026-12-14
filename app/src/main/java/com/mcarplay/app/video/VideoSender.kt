@@ -1137,6 +1137,9 @@ class VideoSender(
         try {
             val client = socket ?: return
             val output = client.getOutputStream()
+            // 坏参数集之后，配置和 IDR 可能分帧到达。恢复状态只属于透传线程，不改转码器的配置状态。
+            var awaitingValidConfig = false
+            var awaitingIdr = false
             while (running.get() && !client.isClosed) {
                 val entry = externalQueue.poll(250)
                 // 转码中：帧改喂解码器，数据口（含 keepAlive）由编码线程独占
@@ -1172,8 +1175,11 @@ class VideoSender(
                     maybeSendKeepAlive(output)
                     continue
                 }
-                var nalUnits = idr ?: splitAnnexB(frame.data)
-                if (nalUnits.isEmpty()) continue
+                // 单个非 IDR 切片无需重扫 Annex B 或复制出 NAL，原始帧仍可供转码和统计使用。
+                val singleSlice = frame.data.takeIf { frame.singleNonIdrSlice }
+                val inline = idr ?: if (singleSlice != null) emptyList() else splitAnnexB(frame.data)
+                if (singleSlice == null && inline.isEmpty()) continue
+                var nalUnits = inline
                 if (frame.keyFrame && reprimePending.compareAndSet(true, false)) {
                     val inlined = withParameterSets(nalUnits, frame.sps, frame.pps)
                     log(
@@ -1182,20 +1188,41 @@ class VideoSender(
                     )
                     nalUnits = inlined
                     cachedVideoConfig = null
+                } else if (frame.keyFrame && awaitingValidConfig) {
+                    nalUnits = withParameterSets(nalUnits, frame.sps, frame.pps)
                 }
-                val sps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
-                val pps = nalUnits.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
+                // 补参可能替换原有的单项参数集，原始内联参数和补入的缓存都必须检查。
+                if (hasInvalidAvcCParameter(inline) || (nalUnits !== inline && hasInvalidAvcCParameter(nalUnits))) {
+                    if (!awaitingIdr) log("VIDEO: CarWith 参数集长度无效，等待新的 VideoConfig 和 IDR")
+                    awaitingValidConfig = true
+                    awaitingIdr = true
+                    maybeSendKeepAlive(output)
+                    continue
+                }
+                val sps = nalUnits.firstOrNull { (it[0].toInt() and 0x1F) == 7 }
+                val pps = nalUnits.firstOrNull { (it[0].toInt() and 0x1F) == 8 }
                 if (sps != null && pps != null) {
                     val config = buildAvcC(sps, pps)
-                    if (!config.contentEquals(cachedVideoConfig) && sendVideoConfigBytes(config, output)) {
+                    if ((awaitingValidConfig || !config.contentEquals(cachedVideoConfig)) && sendVideoConfigBytes(config, output)) {
+                        awaitingValidConfig = false
                         log(
                             "VIDEO: CarWith 参数集 ${PassthroughStreamStats.describeParameterSets(sps, pps)}" +
                                 "（发出时 level 补丁为 ${config[3].toInt() and 0xFF}）",
                         )
                     }
                 }
+                if (awaitingValidConfig || (awaitingIdr && !frame.keyFrame)) {
+                    maybeSendKeepAlive(output)
+                    continue
+                }
                 if (!configSent) continue
-                val packed = packLengthPrefixed(nalUnits)
+                awaitingIdr = false
+                val packed =
+                    if (singleSlice != null) {
+                        ByteBuffer.wrap(singleSlice.copyOf()).putInt(singleSlice.size - 4).array()
+                    } else {
+                        packLengthPrefixed(nalUnits)
+                    }
                 val writeStart = uptimeMs()
                 if (!sendPlainFrame(packed, output, writeStart)) continue
                 val now = uptimeMs()
@@ -1208,6 +1235,7 @@ class VideoSender(
                     now - writeStart,
                     externalQueue.depth,
                     queueMillis = dequeuedAt - entry.queuedAtMs,
+                    singleNonIdrSlice = singleSlice,
                 )
                 if (frame.keyFrame || sent <= 3 || sent % 150 == 0L) {
                     log("VIDEO: CarWith 帧 #$sent ${packed.size}B${if (frame.keyFrame) " (key)" else ""} 已发送")
