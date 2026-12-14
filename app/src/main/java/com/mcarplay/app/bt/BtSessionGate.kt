@@ -1,0 +1,70 @@
+package com.mcarplay.app.bt
+
+import java.io.Closeable
+
+/**
+ * 瑞虎 8Plus 可能在手机拨号期间回连，且仅回连能完成握手。不能因出站拨号拒收回连
+ * （2026-12-03 回退上游 8217081），也不能持锁等 connect() 或从监听线程关客户端的 socket。
+ */
+object BtSessionGate {
+    /** 任一路径拿到端点后暂停所有新探测，由 SessionController 在会话结束时清除。 */
+    @Volatile
+    var sessionActive: Boolean = false
+
+    /** 每条回连独立持有当前阶段的退役动作，锁内只移交所有权，不做 I/O。 */
+    private val incoming = mutableMapOf<Inbound, (String?) -> Unit>()
+
+    internal class Inbounds {
+        @Volatile
+        var generation = 0L
+            private set
+
+        /** accept 返回就记住世代，避免过目标过滤期间用户已断开，旧 socket 却登记到新一轮。 */
+        fun accept(
+            expectedGeneration: Long,
+            address: String?,
+            closeSocket: () -> Unit,
+        ): Inbound? =
+            synchronized(BtSessionGate) {
+                if (generation != expectedGeneration) return null
+                Inbound(this, address).also { incoming[it] = { closeSocket() } }
+            }
+
+        /** 一次取走该监听器的全部退役动作，包含尚未派发到工作线程的 socket。 */
+        fun detach(): List<(String?) -> Unit> =
+            synchronized(BtSessionGate) {
+                generation++
+                incoming.keys.filter { it.owner === this }.mapNotNull { incoming.remove(it) }
+            }
+    }
+
+    internal class Inbound(
+        val owner: Inbounds,
+        val address: String?,
+    ) : Closeable {
+        val isCurrent: Boolean get() = synchronized(BtSessionGate) { this in incoming }
+
+        /** 通道和会话依次就绪时更新退役动作。退役后迟到的发布不能复活旧条目。 */
+        fun publish(retire: (String?) -> Unit): Boolean =
+            synchronized(BtSessionGate) {
+                if (this !in incoming) return false
+                incoming[this] = retire
+                true
+            }
+
+        override fun close() {
+            // detach 已接手时，不能抢在异步 0xEA01 冲刷之前关闭通道。
+            val retire = synchronized(BtSessionGate) { incoming.remove(this) }
+            retire?.invoke(null)
+        }
+    }
+
+    /** 未拨号时沿用全局静默策略，避免在会话期间探测其它设备。 */
+    val outboundPaused: Boolean
+        @Synchronized get() = sessionActive || incoming.isNotEmpty()
+
+    /** 已拨通时只让出同一台车机的重复链路。地址不明、其他设备或已经结束的回连均不抢占。 */
+    @Synchronized
+    internal fun shouldYieldBeforeHandshake(address: String?): Boolean =
+        !address.isNullOrBlank() && incoming.keys.any { address.equals(it.address, ignoreCase = true) }
+}

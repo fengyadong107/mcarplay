@@ -1,0 +1,204 @@
+package com.mcarplay.app.bt
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+class BtSessionGateTest {
+    private val inbounds = BtSessionGate.Inbounds()
+
+    private fun accept(
+        address: String?,
+        closeSocket: () -> Unit = {},
+    ): BtSessionGate.Inbound = requireNotNull(inbounds.accept(inbounds.generation, address, closeSocket))
+
+    @Test
+    fun inboundDuringDialWinsBeforeOutboundHandshakeEvenBeforeWorkerStarts() {
+        val dialing = CountDownLatch(1)
+        val connected = CountDownLatch(1)
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val yieldOutbound =
+                worker.submit(
+                    Callable {
+                        assertFalse(BtSessionGate.outboundPaused)
+                        dialing.countDown()
+                        assertTrue(connected.await(2, TimeUnit.SECONDS))
+                        BtSessionGate.shouldYieldBeforeHandshake(ADDRESS)
+                    },
+                )
+            assertTrue(dialing.await(2, TimeUnit.SECONDS))
+            accept(ADDRESS.lowercase()).use {
+                assertTrue(BtSessionGate.outboundPaused)
+                connected.countDown()
+                assertTrue(yieldOutbound.get(2, TimeUnit.SECONDS))
+            }
+            assertFalse(BtSessionGate.outboundPaused)
+        } finally {
+            connected.countDown()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun failedInboundBeforeConnectReturnsLeavesTheDialUsable() {
+        assertThrows(IOException::class.java) {
+            accept(ADDRESS).use {
+                assertTrue(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+                throw IOException("stream unavailable")
+            }
+        }
+        assertFalse(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+        assertFalse(BtSessionGate.outboundPaused)
+    }
+
+    @Test
+    fun detachAndRestartInvalidatePendingSocketAndLateWorkerWithoutTouchingNewInbound() {
+        val generation = inbounds.generation
+        var closed = 0
+        val old = accept(ADDRESS) { closed++ }
+        val detached = inbounds.detach()
+        assertFalse(BtSessionGate.outboundPaused)
+        assertTrue(inbounds.detach().isEmpty()) // stop 不重复接管 detach 的 socket
+        accept(ADDRESS).use { current ->
+            assertNull(inbounds.accept(generation, ADDRESS) {})
+            assertFalse(old.isCurrent)
+            assertFalse(old.publish { throw AssertionError("stale channel") })
+            detached.single()(null)
+            old.close()
+            assertEquals(1, closed)
+            assertTrue(current.isCurrent)
+            assertTrue(BtSessionGate.outboundPaused)
+            assertTrue(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+        }
+        assertFalse(BtSessionGate.outboundPaused)
+    }
+
+    @Test
+    fun oldSocketClosingDoesNotHoldTheGateOrReleaseANewListener() {
+        val closing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val old =
+            accept(ADDRESS) {
+                closing.countDown()
+                assertTrue(release.await(2, TimeUnit.SECONDS))
+            }
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val closed = worker.submit { old.close() }
+            assertTrue(closing.await(2, TimeUnit.SECONDS))
+            val replacement = BtSessionGate.Inbounds()
+            requireNotNull(replacement.accept(replacement.generation, ADDRESS) {}).use { current ->
+                assertTrue(inbounds.detach().isEmpty())
+                release.countDown()
+                closed.get(2, TimeUnit.SECONDS)
+                assertTrue(current.isCurrent)
+                assertTrue(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+            }
+        } finally {
+            release.countDown()
+            worker.shutdownNow()
+        }
+        assertFalse(BtSessionGate.outboundPaused)
+    }
+
+    @Test
+    fun unknownAndOtherReceiversPauseNewProbesWithoutTakingOverAnExistingDial() {
+        for (address in listOf(null, "", "11:22:33:44:55:66")) {
+            accept(address).use {
+                assertTrue(BtSessionGate.outboundPaused)
+                assertFalse(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+                assertFalse(BtSessionGate.shouldYieldBeforeHandshake(null))
+                assertFalse(BtSessionGate.shouldYieldBeforeHandshake(""))
+            }
+        }
+        assertFalse(BtSessionGate.outboundPaused)
+    }
+
+    @Test
+    fun laterInboundFinishingFirstStillLeavesOlderSessionForGracefulDetach() {
+        val releases = mutableListOf<String>()
+        val first = accept(ADDRESS) { releases.add("first socket") }
+        assertTrue(first.publish { releases.add("first channel") })
+        assertTrue(first.publish { reason -> releases.add("first session $reason") })
+        accept(ADDRESS) { releases.add("second socket") }.use { second ->
+            assertTrue(second.publish { releases.add("second channel") })
+        }
+        assertTrue(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+        val detached = inbounds.detach()
+        assertFalse(BtSessionGate.outboundPaused)
+        first.close() // 工作线程即使先退出也不能抢先关掉待发送 EA01 的通道
+        assertEquals(listOf("second channel"), releases)
+        detached.single()("stop")
+        assertEquals(listOf("second channel", "first session stop"), releases)
+    }
+
+    @Test
+    fun stopRetiresPendingAndActivePeersAndRejectsLateSessionPublication() {
+        var sockets = 0
+        var channels = 0
+        val pending = accept(ADDRESS) { sockets++ }
+        val active = accept("11:22:33:44:55:66") { sockets++ }
+        assertTrue(active.publish { channels++ })
+        inbounds.detach().forEach { it(null) }
+        assertFalse(active.publish { throw AssertionError("stale session") })
+        pending.close()
+        active.close()
+        assertEquals(1, sockets)
+        assertEquals(1, channels)
+        assertFalse(BtSessionGate.outboundPaused)
+    }
+
+    @Test
+    fun releasingInboundKeepsEstablishedSessionQuiet() {
+        BtSessionGate.sessionActive = true
+        try {
+            accept(ADDRESS).close()
+            assertTrue(BtSessionGate.outboundPaused)
+            assertFalse(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+        } finally {
+            BtSessionGate.sessionActive = false
+        }
+        assertFalse(BtSessionGate.outboundPaused)
+    }
+
+    @Test
+    fun simultaneousInboundDoesNotSkipFailureCountingOrResetAndOnlyMutesThePrompt() {
+        var now = 0L
+        val policy = InboundWaitPolicy { now }
+
+        fun failed(ms: Long = 50) = policy.recordFailureAndShouldPrompt(ADDRESS, emptyList(), "READ_FAILED", ms)
+
+        assertFalse(failed())
+        assertFalse(failed())
+        accept(ADDRESS.lowercase()).use {
+            assertFalse(failed(InboundWaitPolicy.FAST_FAILURE_MILLIS))
+            assertFalse(failed())
+            assertFalse(policy.isWaiting(ADDRESS))
+            assertFalse(failed())
+            assertFalse(failed())
+            assertTrue(policy.isWaiting(ADDRESS))
+        }
+        now += InboundWaitPolicy.PROBE_INTERVAL_MILLIS - 1
+        assertTrue(policy.skipOutbound(ADDRESS))
+        now++
+        assertFalse(policy.skipOutbound(ADDRESS))
+        policy.connected(ADDRESS)
+        accept("11:22:33:44:55:66").use {
+            val services = listOf(InboundWaitPolicy.INBOUND_ONLY_SIGNATURE)
+            assertTrue(policy.recordFailureAndShouldPrompt(ADDRESS, services, "READ_FAILED", 50))
+        }
+    }
+
+    private companion object {
+        const val ADDRESS = "AA:BB:CC:DD:EE:FF"
+    }
+}

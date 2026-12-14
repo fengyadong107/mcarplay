@@ -66,12 +66,7 @@ class Iap2BluetoothServer(
             onClosed = { diagnostics.serverStopped(diagnosticsEpoch) },
         )
 
-    @Volatile
-    private var activeChannel: Iap2LinkChannel? = null
-
-    /** [activeChannel] 上的会话对象（与之同锁维护），退役时据此发 0xEA01。 */
-    private var activeSession: Iap2SenderSession? = null
-    private val channelLock = Any()
+    private val inbounds = BtSessionGate.Inbounds()
 
     val isRunning: Boolean get() = listener.isRunning
 
@@ -193,16 +188,11 @@ class Iap2BluetoothServer(
                     listenerFailed(records, diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, error)
                     break
                 }
+            val generation = inbounds.generation
             if (!listener.isCurrent(records)) {
                 runCatching { socket.close() }
                 break
             }
-            val peerName =
-                try {
-                    socket.remoteDevice?.name
-                } catch (_: SecurityException) {
-                    null
-                } ?: "unknown"
             // 指定了目标车机时拒绝其它设备的连入（用户配对了多台车机：非目标车机
             // 的控制器也会周期回连，放行会抢占/误建会话）。地址比对，大小写不敏感。
             val target = targetProvider()
@@ -213,23 +203,48 @@ class Iap2BluetoothServer(
                     null
                 }
             val match = peerMatch(target, peerAddress)
-            diagnostics.incoming(diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, peerAddress, match)
             if (target != null && match == BluetoothDiagnostics.PeerMatch.OTHER) {
+                diagnostics.incoming(diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, peerAddress, match)
                 log(
-                    "BT: 忽略非目标设备连入 name=$peerName addr=${peerAddress ?: "?"}" +
+                    "BT: 忽略非目标设备连入 name=${peerName(socket)} addr=${peerAddress ?: "?"}" +
                         "（当前目标：「${target.name}」）",
                 )
                 runCatching { socket.close() }
                 continue
             }
-            log("BT: 接收端已连入 name=$peerName，开始 iAP2 发送端会话")
-            val observation = ReceiverDetectionRuntime.observation(peerAddress)
-            Thread({ runSession(socket, observation) }, "iap2-bt-session").apply {
-                isDaemon = true
-                start()
+            // 目标过滤期间监听可能因蓝牙开关而重建。只在校验和登记时持监听锁。
+            val inbound =
+                synchronized(listener) {
+                    if (!listener.isCurrent(records)) return@synchronized null
+                    inbounds.accept(generation, peerAddress) { runCatching { socket.close() } }
+                }
+            if (inbound == null) {
+                runCatching { socket.close() }
+                continue
+            }
+            try {
+                diagnostics.incoming(diagnosticEpoch, BluetoothDiagnostics.Service.IAP2, peerAddress, match)
+                log("BT: 接收端已连入 name=${peerName(socket)}，开始 iAP2 发送端会话")
+                val observation = ReceiverDetectionRuntime.observation(peerAddress)
+                Thread({ inbound.use { runSession(socket, observation, it) } }, "iap2-bt-session").apply {
+                    isDaemon = true
+                    start()
+                }
+            } catch (error: Throwable) {
+                // 工作线程未能接手，不能遗留一条永久暂停出站的登记。
+                inbound.close()
+                throw error
             }
         }
     }
+
+    @SuppressLint("MissingPermission")
+    private fun peerName(socket: BluetoothSocket): String =
+        try {
+            socket.remoteDevice?.name
+        } catch (_: SecurityException) {
+            null
+        } ?: "unknown"
 
     /** 该 UUID 仅声明 CarPlay 能力；真正的 iAP2 字节流仍由 …cafe 服务承载。 */
     @SuppressLint("MissingPermission")
@@ -270,45 +285,42 @@ class Iap2BluetoothServer(
     private fun runSession(
         socket: BluetoothSocket,
         observation: ReceiverObservation?,
+        inbound: BtSessionGate.Inbound,
     ) {
-        val stream =
-            StreamDuplexStream(socket.inputStream, socket.outputStream) {
-                runCatching { socket.close() }
-            }
-        val channel = Iap2LinkChannel(stream, name = "iap2-bt") { line -> log(line) }
-        synchronized(channelLock) {
-            activeChannel = channel
-            BtSessionGate.inboundActive = true
-        }
+        if (!inbound.isCurrent) return
         try {
+            val stream =
+                StreamDuplexStream(socket.inputStream, socket.outputStream) {
+                    runCatching { socket.close() }
+                }
+            if (!inbound.isCurrent) return
+            val channel = Iap2LinkChannel(stream, name = "iap2-bt") { line -> log(line) }
+            if (!inbound.publish { channel.close() }) {
+                channel.close()
+                return
+            }
             channel.runSenderSession(
                 context,
                 SESSION_TIMEOUT_MILLIS,
                 log,
-                onEndpoint,
-                onWifiCredentials,
-                onEndpointUpdate,
-                onLinkClosed,
-                knownCarSsid,
-                receiverInvited,
-                onGeneration,
-                peerAddress = socket.remoteDevice?.address,
+                // 手动退役时 EA01 可能异步结束，迟到的断链回调不能取消新轮配对。
+                onEndpoint = { if (inbound.isCurrent) onEndpoint(it) },
+                onWifiCredentials = { if (inbound.isCurrent) onWifiCredentials(it) },
+                onEndpointUpdate = { if (inbound.isCurrent) onEndpointUpdate(it) },
+                onLinkClosed = { if (inbound.isCurrent) onLinkClosed() },
+                knownCarSsid = knownCarSsid,
+                receiverInvited = receiverInvited,
+                onGeneration = { if (inbound.isCurrent) onGeneration(it) },
+                peerAddress = inbound.address,
                 observation = observation,
                 onSession = { session ->
-                    synchronized(channelLock) { if (activeChannel === channel) activeSession = session }
+                    val published = inbound.publish { reason -> retireControlLink(session, reason) { channel.close() } }
+                    if (!published) throw IOException("回连已退役")
                 },
             )
         } catch (error: IOException) {
-            log("SESSION 失败: ${error.message}")
+            if (inbound.isCurrent) log("SESSION 失败: ${error.message}")
         } finally {
-            synchronized(channelLock) {
-                if (activeChannel === channel) {
-                    activeChannel = null
-                    activeSession = null
-                    BtSessionGate.inboundActive = false
-                }
-            }
-            channel.close()
             log("SESSION 结束，等待接收端重连（BT 监听仍在运行）")
         }
     }
@@ -320,16 +332,9 @@ class Iap2BluetoothServer(
      * 为 null 时立即关闭，用于 AirPlay 配对前复现控制通道退役状态。
      */
     fun detachCurrentSession(eaStopReason: String? = null) {
-        val (channel, session) =
-            synchronized(channelLock) {
-                (activeChannel to activeSession).also {
-                    activeChannel = null
-                    activeSession = null
-                    BtSessionGate.inboundActive = false
-                }
-            }
-        channel ?: return
-        retireControlLink(session, eaStopReason) { channel.close() }
+        val retired = inbounds.detach()
+        if (retired.isEmpty()) return
+        retired.forEach { it(eaStopReason) }
         log(
             if (eaStopReason == null) {
                 "BT: 已主动断开当前控制会话（模拟 tunnel handoff 后的退役）"
@@ -340,7 +345,13 @@ class Iap2BluetoothServer(
     }
 
     fun stop() {
-        listener.stop()
+        // 和 listener.start() 串行取走旧轮记录，关 socket 和通道时不持监听锁。
+        val retired =
+            synchronized(listener) {
+                listener.stop()
+                inbounds.detach()
+            }
+        retired.forEach { it(null) }
         log("BT: 监听已停止")
     }
 }
