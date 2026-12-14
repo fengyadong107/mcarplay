@@ -43,6 +43,17 @@ class AacLcEncoder(
         private const val MIME = "audio/mp4a-latm"
         private const val TIMEOUT_US = 10_000L
 
+        /** 输出端背压也可能占满输入槽。排一次输出后零等待重试，不增加阻塞预算。 */
+        internal inline fun acquireInput(
+            dequeue: (Long) -> Int,
+            drainOutput: () -> Unit,
+        ): Int {
+            val index = dequeue(TIMEOUT_US)
+            if (index >= 0) return index
+            drainOutput()
+            return dequeue(0L)
+        }
+
         /**
          * 组 7 字节 ADTS 头（无 CRC）：MPEG-4 / AAC-LC / 对应采样率与声道数。
          *
@@ -177,6 +188,9 @@ class AacLcEncoder(
     /** 每帧 PCM 输入字节数。 */
     val inputFrameBytes: Int = pcmBytes(channels)
 
+    internal var inputDrops = 0L
+        private set
+
     var started: Boolean = false
         private set
 
@@ -201,6 +215,7 @@ class AacLcEncoder(
             encoder.start()
             codec = encoder
             presentationUs = 0L
+            inputDrops = 0
             started = true
             log(
                 "AUDIO: AAC-LC 编码器就绪（${sampleRate}Hz ${channels}ch " +
@@ -228,22 +243,26 @@ class AacLcEncoder(
     ): List<ByteArray> {
         val encoder = codec ?: return emptyList()
         val output = mutableListOf<ByteArray>()
+        var accepted = false
         try {
-            val inputIndex = encoder.dequeueInputBuffer(TIMEOUT_US)
+            val inputIndex = acquireInput(encoder::dequeueInputBuffer) { drain(encoder, output) }
             if (inputIndex >= 0) {
                 val buffer = encoder.getInputBuffer(inputIndex)
-                if (buffer == null) {
+                if (buffer == null || buffer.capacity() < size) {
                     encoder.queueInputBuffer(inputIndex, 0, 0, presentationUs, 0)
                 } else {
                     buffer.clear()
-                    buffer.put(pcm, 0, size.coerceAtMost(buffer.capacity()))
+                    buffer.put(pcm, 0, size)
                     encoder.queueInputBuffer(inputIndex, 0, size, presentationUs, 0)
+                    accepted = true
                     presentationUs += FRAME_SAMPLES * 1_000_000L / sampleRate
                 }
             }
             drain(encoder, output)
         } catch (error: Exception) {
             log("AUDIO: AAC 编码异常 - ${error.message}")
+        } finally {
+            if (!accepted && ++inputDrops == 1L) log("AUDIO: AAC 输入帧未入队，后续按窗口汇总丢帧数")
         }
         return output
     }

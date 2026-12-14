@@ -78,6 +78,10 @@ class AudioDuckingMixer<K : Any>(
     /** 提示已开始混入：一直混到缓存清空，中途调整压低幅度也不会把提示截成两段。 */
     private var promptFlowing = false
 
+    /** 最近一次 [media] 是否实际混入提示样本。淡出和保持期间仍可能只有音乐。 */
+    internal var lastMediaKind = ExternalPcmKind.MUSIC
+        private set
+
     /** 当前施加在音乐上的线性增益（1 = 原音量）。 */
     var gain = 1f
         private set
@@ -119,14 +123,18 @@ class AudioDuckingMixer<K : Any>(
 
     /**
      * 一段音乐 PCM：返回同样帧数的混音结果（音乐 × 包络 + 已就绪的提示）。
+     * 无需处理时直接返回输入，调用方只读使用，入队时再复制。
      */
     fun media(pcm: ByteArray): ByteArray {
         require(pcm.size % FRAME_BYTES == 0) { "Incomplete stereo PCM frame" }
         val now = clockNanos()
-        val target = if (hasPromptBuffered() || withinHold(now)) duckGain else 1f
+        val duck = hasPromptBuffered() || withinHold(now)
+        val target = if (duck) duckGain else 1f
         // 音乐刚从静止恢复：此前听不到音乐，增益可直接落到目标值，不必再淡入淡出。
         if (!mediaActive(now)) gain = target
         lastMediaAt = now
+        lastMediaKind = ExternalPcmKind.MUSIC
+        if (!duck && gain == 1f) return pcm
         val frames = pcm.size / FRAME_BYTES
         val output = ByteArray(pcm.size)
         var mixedPrompt = false
@@ -154,7 +162,10 @@ class AudioDuckingMixer<K : Any>(
             writeSample(output, offset, left)
             writeSample(output, offset + 2, right)
         }
-        if (mixedPrompt) lastPromptAt = now
+        if (mixedPrompt) {
+            lastMediaKind = ExternalPcmKind.MIXED
+            lastPromptAt = now
+        }
         if (!hasPromptBuffered()) promptFlowing = false
         return output
     }
@@ -199,6 +210,7 @@ class AudioDuckingMixer<K : Any>(
         prompts.clear()
         lastMediaAt = NEVER
         lastPromptAt = NEVER
+        lastMediaKind = ExternalPcmKind.MUSIC
         promptFlowing = false
         gain = 1f
     }

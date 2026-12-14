@@ -2,6 +2,7 @@ package com.mcarplay.app.carlife
 
 import android.app.Application
 import android.os.SystemClock
+import com.mcarplay.app.audio.requestAudioThreadPriority
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.diagnostics.DiagnosticExportPolicy
@@ -487,7 +488,7 @@ class CarLifeSession(
             // MEDIA 读线程直接决定音频 PCM 供给，重负载下需与系统音频线程同级，
             // 否则读入抖动会传导成补静音/跳帧（2026-12-12 微信场景实测）
             if (channel == CarLifeChannel.MEDIA) {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+                requestAudioThreadPriority(log)
             }
             val socket = activeConnector.socket(channel) ?: return@thread
             try {

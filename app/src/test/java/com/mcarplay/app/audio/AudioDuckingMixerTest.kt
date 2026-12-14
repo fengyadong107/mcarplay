@@ -3,6 +3,7 @@ package com.mcarplay.app.audio
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -20,9 +21,42 @@ class AudioDuckingMixerTest {
     fun mediaPassesThroughUnchangedWithoutPrompt() {
         val mixer = mixer()
         val music = constant(40, 10_000, -10_000)
-        assertArrayEquals(music, mixer.media(music))
+        assertSame(music, mixer.media(music))
         assertEquals(1f, mixer.gain)
         assertFalse(mixer.ducking)
+    }
+
+    @Test
+    fun onlyBlocksThatConsumePromptSamplesAreMixedDuringAttackAndHold() {
+        val mixer = AudioDuckingMixer<String>(44_100) { now }
+        val music = ByteArray(7056)
+        assertSame(music, mixer.media(music))
+        mixer.prompt(TTS, constant(441, 100, 100))
+        repeat(6) {
+            now += 40_000_000L
+            assertArrayEquals(music, mixer.media(music))
+            assertTrue(mixer.ducking)
+            assertEquals(ExternalPcmKind.MUSIC, mixer.lastMediaKind)
+        }
+        now += 40_000_000L
+        assertTrue(mixer.media(music).any { it != 0.toByte() })
+        assertEquals(ExternalPcmKind.MIXED, mixer.lastMediaKind)
+        now += 40_000_000L
+        mixer.media(music)
+        assertTrue(mixer.ducking)
+        assertEquals(ExternalPcmKind.MUSIC, mixer.lastMediaKind)
+    }
+
+    @Test
+    fun zeroHoldAndUnityGainStillProtectTheFinalSilentPromptSample() {
+        val mixer = mixer(config.copy(duckDb = 0f, holdMs = 0))
+        val music = constant(10, 123, 456)
+        mixer.prompt(TTS, constant(1, 0, 0))
+        mixer.media(music)
+        assertFalse(mixer.ducking)
+        assertEquals(ExternalPcmKind.MIXED, mixer.lastMediaKind)
+        assertSame(music, mixer.media(music))
+        assertEquals(ExternalPcmKind.MUSIC, mixer.lastMediaKind)
     }
 
     @Test

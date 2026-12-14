@@ -22,6 +22,24 @@ class AacLcEncoderTest {
     private fun channelConfig(header: ByteArray): Int = ((header[2].toInt() and 0x01) shl 2) or ((header[3].toInt() and 0xFF) shr 6)
 
     @Test
+    fun inputBackpressureDrainsOnceAndRetriesWithNoExtraWait() {
+        for (retryResult in listOf(-1, 3)) {
+            val calls = mutableListOf<Long>()
+            val index =
+                AacLcEncoder.acquireInput(
+                    dequeue = { timeout ->
+                        calls.add(timeout)
+                        if (timeout > 0) -1 else retryResult
+                    },
+                    drainOutput = { calls.add(-1) },
+                )
+            assertEquals(retryResult, index)
+            assertEquals(listOf(10_000L, -1L, 0L), calls)
+        }
+        assertEquals(5, AacLcEncoder.acquireInput({ 5 }) { error("unnecessary drain") })
+    }
+
+    @Test
     fun adtsHeaderFor44100Stereo() {
         val payload = 592
         val header = AacLcEncoder.adtsHeader(payload, 44_100, 2)

@@ -66,6 +66,7 @@ internal class ExternalAudioPacer(
         /** 等这么久再来问（有整帧时是等截止时刻，没有时是等 PCM 或补静音时刻）。 */
         data class Wait(
             val nanos: Long,
+            val awaitPcm: Boolean = true,
         ) : Step
 
         /** 发一个真实帧。 */
@@ -127,7 +128,7 @@ internal class ExternalAudioPacer(
             startAt = now
         }
         val late = now - deadline(slots)
-        if (late < 0) return Step.Wait(-late)
+        if (late < 0) return Step.Wait(-late, awaitPcm = !frameReady)
         if (late > maxLateNanos) {
             // 跳到「落后不足一帧」的帧槽
             var frames = late / frameNanos

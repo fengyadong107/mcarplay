@@ -17,7 +17,13 @@ class CarLifeAudioBridge(
     private val ducking: AudioDuckingConfig = AudioDuckingConfig(),
     private val log: (String) -> Unit,
 ) {
-    private val queue = LinkedBlockingQueue<Pair<CarLifeChannel, CarLifeAudioEvent>>(QUEUE_LIMIT)
+    private class Pending(
+        val channel: CarLifeChannel,
+        val event: CarLifeAudioEvent,
+        val receivedNs: Long = System.nanoTime(),
+    )
+
+    private val queue = LinkedBlockingQueue<Pending>(QUEUE_LIMIT)
     private val running = AtomicBoolean(false)
     private var thread: Thread? = null
     private var accepted = 0L
@@ -50,7 +56,7 @@ class CarLifeAudioBridge(
                                 flushPrompts()
                                 continue
                             }
-                            route(next.first, next.second)
+                            route(next.channel, next.event, next.receivedNs)
                         }
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
@@ -76,10 +82,11 @@ class CarLifeAudioBridge(
         event: CarLifeAudioEvent,
     ) {
         if (!running.get()) return
-        if (!queue.offer(channel to event)) {
+        val pending = Pending(channel, event)
+        if (!queue.offer(pending)) {
             queue.poll()
             dropped++
-            queue.offer(channel to event)
+            queue.offer(pending)
         }
     }
 
@@ -97,6 +104,7 @@ class CarLifeAudioBridge(
     private fun route(
         channel: CarLifeChannel,
         event: CarLifeAudioEvent,
+        receivedNs: Long,
     ) {
         applyPendingDuckDb()
         if (event !is CarLifeAudioEvent.Pcm) {
@@ -104,7 +112,10 @@ class CarLifeAudioBridge(
             if (channel == CarLifeChannel.MEDIA && event is CarLifeAudioEvent.Init) {
                 mediaInitAtMs = android.os.SystemClock.uptimeMillis()
             }
-            if (event is CarLifeAudioEvent.Stop && channel == CarLifeChannel.MEDIA) mixer.mediaStopped()
+            if (event is CarLifeAudioEvent.Stop && channel == CarLifeChannel.MEDIA) {
+                mixer.mediaStopped()
+                sender.externalMediaStopped()
+            }
             flushPrompts()
             return
         }
@@ -118,7 +129,8 @@ class CarLifeAudioBridge(
         val pcm = converter.convert(event.littleEndian)
         if (pcm.isEmpty()) return
         if (channel == CarLifeChannel.MEDIA) {
-            emit(mixer.media(pcm))
+            val output = mixer.media(pcm)
+            sender.submitExternalPcm(output, mixer.lastMediaKind, receivedNs)
             logDuckingChange()
         } else {
             mixer.prompt(channel, pcm)
@@ -136,7 +148,7 @@ class CarLifeAudioBridge(
     /** 音乐未在播放时把缓存的提示单独发出；同时记录压低状态的切换。 */
     private fun flushPrompts() {
         applyPendingDuckDb()
-        emit(mixer.drain())
+        sender.submitExternalPcm(mixer.drain())
         logDuckingChange()
     }
 
@@ -158,10 +170,6 @@ class CarLifeAudioBridge(
                 "AUDIO: 提示音结束，音乐淡回原音量（${ducking.releaseMs}ms）"
             },
         )
-    }
-
-    private fun emit(pcm: ByteArray) {
-        if (pcm.isNotEmpty()) sender.submitExternalPcm(pcm)
     }
 
     fun stop() {

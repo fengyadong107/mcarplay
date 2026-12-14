@@ -3,9 +3,12 @@ package com.mcarplay.app.audio
 import com.mcarplay.app.airplay.AirPlayCrypto
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 音频 RTP 封包回环测试：加密后的线格式必须能被「接收端解密路径」逐字节还原
@@ -21,6 +24,23 @@ class AudioSenderTest {
             streamKey = key,
             log = {},
         )
+
+    @Test
+    fun priorityIsRequestedInsideTheExternalWorker() {
+        val observed = CountDownLatch(1)
+        val sender =
+            AudioSender("127.0.0.1", 5000, key, log = { line ->
+                if (Thread.currentThread().name == "audio-external" && "tid=" in line && "priority=" in line) {
+                    observed.countDown()
+                }
+            })
+        try {
+            assertTrue(sender.startExternalSource())
+            assertTrue(observed.await(2, TimeUnit.SECONDS))
+        } finally {
+            sender.stopExternalSource()
+        }
+    }
 
     @Test
     fun telemetryObserverCannotInterruptAudioTransport() {

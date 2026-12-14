@@ -8,6 +8,25 @@ import java.nio.ByteOrder
 
 class PcmResamplerTest {
     @Test
+    fun exactOutputSizeForSingleFrameChunksAndEmptyIntervals() {
+        for ((source, target) in listOf(48_000 to 44_100, 192_000 to 8_000, 8_000 to 192_000)) {
+            for (channels in 1..2) {
+                val stride = channels * 2
+                val input = ByteArray(stride * 341) { (it * 37).toByte() }
+                val whole = PcmResampler(source, channels, target).convert(input)
+                assertEquals((340 * target / source + 1) * 4, whole.size)
+                val streaming = PcmResampler(source, channels, target)
+                val actual = java.io.ByteArrayOutputStream()
+                for (start in input.indices step stride) {
+                    actual.write(streaming.convert(input.copyOfRange(start, start + stride)))
+                    assertEquals(0, streaming.convert(ByteArray(0)).size)
+                }
+                assertArrayEquals(whole, actual.toByteArray())
+            }
+        }
+    }
+
+    @Test
     fun equalRatePreservesSignedStereoSamples() {
         val input = samples(-32768, 32767, -1, 1, 123, -456)
         assertArrayEquals(input, PcmResampler(48_000, 2, 48_000).convert(input))
