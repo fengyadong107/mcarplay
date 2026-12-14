@@ -394,6 +394,8 @@ class AudioSender(
                 "audio-external",
             ).apply {
                 isDaemon = true
+                // 与系统音频线程同级：微信等重负载抢 CPU 时，落后 1 秒就会跳帧（2026-12-12 实测 10 次）
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
                 start()
                 thread = this
             }

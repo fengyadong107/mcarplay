@@ -484,6 +484,11 @@ class CarLifeSession(
     private fun startChannelReader(channel: CarLifeChannel) {
         val activeConnector = connector ?: return
         thread(name = "carlife-read-${channel.name.lowercase()}", isDaemon = true) {
+            // MEDIA 读线程直接决定音频 PCM 供给，重负载下需与系统音频线程同级，
+            // 否则读入抖动会传导成补静音/跳帧（2026-12-12 微信场景实测）
+            if (channel == CarLifeChannel.MEDIA) {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+            }
             val socket = activeConnector.socket(channel) ?: return@thread
             try {
                 val input = socket.getInputStream()
