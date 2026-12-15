@@ -3,6 +3,7 @@ package com.mcarplay.app.audio
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import java.nio.ByteBuffer
 
 internal interface AacEncoder {
     val inputDrops: Long
@@ -55,6 +56,18 @@ class AacLcEncoder(
 
         private const val MIME = "audio/mp4a-latm"
         private const val TIMEOUT_US = 10_000L
+        private const val HEX = "0123456789ABCDEF"
+
+        /** 首帧诊断在编码线程内，避免逐字节构建 Formatter。 */
+        internal fun frameHead(frame: ByteArray): String =
+            buildString(16 * 3) {
+                for (index in 0 until minOf(16, frame.size)) {
+                    if (index > 0) append(' ')
+                    val value = frame[index].toInt() and 0xff
+                    append(HEX[value ushr 4])
+                    append(HEX[value and 0xf])
+                }
+            }
 
         /** 输出端背压也可能占满输入槽。排一次输出后零等待重试，不增加阻塞预算。 */
         internal inline fun acquireInput(
@@ -65,6 +78,30 @@ class AacLcEncoder(
             if (index >= 0) return index
             drainOutput()
             return dequeue(0L)
+        }
+
+        /** 只在复制有效载荷期间持有平台缓冲区，归还后再做封装和日志。 */
+        internal inline fun consumeOutput(
+            info: MediaCodec.BufferInfo,
+            getBuffer: () -> ByteBuffer?,
+            release: () -> Unit,
+            emit: (ByteArray) -> Unit,
+        ) {
+            var frame: ByteArray? = null
+            try {
+                if (info.size <= 0 || (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) return
+                val buffer = getBuffer() ?: return
+                buffer.position(info.offset)
+                buffer.limit(info.offset + info.size)
+                frame = ByteArray(info.size).also { buffer.get(it) }
+            } finally {
+                try {
+                    release()
+                } finally {
+                    // 归还异常仍由 encode 汇报，同时保留已复制完成的帧，避免后续 RTP 槽错位。
+                    frame?.let(emit)
+                }
+            }
         }
 
         /**
@@ -256,7 +293,7 @@ class AacLcEncoder(
         size: Int,
     ): List<ByteArray> {
         val encoder = codec ?: return emptyList()
-        val output = mutableListOf<ByteArray>()
+        val output = ArrayList<ByteArray>(1)
         var accepted = false
         try {
             val inputIndex = acquireInput(encoder::dequeueInputBuffer) { drain(encoder, output) }
@@ -291,18 +328,13 @@ class AacLcEncoder(
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> return
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
                 index < 0 -> return
-                else -> {
-                    val buffer = encoder.getOutputBuffer(index)
-                    val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                    if (buffer != null && bufferInfo.size > 0 && !isConfig) {
-                        val data = ByteArray(bufferInfo.size)
-                        buffer.position(bufferInfo.offset)
-                        buffer.limit(bufferInfo.offset + bufferInfo.size)
-                        buffer.get(data)
-                        output += finalizeFrame(data)
-                    }
-                    encoder.releaseOutputBuffer(index, false)
-                }
+                else ->
+                    consumeOutput(
+                        bufferInfo,
+                        getBuffer = { encoder.getOutputBuffer(index) },
+                        release = { encoder.releaseOutputBuffer(index, false) },
+                        emit = { output += finalizeFrame(it) },
+                    )
             }
         }
     }
@@ -344,7 +376,7 @@ class AacLcEncoder(
         // 首帧留档：出问题时能直接从日志里核对负载是不是合法 AAC（而不是等用户导文件）
         if (!firstFrameLogged) {
             firstFrameLogged = true
-            val head = out.take(16).joinToString(" ") { "%02X".format(it) }
+            val head = frameHead(out)
             log(
                 "AUDIO: 首帧 ${out.size}B（裸帧 ${raw.size}B）head=$head" +
                     (if (wrapAdts) "（ADTS，sync=FFF）" else ""),

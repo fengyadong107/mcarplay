@@ -274,15 +274,6 @@ object SessionController {
     /** 主动起播等 CarWith 视频就绪的上限；冷启动可能远慢于 2s。 */
     private const val AUTO_PLAY_READY_TIMEOUT_MS = 25_000L
 
-    /** 主动起播最多重发几次媒体开始键（CarWith 冷启动 MEDIA 通道可达 17 s）。 */
-    private const val AUTO_PLAY_MEDIA_KEY_ATTEMPTS = 3
-
-    /** 每次媒体开始键发出后等待 PCM 的时长。 */
-    private const val AUTO_PLAY_MEDIA_PCM_WAIT_MS = 5_000L
-
-    /** 等待 CarWith MEDIA 通道 INIT 的上限：硬按键在此前会被静默拒绝（实测 37 s 才 INIT）。 */
-    private const val AUTO_PLAY_MEDIA_READY_TIMEOUT_MS = 60_000L
-
     /** 车机不交主屏（视频被门控暂停）超过这么久就提示用户去车机点 CarPlay 图标。 */
     private const val SCREEN_WITHHELD_HINT_MS = 10_000L
 
@@ -322,122 +313,51 @@ object SessionController {
         )
     }
 
-    /**
-     * 开关打开时的主动起播。CarWith 的音乐走原生 PCM，不产生系统媒体会话/通知，普通媒体键
-     * 无法恢复；在 CarWith 视频就绪后用「媒体开始」硬按键（31）起播一次，并等媒体 PCM 确认。
-     * 无法确认媒体卡是否可见，因此不注入触摸。开关关闭时仍走 [armAutoPlaySuppression]。
-     */
     private fun armAutoPlayBehavior(session: CarLifeSession) {
         val context = appContext ?: return
         if (!MediaPrefs.autoPlayOnConnect(context)) {
             armAutoPlaySuppression()
-            return
+        } else if (audioEnabledForSession) {
+            session.autoPlay.arm(SystemClock.uptimeMillis() + AUTO_PLAY_READY_TIMEOUT_MS)
         }
-        if (!audioEnabledForSession) {
-            appendLog("AUTO-PLAY: 本次连接未开启车机侧声音，不主动起播")
-            return
-        }
+    }
+
+    /** 音频桥确实启动才等待视频和 MEDIA。动态开启声音也从这里进入，不重复发送开始键。 */
+    private fun startAutoPlay(
+        session: CarLifeSession,
+        bridge: CarLifeAudioBridge,
+    ) {
+        val context = appContext ?: return
+        val deadlineMs = session.autoPlay.claim() ?: return
+
+        fun active() =
+            currentCarLifeSession === session &&
+                session.isRunning &&
+                nativeAudioBridge === bridge &&
+                bridge.isRunning &&
+                audioEnabledForSession &&
+                !connectCancelled &&
+                MediaPrefs.autoPlayOnConnect(context)
+
         Bg.run("auto-play-start") {
             try {
-                val readyDeadline = SystemClock.uptimeMillis() + AUTO_PLAY_READY_TIMEOUT_MS
-                if (currentCarLifeSession !== session) return@run
-                // 硬按键在 VIDEO_RUNNING 之前会被 CarWith 静默拒绝；冷启动可能远慢于 2s。
-                if (!awaitVideoRunning(session, readyDeadline)) {
-                    appendLog("AUTO-PLAY: CarWith 视频未就绪（等待超时），跳过自动起播")
+                if (!active()) return@run
+                val remaining = deadlineMs - SystemClock.uptimeMillis()
+                if (remaining <= 0 || !session.autoPlay.awaitVideoReady(remaining) || !session.isVideoRunning()) {
+                    if (active() && session.autoPlay.needsStart) appendLog("AUTO-PLAY: 视频或音频桥就绪超时，跳过自动起播")
                     return@run
                 }
-                var bridge = nativeAudioBridge
-                while (bridge == null && SystemClock.uptimeMillis() < readyDeadline) {
-                    Thread.sleep(500L)
-                    if (currentCarLifeSession !== session) return@run
-                    bridge = nativeAudioBridge
-                }
-                if (bridge == null) {
-                    // 此入口只用于 CarWith；桥未建立可能是音频协商失败，不能误播手机其他媒体。
-                    appendLog("AUTO-PLAY: CarWith 音频桥未就绪，跳过自动起播")
-                    return@run
-                }
-                if (bridge.lastMediaPcmAtMs > 0L) {
-                    appendLog("AUTO-PLAY: CarWith 媒体已在播放，跳过")
-                    return@run
-                }
-                // 媒体开始键在 MEDIA 通道 INIT 之前会被 CarWith 静默拒绝（2026-11-27 07:43 实测：
-                // 视频就绪后 37 s 才 INIT，此前的媒体键全部无效）。改成等 INIT 再发键。
-                if (!awaitMediaChannelReady(session, bridge, AUTO_PLAY_MEDIA_READY_TIMEOUT_MS)) {
-                    appendLog("AUTO-PLAY: CarWith MEDIA 通道 ${AUTO_PLAY_MEDIA_READY_TIMEOUT_MS / 1000}s 内未就绪，跳过自动起播")
-                    return@run
-                }
-                // 冷启动时 CarWith 的 MEDIA 通道要 17 s 才出 PCM（2026-11-25 22:00 实测），
-                // 单次 6 s 等待必然失败且不再重试——改为每 5 s 重发一次媒体开始键、最多 3 次。
-                for (attempt in 1..AUTO_PLAY_MEDIA_KEY_ATTEMPTS) {
-                    if (currentCarLifeSession !== session) return@run
-                    if (bridge.lastMediaPcmAtMs > 0L) break
-                    if (!session.sendHardKey(CarLifeProtocol.HARD_KEY_MEDIA_START)) break
-                    appendLog(
-                        if (attempt == 1) {
-                            "AUTO-PLAY: 已发送 CarWith 媒体开始键，等待媒体 PCM"
-                        } else {
-                            "AUTO-PLAY: 媒体 PCM 未出现，重发媒体开始键（第 $attempt 次）"
-                        },
-                    )
-                    if (awaitMediaPcm(session, bridge, AUTO_PLAY_MEDIA_PCM_WAIT_MS)) {
-                        appendLog("AUTO-PLAY: CarWith 媒体已起播（媒体开始键）")
-                        return@run
-                    }
-                }
-                appendLog("AUTO-PLAY: 未能自动起播（可在车机上手动点播放键）")
+                session.autoPlay.start(
+                    isCurrent = ::active,
+                    sendStartKey = {
+                        active() && session.autoPlay.needsStart && session.sendHardKey(CarLifeProtocol.HARD_KEY_MEDIA_START)
+                    },
+                    log = ::appendLog,
+                )
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
         }
-    }
-
-    /** 等待 CarWith MEDIA 通道 INIT（或媒体已在播放）；true = 可以发媒体开始键。 */
-    private fun awaitMediaChannelReady(
-        session: CarLifeSession,
-        bridge: CarLifeAudioBridge,
-        timeoutMs: Long,
-    ): Boolean {
-        val deadline = SystemClock.uptimeMillis() + timeoutMs
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (currentCarLifeSession !== session) return false
-            if (bridge.mediaInitAtMs > 0L || bridge.lastMediaPcmAtMs > 0L) return true
-            Thread.sleep(500L)
-        }
-        return currentCarLifeSession === session && (bridge.mediaInitAtMs > 0L || bridge.lastMediaPcmAtMs > 0L)
-    }
-
-    /** 等待 CarWith 媒体 PCM 出现；true = 已开始播放。 */
-    private fun awaitMediaPcm(
-        session: CarLifeSession,
-        bridge: CarLifeAudioBridge,
-        timeoutMs: Long,
-    ): Boolean {
-        val deadline = SystemClock.uptimeMillis() + timeoutMs
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (currentCarLifeSession !== session) return false
-            if (bridge.lastMediaPcmAtMs > 0L) return true
-            Thread.sleep(200L)
-        }
-        return bridge.lastMediaPcmAtMs > 0L && currentCarLifeSession === session
-    }
-
-    /** CarWith 冷启动可能慢于 2s；等视频阶段最多 25s（与连接等待上限一致）。 */
-    private fun awaitVideoRunning(
-        session: CarLifeSession,
-        deadlineMs: Long,
-    ): Boolean {
-        var logged = false
-        while (SystemClock.uptimeMillis() < deadlineMs) {
-            if (currentCarLifeSession !== session) return false
-            if (session.isVideoRunning()) return true
-            if (!logged) {
-                appendLog("AUTO-PLAY: 等待 CarWith 视频就绪（最多 25s）")
-                logged = true
-            }
-            Thread.sleep(200L)
-        }
-        return session.isVideoRunning() && currentCarLifeSession === session
     }
 
     private fun stopAutoPlayWatch() {
@@ -467,6 +387,12 @@ object SessionController {
         }
         // 用户/车机主动按播放：解除观察窗口，别把它当成“自行开始”再暂停。
         if (isPlayKey) autoPlaySuppressor.disarm()
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_STOP ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        ) {
+            currentCarLifeSession?.autoPlay?.stop()
+        }
         val hardKey = CarLifeProtocol.hardKeyFor(keyCode)
         if (hardKey != null && currentCarLifeSession?.sendHardKey(hardKey) == true) {
             appendLog("EVENT: 车机媒体键（$source）→ CarWith 硬按键 $hardKey")
@@ -1107,6 +1033,7 @@ object SessionController {
                     if (currentCarLifeSession !== session) return@onReturnToCar
                     val client = currentClient ?: return@onReturnToCar
                     val note = client.modes.onUserReturnedToCar()
+                    if (currentClient === client) videoSender?.onScreenOwnershipChanged()
                     enqueueModesAssert(client, "CarWith 返回车机（→ $note）", requestKeyFrame = false)
                 },
             )
@@ -1541,15 +1468,11 @@ object SessionController {
                 Triple(client, secret, currentAudioHost)
             }
         appendLog("MODE: 会话进行中，动态补启音频通道…")
-        val started =
-            startAudioAndRecord(context, ready.first, ready.second, ready.third, "AUDIO: 动态加入音频流——检查会话激活")
-        if (!started) return
-        // 会话中才开声音时补做自动起播（上游 19895fb）：连接入口的自动播放只覆盖连接时已开声。
-        // 开关关闭必须提前返回——armAutoPlayBehavior 在关闭时会重新布防抑制，误调会改变现有行为。
-        val carLife = currentCarLifeSession ?: return
-        if (!MediaPrefs.autoPlayOnConnect(context)) return
-        appendLog("AUTO-PLAY: 中途开启声音——等待音频桥就绪后补做自动起播")
-        armAutoPlayBehavior(carLife)
+        // 会话中手动开声时只补做起播，不重新布防连接时的自动播放抑制。
+        if (MediaPrefs.autoPlayOnConnect(context)) {
+            currentCarLifeSession?.autoPlay?.arm(SystemClock.uptimeMillis() + AUTO_PLAY_READY_TIMEOUT_MS)
+        }
+        startAudioAndRecord(context, ready.first, ready.second, ready.third, "AUDIO: 动态加入音频流——检查会话激活")
     }
 
     /** 启动音频并在成功后补 RECORD；连接、动态补启和仲裁重试三条入口共用。 */
@@ -1846,6 +1769,7 @@ object SessionController {
         if (allowExistingSystemWifi && connector.isConnectedTo(wifi.ssid)) {
             appendLog("WIFI: 系统已连接同一局域网 \"${wifi.ssid}\"——直接绑定现有 Wi-Fi，跳过加入请求")
             val existing = bindExistingCarWifi(connector, wifi.ssid)
+            if (connectCancelled || wifiConnector !== connector) return WifiCarPlayConnector.JoinResult.Unavailable
             if (existing != null) {
                 boundCarSsid = wifi.ssid
                 phaseHint = t(R.string.sc_bound_existing)
@@ -1871,7 +1795,7 @@ object SessionController {
                         passphrase = wifi.passphrase,
                         securityType = wifi.securityType,
                         timeoutMillis = SPECIFIER_JOIN_TIMEOUT_MS,
-                        isCancelled = { connectCancelled },
+                        isCancelled = { connectCancelled || wifiConnector !== connector },
                         quickFallback = if (allowSystemFallback) ({ specifierQuickFallback(wifi) }) else null,
                         deepFallback = if (allowSystemFallback) ({ specifierDeepFallback(wifi) }) else null,
                         userChoicePending = { requestedAt ->
@@ -1880,6 +1804,7 @@ object SessionController {
                     )
                 }
             }
+        if (connectCancelled || wifiConnector !== connector) return WifiCarPlayConnector.JoinResult.Unavailable
         if (result is WifiCarPlayConnector.JoinResult.Joined) {
             boundCarSsid = wifi.ssid
             phaseHint = t(R.string.sc_joined)
@@ -2720,6 +2645,7 @@ object SessionController {
                     // 同步包目标端口：车机在 SETUP 应答里下发。缺了它就没有 RTP↔NTP 锚点，
                     // 接收端只能「按到达时刻猜」，严格的实现干脆不排播（2026-10-20 实测）。
                     controlPort = audio.controlPort,
+                    backoffOnSyncRefusal = client.receiverCompatibility().backoffOnSyncRefusal,
                     onPacketSent = { diagnosticAttempt?.let { ConnectionDiagnostics.timeline.audioPacket(it) } },
                 )
             startingSender = sender
@@ -2765,6 +2691,7 @@ object SessionController {
                 }
                 false
             } else {
+                if (bridge != null && audioSource != null) startAutoPlay(audioSource, bridge)
                 true
             }
         } catch (error: Exception) {
@@ -3290,6 +3217,10 @@ object SessionController {
             if (connectCancelled || currentClient !== client || !client.isConnectionCurrent(connectionGeneration)) return@execute
             val restoreScreen = request.requestKeyFrame && asserted && client.modes.phoneOwnsScreen
             val recovery = screenStreamRecovery
+            if (request.rebuildStream && (!restoreScreen || recovery == null)) {
+                // 未收到 200 或暂时没有重建入口，仍沿用旧流。补上 requestUI 推迟的归属通知。
+                videoSender?.onScreenOwnershipChanged(requestKeyFrame = !restoreScreen)
+            }
             if (restoreScreen && request.rebuildStream && recovery != null) {
                 when (recovery()) {
                     ScreenRecoveryResult.ABORTED -> return@execute
@@ -3651,6 +3582,10 @@ object SessionController {
         // 绑定完成后再并行做三件事：ctrl 广播针对新网络重注册、后台发现 _airplay._tcp、
         // 等车机 ctrl 邀请（车机已发现我们的权威信号）。
         val continueWithNetwork: (Boolean) -> Unit = proceed@{ bound ->
+            if (wasCancelled()) {
+                if (ownsConnection()) sessionStarting.set(false)
+                return@proceed
+            }
             if (!bound) {
                 ConnectionDiagnostics.timeline.abandon(diagnosticAttempt, wasCancelled(), DiagnosticCode.WIFI_JOIN_FAILED)
                 phaseHint = t(R.string.sc_not_on_hotspot_endpoint, endpoint.ssid)
@@ -3746,7 +3681,9 @@ object SessionController {
                             }
                             // 车机媒体键（iAP2 0x6802 通路）：方向盘/面板的上一曲、下一曲。
                             // 放在这里而不是调用点，保证重连重建 client 时也挂得上。
-                            created.onMediaKey = { keyCode -> routeCarMediaKey(keyCode, "iAP2 0x6802") }
+                            created.onMediaKey = { keyCode ->
+                                if (currentClient === created && !wasCancelled()) routeCarMediaKey(keyCode, "iAP2 0x6802")
+                            }
                             // 旋钮/四向拨杆（iAP2 0x6802 通路）：注入虚拟屏的 DPAD
                             created.onNavKey = { keyCode -> injectNavigationKey(keyCode) }
                             // MIB3 控制会话完成 → modesChanged 资源重申 burst（082446 定谳：
@@ -4076,6 +4013,7 @@ object SessionController {
                                         // 车机请求资源（如用户回原车主界面时 take 主屏）：按请求更新归属后如实回 modesChanged。
                                         // 旧实现一律回「手机持有」，帕萨特回主界面后再点图标就切不回 CarPlay（2026-11-01 22:47）
                                         val note = client.modes.onChangeModes(command["params"] as? Map<*, *>)
+                                        if (currentClient === client) videoSender?.onScreenOwnershipChanged()
                                         enqueueModesAssert(client, "车机请求 changeModes（→ $note）", requestKeyFrame = false)
                                         if (client.modes.consumeAudioClaimRetry()) {
                                             appendLog("AUDIO: 车机已归还主音频——后台重试建立音频流")
@@ -4090,12 +4028,17 @@ object SessionController {
                                         // 并补一个 I 帧，让车机切屏后马上有可解码的画面。
                                         requestUiCount++
                                         val request = client.modes.onUserRequestedUi()
+                                        val rebuild = PassatReturnPolicy.rebuildStream(passatReturnStrategy(), request.rebuildStream)
+                                        if (!rebuild && currentClient === client) {
+                                            // 沿用 requestUI 的确认后要帧流程，避免重复请求或唤醒即将退役的流。
+                                            videoSender?.onScreenOwnershipChanged(requestKeyFrame = false)
+                                        }
                                         enqueueModesAssert(
                                             client,
                                             "车机 requestUI（用户点了 CarPlay 图标，第 $requestUiCount 次；${request.note}）",
                                             requestKeyFrame = request.allowed,
                                             retakeScreen = request.retake,
-                                            rebuildStream = PassatReturnPolicy.rebuildStream(passatReturnStrategy(), request.rebuildStream),
+                                            rebuildStream = rebuild,
                                         )
                                     }
 
@@ -4206,13 +4149,23 @@ object SessionController {
                                     )
                                     videoW = streamW
                                     videoH = streamH
-                                    val carLifeSource =
-                                        object : ExternalVideoSource {
-                                            override fun requestKeyFrame(): Boolean = currentCarLifeSession?.requestKeyFrame() == true
-                                        }
 
                                     fun newScreenSender(screenInfo: AirPlayClient.ScreenStreamInfo): VideoSender {
                                         lateinit var sender: VideoSender
+                                        val carLifeSource =
+                                            object : ExternalVideoSource {
+                                                override fun requestKeyFrame(): Boolean {
+                                                    val source = carLife ?: return false
+                                                    if (currentClient !== client ||
+                                                        currentCarLifeSession !== source ||
+                                                        carLifeOutput?.sender !== sender ||
+                                                        wasCancelled()
+                                                    ) {
+                                                        return false
+                                                    }
+                                                    return source.requestKeyFrame()
+                                                }
+                                            }
                                         sender =
                                             VideoSender(
                                                 host = host,
@@ -4227,6 +4180,7 @@ object SessionController {
                                                 receiverMaxFps = setup.maxFps,
                                                 // 车机拿走主屏（原车界面、倒车影像等）时暂停屏幕视频，归还后从新的 IDR 恢复
                                                 phoneOwnsScreen = { client.modes.phoneOwnsScreen },
+                                                screenOwnershipEvents = true,
                                                 onScreenOutputSuspended = { suspended ->
                                                     ConnectionDiagnostics.timeline.screenOutput(diagnosticAttempt, suspended)
                                                     armScreenWithheldHint(client, suspended)
@@ -4422,6 +4376,9 @@ object SessionController {
                                     note = { ConnectionDiagnostics.timeline.note(diagnosticAttempt, it) },
                                 )
                                 carLifeOutput = output
+                                // sender 启动到输出发布之间，requestUI 的重建可能因尚无输出而跳过。
+                                // 在首帧到来前再核对一次归属，首个 IDR 由即将启动的 CarWith 提供。
+                                sessionVideoSender.onScreenOwnershipChanged(requestKeyFrame = false)
                                 // 在 CarWith 启动前布防：CarWith 可能在 start() 内就恢复媒体，
                                 // 启动后再取 nowPlaying 会把自动播放误当成“连接前已在播放”。
                                 armAutoPlayBehavior(createdCarLife)

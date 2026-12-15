@@ -30,18 +30,7 @@ class CarLifeAudioBridge(
     private var accepted = 0L
     private var dropped = 0L
 
-    /** 最近一次收到 CarWith 媒体 PCM 的时刻（uptimeMillis）；0 = 本次会话尚未播放。 */
-    @Volatile
-    var lastMediaPcmAtMs: Long = 0L
-        private set
-
-    /**
-     * 最近一次收到 MEDIA 通道 INIT 的时刻（uptimeMillis）；0 = 本次会话尚未初始化。
-     * 媒体开始硬按键在 INIT 之前会被 CarWith 静默拒绝（2026-11-27 07:43 实测），自动起播据此等待。
-     */
-    @Volatile
-    var mediaInitAtMs: Long = 0L
-        private set
+    internal val isRunning: Boolean get() = running.get() && sender.isRunning
 
     /** 发送端由会话在启动桥之前初始化。初始化期间若已断开，不再启动消费线程。 */
     @Synchronized
@@ -114,9 +103,6 @@ class CarLifeAudioBridge(
         applyPendingDuckDb()
         if (event !is CarLifeAudioEvent.Pcm) {
             converters.remove(channel)
-            if (channel == CarLifeChannel.MEDIA && event is CarLifeAudioEvent.Init) {
-                mediaInitAtMs = android.os.SystemClock.uptimeMillis()
-            }
             if (event is CarLifeAudioEvent.Stop && channel == CarLifeChannel.MEDIA) {
                 mixer.mediaStopped()
                 sender.externalMediaStopped()
@@ -124,7 +110,6 @@ class CarLifeAudioBridge(
             flushPrompts()
             return
         }
-        if (channel == CarLifeChannel.MEDIA) lastMediaPcmAtMs = android.os.SystemClock.uptimeMillis()
         val converter =
             converters[channel]?.takeIf { it.sourceRate == event.sampleRate && it.sourceChannels == event.channels }
                 ?: PcmResampler(event.sampleRate, event.channels, targetSampleRate).also {

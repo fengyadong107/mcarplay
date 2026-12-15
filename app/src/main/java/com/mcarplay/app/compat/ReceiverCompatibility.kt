@@ -66,6 +66,8 @@ object ReceiverCompatibility {
          * 用户看到黑屏（ID7 黑屏诊断：15 次断流前各有一次邀请）。其余车机推流中的邀请只记日志。
          */
         val reconnectOnStreamingInvite: Boolean = false,
+        /** 只在实测反复拒收同步包的车机上允许降低控制口探测频率。 */
+        val backoffOnSyncRefusal: Boolean = false,
     )
 
     data class PairingFallback(
@@ -108,6 +110,7 @@ object ReceiverCompatibility {
                     pinnedMfiChallengeLength = null,
                     singleRecordPerSession = false,
                     reconnectOnStreamingInvite = false,
+                    backoffOnSyncRefusal = false,
                     rules = policy.rules + "manual.generic",
                 )
             VehiclePreset.CHERY ->
@@ -186,7 +189,7 @@ object ReceiverCompatibility {
         val chery = normalize(signals.manufacturer) == "chery"
         val cheryReleasesBluetooth = chery && cheryDisableBluetooth
         // 2026-12-15 奇瑞实测，主屏 SETUP 成功后、首个 RECORD 应答前蓝牙链路已断开。
-        val cheryScreenHandoff = chery && normalize(signals.srcvers) == "450.14"
+        val chery450 = chery && normalize(signals.srcvers) == "450.14"
         // 只登记已取得原厂库和崩溃证据的协议身份；srcvers 是 AirPlay 栈版本，不等于整车固件。
         val cherySingleRecord =
             chery && normalize(signals.model) == "tiggo" && normalize(signals.srcvers) == "320.17.7"
@@ -201,7 +204,10 @@ object ReceiverCompatibility {
                 if (winPlay && !winPlayHandoff) add("winplay.unverified-firmware")
                 if (diPlay && !diPlayWire010) add("diplay.unverified-firmware")
                 if (cheryReleasesBluetooth) add("chery.disable-bluetooth")
-                if (cheryScreenHandoff) add("chery.450.14.screen-handoff")
+                if (chery450) {
+                    add("chery.450.14.screen-handoff")
+                    add("chery.450.14.audio-sync-backoff")
+                }
                 if (chery) add("chery.real-wifi-mac")
                 if (chery) add("chery.no-iap-tunnel")
                 if (chery) add("chery.apple-client-headers")
@@ -216,7 +222,7 @@ object ReceiverCompatibility {
             bluetoothRole =
                 when {
                     winPlayHandoff -> BluetoothRole.NETWORK_HANDOFF
-                    cheryScreenHandoff -> BluetoothRole.SCREEN_HANDOFF
+                    chery450 -> BluetoothRole.SCREEN_HANDOFF
                     else -> BluetoothRole.KEEP_DURING_BRINGUP
                 },
             linkGeneration = generation,
@@ -232,6 +238,7 @@ object ReceiverCompatibility {
             pinnedMfiChallengeLength = if (chery) 32 else null,
             singleRecordPerSession = cherySingleRecord,
             reconnectOnStreamingInvite = vwStreamingInvite,
+            backoffOnSyncRefusal = chery450,
         )
     }
 

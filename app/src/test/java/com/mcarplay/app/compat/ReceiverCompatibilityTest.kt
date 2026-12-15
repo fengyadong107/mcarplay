@@ -175,6 +175,18 @@ class ReceiverCompatibilityTest {
     }
 
     @Test
+    fun syncBackoffRequiresObservedManufacturerAndStackEvenWithManualCheryPreset() {
+        val observed = ReceiverProfile.Signals(manufacturer = "CHERY", srcvers = "450.14")
+        assertTrue(ReceiverCompatibility.resolve(observed, preset = VehiclePreset.AUTO).backoffOnSyncRefusal)
+        assertTrue(ReceiverCompatibility.resolve(observed, preset = VehiclePreset.CHERY).backoffOnSyncRefusal)
+        assertFalse(ReceiverCompatibility.resolve(observed, preset = VehiclePreset.GENERIC).backoffOnSyncRefusal)
+        for (other in listOf(observed.copy(srcvers = "320.17.7"), observed.copy(manufacturer = null), winPlay, diPlay, mib3)) {
+            assertFalse(ReceiverCompatibility.resolve(other, preset = VehiclePreset.AUTO).backoffOnSyncRefusal)
+            assertFalse(ReceiverCompatibility.resolve(other, preset = VehiclePreset.CHERY).backoffOnSyncRefusal)
+        }
+    }
+
+    @Test
     fun singleRecordIsLimitedToTheObservedCheryStack() {
         val observed = ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo", srcvers = "320.17.7")
         val policy = ReceiverCompatibility.resolve(observed)

@@ -1,8 +1,12 @@
 package com.mcarplay.app.audio
 
+import android.media.MediaCodec
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
 
 /**
  * ADTS 头拼装与音频方案切换的单测。
@@ -12,6 +16,75 @@ import org.junit.Test
  * 每一位固定下来，避免真车试错时把「封装写错」误当成「车机不认」。
  */
 class AacLcEncoderTest {
+    @Test
+    fun frameDiagnosticsMatchLegacyHexForAllByteValuesAndTruncatedFrames() {
+        for (start in 0..255 step 16) {
+            for (size in listOf(0, 1, 15, 16, 557)) {
+                val frame = ByteArray(size) { (start + it).toByte() }
+                val legacy = frame.take(16).joinToString(" ") { "%02X".format(it) }
+                assertEquals(legacy, AacLcEncoder.frameHead(frame))
+            }
+        }
+    }
+
+    @Test
+    fun outputIsCopiedBeforeReleaseAndEmittedEvenIfReleaseFails() {
+        val info =
+            MediaCodec.BufferInfo().apply {
+                offset = 1
+                size = 3
+            }
+        for (fail in listOf(false, true)) {
+            val bytes = byteArrayOf(1, 2, 3, 4, 5)
+            var released = false
+            val frames = mutableListOf<ByteArray>()
+
+            fun consume() =
+                AacLcEncoder.consumeOutput(
+                    info,
+                    getBuffer = { ByteBuffer.wrap(bytes) },
+                    release = {
+                        released = true
+                        bytes.fill(0)
+                        if (fail) error("release failed")
+                    },
+                    emit = {
+                        assertTrue(released)
+                        frames += it
+                    },
+                )
+            if (fail) assertThrows(IllegalStateException::class.java) { consume() } else consume()
+            assertArrayEquals(byteArrayOf(2, 3, 4), frames.single())
+        }
+    }
+
+    @Test
+    fun emptyConfigAndBrokenOutputsAreReleasedWithoutEmitting() {
+        val info = MediaCodec.BufferInfo()
+        var reads = 0
+        var releases = 0
+
+        fun consume() =
+            AacLcEncoder.consumeOutput(
+                info,
+                getBuffer = {
+                    reads++
+                    ByteBuffer.allocate(1)
+                },
+                release = { releases++ },
+                emit = { error("unexpected frame") },
+            )
+        consume()
+        info.size = 2
+        info.flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+        consume()
+        assertEquals(0, reads)
+        info.flags = 0
+        assertThrows(IllegalArgumentException::class.java) { consume() }
+        assertEquals(1, reads)
+        assertEquals(3, releases)
+    }
+
     /** 从帧头解析 13 位帧长。 */
     private fun frameLength(header: ByteArray): Int =
         ((header[3].toInt() and 0x03) shl 11) or

@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit
  *    首包标记能帮接收端重新对齐）
  *
  * 旁路：
- *  - **同步包**：[AudioSyncPacket] 每 1 秒发往该流的 `controlPort`，建立 RTP↔NTP 锚点。
+ *  - **同步包**：[AudioSyncPacket] 通常每 1 秒发往该流的 `controlPort`，建立 RTP↔NTP 锚点。
  *    （缺了它接收端只能「按到达时刻猜」，严格的实现干脆不排播——2026-10-20 实测）
  *
  * 采集：`AudioPlaybackCapture`（Android 10+）捕获手机端其他应用播放的媒体/导航音频
@@ -61,6 +61,8 @@ class AudioSender(
      * 发一个 [AudioSyncPacket] 建立 RTP↔NTP 锚点；0 = 车机没给（旧车机），只发音频。
      */
     private val controlPort: Int = 0,
+    /** 仅已知接收端在反复明确拒绝控制口时允许降低探测频率。 */
+    private val backoffOnSyncRefusal: Boolean = false,
     private val onPacketSent: (() -> Unit)? = null,
 ) {
     companion object {
@@ -128,9 +130,8 @@ class AudioSender(
     /** 音频包发送失败的宽限判定（只在推流线程访问）。 */
     private val sendGate = UdpSendGate()
 
-    /** 首个音频包标记（打完就清）；AAC 自检只跑一次。 */
+    /** 首个音频包标记（打完就清）。 */
     private var markerPending = true
-    private var selfChecked = false
 
     /** 每包/每帧对应的 PCM 字节数（PCM 通路=一包的负载；AAC 通路=一帧的输入）。 */
     private val framePcmBytes: Int
@@ -466,12 +467,12 @@ class AudioSender(
                         gapFrames = 0
                     }
                     stats.real++
-                    if (!sendExternalFrame(frame, true, stats, aacTimeline, encoder, pacer)) return
+                    if (!sendExternalFrame(frame, stats, aacTimeline, encoder, pacer)) return
                 }
                 ExternalAudioPacer.Step.Fill -> {
                     gapFrames++
                     stats.fill++
-                    if (!sendExternalFrame(silence, false, stats, aacTimeline, encoder, pacer)) return
+                    if (!sendExternalFrame(silence, stats, aacTimeline, encoder, pacer)) return
                 }
                 is ExternalAudioPacer.Step.Skip -> skipExternalSlots(step, aacTimeline)
             }
@@ -501,7 +502,6 @@ class AudioSender(
     /** 编码（AAC 通路）并发出一帧；返回 false 表示链路已断。 */
     private fun sendExternalFrame(
         pcm: ByteArray,
-        real: Boolean,
         stats: AudioTimingStats,
         aacTimeline: AacOutputTimeline,
         encoder: AacEncoder?,
@@ -525,10 +525,6 @@ class AudioSender(
             val payload = payloads[index]
             if (!isRunning || !sendPayload(payload, stats)) return false
             if (after > 0) advanceRtp(after)
-            if (real && !selfChecked) {
-                selfChecked = true
-                verifyEncodedFrame(payload)
-            }
         }
         return true
     }
@@ -573,7 +569,7 @@ class AudioSender(
                 return
             }
         log("AUDIO: 同步包已启用 → $host:$controlPort（每 ${SYNC_INTERVAL_MILLIS}ms 一个，建立 RTP↔NTP 锚点）")
-        val syncGate = UdpSendGate()
+        val syncGate = AudioSyncBackoff(backoffOnSyncRefusal, codec, streamType, sampleRate)
         val worker =
             Thread(
                 {
@@ -587,16 +583,23 @@ class AudioSender(
                             val current = (next - samplesPerPacket).coerceAtLeast(0L)
                             val ntp = TimingServer.ntpNow()
                             val packet = AudioSyncPacket.build(syncSequence, current, next, ntp, first)
+                            val probing = syncGate.probing
                             try {
                                 client.send(DatagramPacket(packet, packet.size))
-                                syncGate.onSuccess()?.let {
+                                val dropped = syncGate.onSuccess()
+                                if (probing && !syncGate.probing) {
+                                    log("AUDIO: 同步包连续两次发送成功，恢复每秒同步")
+                                } else if (!probing && dropped != null) {
                                     syncRecoveries++
                                     if (syncRecoveries <= 3L || syncRecoveries % 30L == 0L) {
-                                        log("AUDIO: 同步包发送已恢复（丢 $it 个），累计恢复 $syncRecoveries 次")
+                                        log("AUDIO: 同步包发送已恢复（丢 $dropped 个），累计恢复 $syncRecoveries 次")
                                     }
                                 }
                             } catch (error: IOException) {
-                                if (!syncGate.onFailure()) throw error
+                                if (!syncGate.onFailure(error)) throw error
+                                if (!probing && syncGate.probing) {
+                                    log("AUDIO: 同步包反复 ECONNREFUSED，控制口改为退避探测（最长 8 秒）")
+                                }
                                 // 成功/失败交替时 dropped 反复重置为 1，按 dropped 判定会让失败原因
                                 // 永远打不出来（2026-11-25 报告 480 条「已恢复（丢 1 个）」无一含异常类型）。
                                 // 改用总失败次数限频：前 3 次与之后每 100 次各打一条。
@@ -604,7 +607,7 @@ class AudioSender(
                                 if (syncFailures <= 3L || syncFailures % 100L == 0L) {
                                     log("AUDIO: 同步包发送失败（累计 $syncFailures 次，连续 ${syncGate.dropped} 个）- ${error.message}")
                                 }
-                                Thread.sleep(SYNC_INTERVAL_MILLIS)
+                                Thread.sleep(syncGate.delayMillis)
                                 continue
                             }
                             syncSequence = (syncSequence + 1) and 0xFFFF
@@ -615,7 +618,7 @@ class AudioSender(
                                         "车机若仍无声，说明它没在等这个锚点",
                                 )
                             }
-                            Thread.sleep(SYNC_INTERVAL_MILLIS)
+                            Thread.sleep(syncGate.delayMillis)
                         }
                     } catch (error: Exception) {
                         if (isRunning) log("AUDIO: 同步包发送停止 - ${error.message}")
@@ -635,6 +638,8 @@ class AudioSender(
     ) {
         val frameBytes = framePcmBytes
         val pcm = ByteArray(frameBytes)
+        // 仅播放捕获做自解码诊断。CarWith 原生流的单帧自检反复无样本，避免启动时额外创建解码器。
+        var selfChecked = false
         // 诊断抽样节拍：PCM 约 125 包/s（每 20s 一次）；AAC 约 47 帧/s
         val diagnosticStride = if (codec == AudioCodec.AAC_LC) 600 else 1875
         try {

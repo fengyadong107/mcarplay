@@ -147,14 +147,19 @@ class AudioSenderLifecycleTest {
     @Test
     fun encoderExceptionStillReleasesOnWorker() {
         val sender = sender()
+        val bridge = CarLifeAudioBridge(sender, 48000) {}
         val encoder = FakeEncoder { error("failed native encode") }
         try {
             assertTrue(sender.startStream(null) { encoder })
+            assertTrue(bridge.start())
+            assertTrue(bridge.isRunning)
             sender.submitExternalPcm(pcm)
             assertTrue(encoder.stopped.await(2, TimeUnit.SECONDS))
             assertFalse(sender.isRunning)
+            assertFalse(bridge.isRunning)
             assertSame(encoder.encodedBy, encoder.releasedBy)
         } finally {
+            bridge.stop()
             sender.stop()
         }
         assertEquals(1, encoder.stops.get())

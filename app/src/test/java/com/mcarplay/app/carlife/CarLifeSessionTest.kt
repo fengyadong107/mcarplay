@@ -28,7 +28,9 @@ class CarLifeSessionTest {
         val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
         field("connector").set(session, connector)
         (field("running").get(session) as AtomicBoolean).set(true)
+        session.autoPlay.arm(123L)
         session.stop()
+        assertNull(session.autoPlay.claim())
         val summary = session.diagnosticSummary()
         assertNull(field("connector").get(session))
         assertTrue(summary, summary.contains("lastFailedPort=7240 lastFailure=REFUSED"))
@@ -360,6 +362,49 @@ class CarLifeSessionTest {
         assertEquals(CarLifeAudioEvent.Init(44100, 2, 16), events.first())
         assertTrue(events.last() is CarLifeAudioEvent.Pcm)
     }
+
+    @Test
+    fun mediaBeforeBridgeIsRememberedAndNavigationDoesNotCountAsMusic() {
+        for (playing in listOf(true, false)) {
+            val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+            val pcm = byteArrayOf(1, 2, 3, 4)
+            session.handleAudio(mediaFrame(CarLifeProtocol.NAVI_TTS_INIT, audioInit()).copy(channel = CarLifeProtocol.PORT_TTS))
+            session.handleAudio(mediaFrame(CarLifeProtocol.NAVI_TTS_DATA, pcm).copy(channel = CarLifeProtocol.PORT_TTS))
+            session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_INIT, audioInit()))
+            if (playing) session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_DATA, pcm))
+            session.autoPlay.arm(123L)
+            assertEquals(123L, session.autoPlay.claim())
+            var keys = 0
+            val logs = mutableListOf<String>()
+            session.autoPlay.start({ true }, {
+                keys++
+                session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_DATA, pcm))
+                true
+            }, logs::add)
+            assertEquals(if (playing) 0 else 1, keys)
+            assertFalse(logs.any { it.contains("未能") })
+        }
+    }
+
+    @Test
+    fun pauseStopOrUndecodableReplacementInitCancelsPendingPlay() {
+        for (frame in listOf(
+            mediaFrame(CarLifeProtocol.MEDIA_PAUSE, byteArrayOf()),
+            mediaFrame(CarLifeProtocol.MEDIA_STOP, byteArrayOf()),
+            mediaFrame(CarLifeProtocol.MEDIA_INIT, audioInit(3)),
+            mediaFrame(CarLifeProtocol.MEDIA_INIT, byteArrayOf(0x08)),
+        )) {
+            val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+            session.autoPlay.arm(123L)
+            session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_INIT, audioInit()))
+            session.handleAudio(frame)
+            assertNull(session.autoPlay.claim())
+            session.autoPlay.start({ true }, { error("play cancelled") }, { error("unexpected log") })
+        }
+    }
+
+    private fun audioInit(format: Int = 16) =
+        CarLifeProtocol.pbInt(1, 44_100) + CarLifeProtocol.pbInt(2, 2) + CarLifeProtocol.pbInt(3, format)
 
     @Test
     fun malformedAudioInitLogsDecodedFields() {

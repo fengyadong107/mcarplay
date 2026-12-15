@@ -6,6 +6,7 @@ import com.mcarplay.app.audio.requestAudioThreadPriority
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.diagnostics.DiagnosticExportPolicy
+import com.mcarplay.app.media.CarWithAutoPlay
 import com.mcarplay.app.util.Bg
 import java.io.EOFException
 import java.net.Socket
@@ -46,6 +47,7 @@ class CarLifeSession(
 ) {
     private val appContext: Application = application
     internal val lease = CarLifeSessionLease()
+    internal val autoPlay = CarWithAutoPlay()
     private val running = AtomicBoolean(false)
     private val sourceRun = UUID.randomUUID().toString().take(8)
     private val stateMachine =
@@ -258,6 +260,7 @@ class CarLifeSession(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        autoPlay.stop()
         if (endedAtMs == null) endedAtMs = monotonicMs()
         releaseActiveTouch()
         connector?.let {
@@ -479,6 +482,7 @@ class CarLifeSession(
             releaseActiveTouch()
             videoWidth = format.width
             videoHeight = format.height
+            autoPlay.onVideoReady()
         }
     }
 
@@ -560,11 +564,13 @@ class CarLifeSession(
                 CarLifeAudioPayload.decode(frame, stateMachine.payloadCipher, CarLifeAudioPayload.Mode.XIAOMI_MIX)
             }.getOrElse {
                 parser.reset()
+                if (channel == CarLifeChannel.MEDIA) autoPlay.stop()
                 log("CARLIFE: ${channel.name} 音频解密失败")
                 return
             }
         val event = parser.parse(channel, frame.copy(payload = payload))
         if (event == null) {
+            if (channel == CarLifeChannel.MEDIA && frame.kind == CarLifeProtocol.MEDIA_INIT) autoPlay.stop()
             // PCM 在没有有效 INIT 时、INIT 字段不合法时、未知 kind 时都会被静默丢弃。
             val count = unparsedAudio.merge(channel, 1L, Long::plus) ?: 1L
             if (count == 1L || count % UNPARSED_AUDIO_LOG_EVERY == 0L) {
@@ -584,6 +590,14 @@ class CarLifeSession(
 
             is CarLifeAudioEvent.Pcm -> Unit
             is CarLifeAudioEvent.Stop -> log("CARLIFE: ${channel.name} 音频停止 0x${frame.kind.toString(16)}")
+        }
+        // 原生 MEDIA INIT/首包可能早于 AirPlay 音频 SETUP 完成，不能依赖尚未启动的混音队列。
+        if (channel == CarLifeChannel.MEDIA) {
+            when (event) {
+                is CarLifeAudioEvent.Init -> if (event.bitsPerSample == 16) autoPlay.onMediaInit() else autoPlay.stop()
+                is CarLifeAudioEvent.Pcm -> autoPlay.onMediaPcm()
+                is CarLifeAudioEvent.Stop -> autoPlay.stop()
+            }
         }
         onAudioEvent(channel, event)
     }
