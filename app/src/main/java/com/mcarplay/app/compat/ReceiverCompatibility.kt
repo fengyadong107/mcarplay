@@ -9,9 +9,9 @@ object ReceiverCompatibility {
 
     enum class PairingMode { ADVERTISED_PLAIN, PAIR_AND_ENCRYPT, PROBE }
 
-    enum class BluetoothRole { KEEP_DURING_BRINGUP, NETWORK_HANDOFF }
+    enum class BluetoothRole { KEEP_DURING_BRINGUP, NETWORK_HANDOFF, SCREEN_HANDOFF }
 
-    enum class BluetoothLossAction { KEEP_NETWORK_SESSION, END_SESSION }
+    enum class BluetoothLossAction { KEEP_NETWORK_SESSION, WAIT_FOR_SCREEN, END_SESSION }
 
     data class Policy(
         val family: Family,
@@ -112,6 +112,7 @@ object ReceiverCompatibility {
                 )
             VehiclePreset.CHERY ->
                 policy.copy(
+                    bluetoothRole = BluetoothRole.SCREEN_HANDOFF,
                     releaseBluetoothAfterSetup = cheryDisableBluetooth,
                     reportWifiMacInSetup = true,
                     skipIapTunnel = true,
@@ -184,6 +185,8 @@ object ReceiverCompatibility {
         // 但直接熄火下车时车机可能来不及 setBtEnable，导致下次上车蓝牙保持关闭；默认不发，仅开关打开时启用。
         val chery = normalize(signals.manufacturer) == "chery"
         val cheryReleasesBluetooth = chery && cheryDisableBluetooth
+        // 2026-12-15 奇瑞实测，主屏 SETUP 成功后、首个 RECORD 应答前蓝牙链路已断开。
+        val cheryScreenHandoff = chery && normalize(signals.srcvers) == "450.14"
         // 只登记已取得原厂库和崩溃证据的协议身份；srcvers 是 AirPlay 栈版本，不等于整车固件。
         val cherySingleRecord =
             chery && normalize(signals.model) == "tiggo" && normalize(signals.srcvers) == "320.17.7"
@@ -198,6 +201,7 @@ object ReceiverCompatibility {
                 if (winPlay && !winPlayHandoff) add("winplay.unverified-firmware")
                 if (diPlay && !diPlayWire010) add("diplay.unverified-firmware")
                 if (cheryReleasesBluetooth) add("chery.disable-bluetooth")
+                if (cheryScreenHandoff) add("chery.450.14.screen-handoff")
                 if (chery) add("chery.real-wifi-mac")
                 if (chery) add("chery.no-iap-tunnel")
                 if (chery) add("chery.apple-client-headers")
@@ -209,7 +213,12 @@ object ReceiverCompatibility {
         return Policy(
             family = family,
             pairingMode = pairing,
-            bluetoothRole = if (winPlayHandoff) BluetoothRole.NETWORK_HANDOFF else BluetoothRole.KEEP_DURING_BRINGUP,
+            bluetoothRole =
+                when {
+                    winPlayHandoff -> BluetoothRole.NETWORK_HANDOFF
+                    cheryScreenHandoff -> BluetoothRole.SCREEN_HANDOFF
+                    else -> BluetoothRole.KEEP_DURING_BRINGUP
+                },
             linkGeneration = generation,
             allowBluetoothRetireRetry = diPlayWire010,
             requiresRealBluetoothIdentity = winPlayHandoff,
@@ -232,11 +241,13 @@ object ReceiverCompatibility {
         networkHandoffReady: Boolean,
         /** 本会话已请求车机关蓝牙（disableBluetooth）：随后的蓝牙断开是预期结果，不收会话。 */
         bluetoothReleased: Boolean = false,
+        screenStarting: Boolean = false,
     ): BluetoothLossAction =
-        if (bluetoothReleased || videoRunning || (policy.bluetoothRole == BluetoothRole.NETWORK_HANDOFF && networkHandoffReady)) {
-            BluetoothLossAction.KEEP_NETWORK_SESSION
-        } else {
-            BluetoothLossAction.END_SESSION
+        when {
+            bluetoothReleased || videoRunning -> BluetoothLossAction.KEEP_NETWORK_SESSION
+            policy.bluetoothRole == BluetoothRole.NETWORK_HANDOFF && networkHandoffReady -> BluetoothLossAction.KEEP_NETWORK_SESSION
+            policy.bluetoothRole == BluetoothRole.SCREEN_HANDOFF && screenStarting -> BluetoothLossAction.WAIT_FOR_SCREEN
+            else -> BluetoothLossAction.END_SESSION
         }
 
     fun pairingFallback(

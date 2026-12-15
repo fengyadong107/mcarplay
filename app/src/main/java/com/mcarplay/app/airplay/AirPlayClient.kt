@@ -29,6 +29,8 @@ import java.net.Socket
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * AirPlay 客户端（Phase 2）：
@@ -232,8 +234,30 @@ class AirPlayClient(
     @Volatile
     private var sessionSetupAccepted = false
 
+    /** 同一显示屏的 UUID 会跨重建复用，启动与收尾都只针对本次 SETUP。 */
+    private class ActiveScreen(
+        val uuid: String,
+        val id: Long,
+        val epoch: Long,
+        firstRecordPending: Boolean,
+    ) {
+        val startup = CountDownLatch(if (firstRecordPending) 1 else 0)
+    }
+
     @Volatile
-    private var screenStreamUuid: String? = null
+    private var activeScreen: ActiveScreen? = null
+
+    internal val screenStartupPending: Boolean
+        get() = activeScreen?.startup?.count == 1L && !cancelled && !sessionStopping && !controlChannelClosed && socket?.isClosed == false
+
+    /** 只供 ACL 防抖后台线程调用。超时后由调用方重新核对当前连接。 */
+    internal fun awaitScreenStartup(timeoutMs: Long) {
+        activeScreen?.startup?.await(timeoutMs, TimeUnit.MILLISECONDS)
+    }
+
+    internal fun finishScreenStartup(screen: ScreenStreamInfo) {
+        activeScreen?.takeIf { it.id == screen.streamConnectionId }?.startup?.countDown()
+    }
 
     @Volatile
     private var networkIapAuthenticated = false
@@ -637,6 +661,7 @@ class AirPlayClient(
         val threads =
             synchronized(this) {
                 sessionStopping = true
+                activeScreen?.startup?.countDown()
                 listOfNotNull(feedbackThread, keepAliveThread).also {
                     feedbackThread = null
                     keepAliveThread = null
@@ -647,11 +672,12 @@ class AirPlayClient(
 
     fun close() {
         sessionSetupAccepted = false
-        screenStreamUuid = null
         val closing =
             synchronized(this) {
                 closingConnections++
                 connectionEpoch++
+                activeScreen?.startup?.countDown()
+                activeScreen = null
                 sessionStopping = true
                 recordAttempt?.complete(false)
                 recordAttempt = null
@@ -2520,6 +2546,7 @@ class AirPlayClient(
         sessionKey: ByteArray?,
         displayUuid: String? = null,
     ): ScreenStreamInfo? {
+        val epoch = connectionEpoch
         // 对照 catplay（真车验证）：streamConnectionID = 随机 u64（+1 保证非零）
         val connectionId = java.security.SecureRandom().nextLong() and Long.MAX_VALUE or 1L
         val streamUuid =
@@ -2560,6 +2587,7 @@ class AirPlayClient(
                     "/",
                     body,
                     contentType = "application/x-apple-binary-plist",
+                    expectedEpoch = epoch,
                 )
             } catch (error: IOException) {
                 log("AIRPLAY: 流协商失败 - ${error.message}")
@@ -2599,6 +2627,11 @@ class AirPlayClient(
                 val (key, iv) = AirPlayStreamKeys.aesStreamKeys(AirPlayStreamKeys.ZERO_SESSION_KEY, connectionId)
                 StreamFrameCipher.AesCtr(key, iv)
             }
+        synchronized(this) {
+            if (!isSessionAlive(epoch) || cancelled) return null
+            activeScreen?.startup?.countDown()
+            activeScreen = ActiveScreen(streamUuid, connectionId, epoch, firstRecordPending = !recordAccepted)
+        }
         log(
             "AIRPLAY: ✓ 主屏流协商成功 dataPort=$dataPort connId=$connectionId " +
                 "加密=${if (cipher is StreamFrameCipher.ChaCha) "ChaCha20" else "AES-128-CTR（未配对会话）"}",
@@ -2606,20 +2639,24 @@ class AirPlayClient(
         // MIB3：屏幕流 SETUP 200 拿到 dataPort 后，真机此时在控制通道发 detect（Frida
         // 时序：screen SETUP → phone detect on control → HU SYN on control）。见 armMib3VirtualLink。
         armMib3VirtualLink()
-        screenStreamUuid = streamUuid
         return ScreenStreamInfo(connectionId, dataPort, cipher)
     }
 
     fun teardownScreenStream(): Boolean {
-        val uuid = screenStreamUuid ?: return true
-        val body = linkedMapOf("streams" to listOf(linkedMapOf<String, Any?>("type" to SCREEN_STREAM_TYPE, "uuid" to uuid)))
-        val success = sendTeardown(body, "屏幕流")
-        if (success && screenStreamUuid == uuid) screenStreamUuid = null
+        val screen = activeScreen ?: return true
+        val body = linkedMapOf("streams" to listOf(linkedMapOf<String, Any?>("type" to SCREEN_STREAM_TYPE, "uuid" to screen.uuid)))
+        val success = sendTeardown(body, "屏幕流", screen.epoch)
+        synchronized(this) {
+            if (success && activeScreen === screen) {
+                screen.startup.countDown()
+                activeScreen = null
+            }
+        }
         return success
     }
 
     fun teardownSession(): Boolean {
-        if (!sessionSetupAccepted && screenStreamUuid == null) return true
+        if (!sessionSetupAccepted && activeScreen == null) return true
         val screenStopped = teardownScreenStream()
         val sessionStopped = sendTeardown(linkedMapOf(), "会话")
         if (sessionStopped) sessionSetupAccepted = false
@@ -2629,6 +2666,7 @@ class AirPlayClient(
     private fun sendTeardown(
         body: Map<String, Any?>,
         target: String,
+        epoch: Long = connectionEpoch,
     ): Boolean =
         try {
             val (status, _) =
@@ -2638,6 +2676,7 @@ class AirPlayClient(
                     BinaryPlist.encode(body),
                     timeoutMillis = 1_500,
                     contentType = "application/x-apple-binary-plist",
+                    expectedEpoch = epoch,
                     allowDuringStop = true,
                 )
             log("AIRPLAY: TEARDOWN（$target）[$status]")
@@ -2653,11 +2692,13 @@ class AirPlayClient(
      */
     fun record(timeoutMillis: Int = 10_000): Boolean {
         val epoch: Long
+        val screen: ActiveScreen?
         val attempt: java.util.concurrent.CompletableFuture<Boolean>?
         val owner: Boolean
         synchronized(this) {
             if (sessionStopping || socket?.isClosed != false) return false
             epoch = connectionEpoch
+            screen = activeScreen
             val single = singleRecordMode ?: receiverCompatibility().singleRecordPerSession.also { singleRecordMode = it }
             val previous = recordAttempt
             if (single && previous != null) {
@@ -2713,6 +2754,7 @@ class AirPlayClient(
         } catch (error: IOException) {
             log("AIRPLAY: RECORD 失败 - ${error.message}")
         } finally {
+            if (!accepted) screen?.startup?.countDown()
             attempt?.complete(accepted)
         }
         return accepted

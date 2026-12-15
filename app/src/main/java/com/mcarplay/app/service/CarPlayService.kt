@@ -17,11 +17,36 @@ import com.mcarplay.app.bt.AutoConnectPrefs
 import com.mcarplay.app.bt.BtAclTracker
 import com.mcarplay.app.carlife.CarLifeDiagnostics
 import com.mcarplay.app.carlife.CarLifeLauncher
-import com.mcarplay.app.compat.ReceiverCompatibility
+import com.mcarplay.app.compat.ReceiverCompatibility.BluetoothLossAction
+import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.i18n.AppLanguage
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
+
+/** 同一次 ACL 断开只处理原来那轮连接。启动中的主屏要等视频启动或失败后再裁决。 */
+internal class AclLossGuard(
+    private val address: String,
+) {
+    private val loss = BtAclTracker.observe(address)
+    private val attempt = ConnectionDiagnostics.timeline.snapshot()?.id
+
+    private fun stillDisconnected(): Boolean =
+        loss?.connected != true && BtAclTracker.observe(address) === loss && ConnectionDiagnostics.timeline.snapshot()?.id == attempt
+
+    /** 在服务原有的防抖线程上等待，数据口首连、RECORD 和数据口重试各有 5、10、5 秒上限。 */
+    fun shouldEndSession(): Boolean {
+        if (!stillDisconnected()) return false
+        var action = SessionController.bluetoothDisconnectAction()
+        if (action == BluetoothLossAction.WAIT_FOR_SCREEN) {
+            SessionController.currentClient?.awaitScreenStartup(20_000L)
+            action = SessionController.bluetoothDisconnectAction()
+        }
+        return action != BluetoothLossAction.KEEP_NETWORK_SESSION &&
+            stillDisconnected() &&
+            !SessionController.keepBluetoothRetryAfterAclLoss(address)
+    }
+}
 
 /**
  * 前台保活服务：连接建立期间以 connectedDevice 类型常驻，
@@ -72,7 +97,8 @@ class CarPlayService : Service() {
         // ACL 断开不一定是下车：WinPlay 在网络 iAP 接入后会释放蓝牙。
         // 已启动的 Wi-Fi 视频由媒体通道结束/网络失效负责收尾，不能被蓝牙交接误停。
         if (intent?.action == ACTION_AUTO_STOP_SESSION) {
-            if (SessionController.bluetoothDisconnectAction() == ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION) {
+            val action = SessionController.bluetoothDisconnectAction()
+            if (action == BluetoothLossAction.KEEP_NETWORK_SESSION) {
                 val frames = SessionController.videoSender?.framesSentTotal ?: 0
                 Bg.run("bt-handoff-log") {
                     SessionController.appendLog("AUTO: 蓝牙已断开，兼容策略保留已接入的网络会话（已发送 $frames 帧）")
@@ -82,20 +108,17 @@ class CarPlayService : Service() {
             // ACL 广播会抖动：2026-11-11 真机日志里 9 秒内「连上→断开→连上→断开」6 次，
             // 每次断开都立刻拆会话、连上又重新拉起，白白重建 BT 监听/mDNS/Wi-Fi。
             // 先等一小会儿，车机若又连回来就当这次断开没发生。
-            val flapAddress = intent.getStringExtra(EXTRA_ACL_ADDRESS)
-            if (!flapAddress.isNullOrBlank()) {
+            val flapAddress = intent.getStringExtra(EXTRA_ACL_ADDRESS).orEmpty()
+            if (flapAddress.isNotBlank() || action == BluetoothLossAction.WAIT_FOR_SCREEN) {
+                val guard = AclLossGuard(flapAddress)
                 fileLog("SVC: 收到「下车自动结束」——先等 ${ACL_FLAP_GUARD_MS}ms 看车机是否只是抖了一下")
                 Bg.run("acl-flap-guard") {
                     Thread.sleep(ACL_FLAP_GUARD_MS)
-                    if (BtAclTracker.observe(flapAddress)?.connected == true) {
-                        fileLog("AUTO: 车机蓝牙 ${ACL_FLAP_GUARD_MS}ms 内已重连——忽略本次「下车自动结束」")
-                        return@run
+                    if (guard.shouldEndSession()) {
+                        endSessionForParkedCar()
+                    } else {
+                        fileLog("AUTO: 蓝牙或会话状态已更新，忽略本次「下车自动结束」")
                     }
-                    if (SessionController.keepBluetoothRetryAfterAclLoss(flapAddress)) {
-                        fileLog("SVC: ACL 断开但蓝牙握手仍在「等车机回连」窗口内——保留客户端与监听")
-                        return@run
-                    }
-                    endSessionForParkedCar()
                 }
                 // 还没决定结束，先保持粘性
                 return START_STICKY

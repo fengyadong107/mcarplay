@@ -726,7 +726,7 @@ object SessionController {
     }
 
     /**
-     * 发送端 BT 链路断开（保活泵退出）。配对进行中（未推流）时本轮已注定失败——
+     * 发送端 BT 链路断开（保活泵退出）。兼容策略允许的网络交接继续启动，其余未推流的配对
      * 立即释放「会话处理中」互斥并唤醒卡住的等待（车机 15s 拆链 + 我们 120s 加入
      * 等待的窗口错配曾让僵尸轮次堵门：车机重连带来的新端点被「已有会话在处理中」
      * 拒绝，只剩 keep-alive 干等到用户放弃，2026-10-22 奥迪 3315 真机定谳）。
@@ -737,7 +737,14 @@ object SessionController {
      * 守卫拦截），清除是安全的。
      */
     fun onSenderLinkClosed() {
-        if (bluetoothDisconnectAction() == ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION) return
+        when (bluetoothDisconnectAction()) {
+            ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION -> return
+            ReceiverCompatibility.BluetoothLossAction.WAIT_FOR_SCREEN -> {
+                appendLog("SESSION: 主屏协商后蓝牙断开，保留当前连接并等待视频启动")
+                return
+            }
+            ReceiverCompatibility.BluetoothLossAction.END_SESSION -> Unit
+        }
         if (sessionStarting.compareAndSet(true, false)) {
             ConnectionDiagnostics.issueCurrent(DiagnosticCode.BT_LINK_CLOSED)
             connectCancelled = true
@@ -952,11 +959,19 @@ object SessionController {
         if (ReceiverDetectionRuntime.awaitingProfileTrial) return ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION
         val client = currentClient
         val policy = client?.receiverCompatibility() ?: ReceiverCompatibility.resolve(ReceiverProfile.Signals())
+        // 先读启动状态再读 isRunning。启动成功后先发布 running，再撤销主屏交接保护。
+        val screenStarting =
+            sessionStarting.get() &&
+                !connectCancelled &&
+                client?.screenStartupPending == true &&
+                client === currentClient &&
+                ReceiverDetectionRuntime.isCurrent(client.currentEndpoint.observation)
         return ReceiverCompatibility.bluetoothLossAction(
             policy,
             videoSender?.isRunning == true,
             client?.networkHandoffReady == true,
             client?.bluetoothReleaseRequested == true,
+            screenStarting = screenStarting,
         )
     }
 
@@ -1247,6 +1262,8 @@ object SessionController {
             }
             pendingEndpointUpdate = null
             retireSession(closeClient = false, preserveScreenSocket = true)
+            // 已撤销连接代次，配对线程的 finally 不会再释放旧轮互斥。
+            sessionStarting.set(false)
             BtSessionGate.sessionActive = true
             // BT 控制会话只在这里（用户终态）退役，socket close 让保活读循环立刻退出：
             // 否则它阻塞到对端超时（实测 ~24s）才结束，用户取消后英雄卡持续转圈。
@@ -1421,6 +1438,29 @@ object SessionController {
                     appendLog("SCREEN: 物理屏已恢复点亮 ok=$ok")
                 }
             }
+        }
+    }
+
+    /** RFCOMM 取消配对时会保留蓝牙监听。仅回收本轮已创建的主屏数据口和心跳，避开有序 TEARDOWN。 */
+    internal fun abortScreenStartup(
+        client: AirPlayClient,
+        generation: Long,
+        sender: VideoSender?,
+    ) {
+        synchronized(this) {
+            if (currentClient !== client || client.connectionGeneration != generation || client.sessionStopping) return
+            if (videoSender != null && videoSender !== sender) return
+            currentClient = null
+            videoSender = null
+            screenStreamRecovery = null
+            currentSharedSecret = null
+            currentAudioHost = null
+            client.cancelled = true
+        }
+        try {
+            sender?.stop()
+        } finally {
+            client.close()
         }
     }
 
@@ -3631,6 +3671,7 @@ object SessionController {
             val endpointSelfContained =
                 endpoint.airPlayPort > 0 && EndpointHosts.hasUsable(endpoint.ipAddresses)
             Bg.run("airplay-pairing") {
+                var abortStartup: (() -> Unit)? = null
                 try {
                     if (wasCancelled()) {
                         appendLog("AIRPLAY: 用户已取消——中止配对")
@@ -4084,8 +4125,19 @@ object SessionController {
                             setup.hidDeviceUuids.forEach { uuid ->
                                 client.sendHidSetInputMode(uuid, mode = 0)
                             }
+                            val screenGeneration = client.connectionGeneration
                             val screen = client.runScreenStream(sessionKey, setup.displayUuid)
                             if (screen != null) {
+                                var startupSender: VideoSender? = null
+                                abortStartup = { abortScreenStartup(client, screenGeneration, startupSender) }
+
+                                fun startupCancelled(): Boolean =
+                                    wasCancelled() ||
+                                        client.cancelled ||
+                                        currentClient !== client ||
+                                        !client.isConnectionCurrent(screenGeneration)
+
+                                if (startupCancelled()) return@run
                                 // 地址取 client 真正连通的那个（配对期间可能被 mDNS 刷新过）：
                                 // 视频数据端口与 keepAlive 都按它建 socket；IPv6 端点也算
                                 // 可用地址（EndpointHosts 统一排序：IPv4 → 全局 IPv6 → 链路本地 IPv6）。
@@ -4118,11 +4170,11 @@ object SessionController {
                                 // 若排在前面，端口连接迟到即触发车机 reset 控制通道
                                 // （日志特征：`音频 SETUP 往返 2091ms` 与 `EVENT 读取结束
                                 // - Connection reset` 同一毫秒）。故先建 VideoSender 并
-                                // openDataPort()，再协商音频，最后 RECORD + 启动编码器。
-                                var pendingVideoW = 0
-                                var pendingVideoH = 0
+                                // openDataPort()，再 RECORD、启动视频，最后协商音频。
+                                val videoW: Int
+                                val videoH: Int
                                 var carLife: CarLifeSession? = null
-                                lateinit var sessionVideoSender: VideoSender
+                                val sessionVideoSender: VideoSender
                                 if (host != null) {
                                     // 「显示」偏好：流画布/虚拟屏按车机分辨率百分比生成。
                                     // 只在会话建立时生效——编码器与虚拟屏尺寸此时定型；
@@ -4152,8 +4204,8 @@ object SessionController {
                                         "DISPLAY: 流 ${setup.displayWidth}x${setup.displayHeight} → " +
                                             "${streamW}x$streamH（$scalePct%）@${fps}fps",
                                     )
-                                    pendingVideoW = streamW
-                                    pendingVideoH = streamH
+                                    videoW = streamW
+                                    videoH = streamH
                                     val carLifeSource =
                                         object : ExternalVideoSource {
                                             override fun requestKeyFrame(): Boolean = currentCarLifeSession?.requestKeyFrame() == true
@@ -4238,10 +4290,7 @@ object SessionController {
                                         return sender
                                     }
                                     sessionVideoSender = newScreenSender(screen)
-                                    videoSender = sessionVideoSender
-                                    // 先连端口（车机看门狗），编码器等 RECORD 后再启动
-                                    videoSender?.openDataPort()
-                                    screenStreamRecovery = recover@{
+                                    val recovery: () -> ScreenRecoveryResult = recover@{
                                         fun failure(): ScreenRecoveryResult =
                                             if (wasCancelled() || client.cancelled || currentClient !== client) {
                                                 ScreenRecoveryResult.ABORTED
@@ -4307,6 +4356,17 @@ object SessionController {
                                             }
                                         }
                                     }
+                                    synchronized(this) {
+                                        if (startupCancelled()) return@run
+                                        startupSender = sessionVideoSender
+                                        videoSender = sessionVideoSender
+                                        screenStreamRecovery = recovery
+                                    }
+                                    // 先连端口（车机看门狗），编码器等 RECORD 后再启动
+                                    sessionVideoSender.openDataPort()
+                                } else {
+                                    appendLog("AIRPLAY: 缺少主屏数据端口地址，结束本轮")
+                                    return@run
                                 }
                                 // 先 RECORD 激活会话并起视频，再协商音频（2026-10-17 奥迪定谳）：
                                 // 车机在「屏幕流 SETUP 之后」有约 2s 看门狗，等不到 RECORD/数据流即
@@ -4315,70 +4375,68 @@ object SessionController {
                                 // 返回同一毫秒、且 5 次实测全部复现。故顺序改为：
                                 //   屏幕 SETUP → 连数据端口 → RECORD → 起编码器（出帧）→ 音频 SETUP
                                 // 音频 SETUP 失败只丢声音，视频会话保持。
+                                if (startupCancelled()) return@run
                                 if (!client.record()) {
+                                    if (startupCancelled()) return@run
                                     appendLog("AIRPLAY: RECORD 未确认——结束本轮，不启动视频或音频")
                                     ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.SETUP_FAILED, true)
-                                    if (ownsConnection() && currentClient === client) {
-                                        phaseHint = t(R.string.sc_record_unconfirmed)
-                                        uiHintSink?.invoke(t(R.string.sc_record_unconfirmed))
-                                        retireSession()
-                                    } else {
-                                        client.close()
+                                    phaseHint = t(R.string.sc_record_unconfirmed)
+                                    uiHintSink?.invoke(t(R.string.sc_record_unconfirmed))
+                                    return@run
+                                }
+                                if (startupCancelled()) return@run
+                                ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.CARWITH)
+                                val output = CarLifeOutput(diagnosticAttempt, sessionVideoSender)
+                                // 按接收端屏幕比例请求，减少缩放/黑边；CarWith 不采纳时以其返回为准
+                                val createdCarLife =
+                                    newFormalCarLifeSession(
+                                        context,
+                                        CarLifeProtocol.videoRequestFor(setup.displayWidth, setup.displayHeight),
+                                    )
+                                carLife = createdCarLife
+                                if (!claimCarLifeSession(CarLifeSessionRegistry.Owner.FORMAL, createdCarLife)) {
+                                    ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.CARWITH_BUSY, true)
+                                    appendLog("MODE: CarWith 自检正在占用 CarWith，本次 CarPlay 不启动视频桥接")
+                                    return@run
+                                }
+                                val videoStarted = !startupCancelled() && sessionVideoSender.start {}
+                                if (!videoStarted || startupCancelled()) {
+                                    releaseCarLifeSession(createdCarLife)
+                                    if (!startupCancelled()) {
+                                        ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.VIDEO_CLOSED, true)
+                                        appendLog("VIDEO: 主屏视频启动失败，结束本轮")
                                     }
                                     return@run
                                 }
-                                ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.CARWITH)
-                                if (host != null) {
-                                    val videoW = pendingVideoW
-                                    val videoH = pendingVideoH
-                                    val output = CarLifeOutput(diagnosticAttempt, sessionVideoSender)
-                                    // 按接收端屏幕比例请求，减少缩放/黑边；CarWith 不采纳时以其返回为准
-                                    val createdCarLife =
-                                        newFormalCarLifeSession(
-                                            context,
-                                            CarLifeProtocol.videoRequestFor(setup.displayWidth, setup.displayHeight),
-                                        )
-                                    carLife = createdCarLife
-                                    val claimed = claimCarLifeSession(CarLifeSessionRegistry.Owner.FORMAL, createdCarLife)
-                                    val videoStarted = claimed && videoSender?.start {} == true
-                                    // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
-                                    if (videoStarted) StreamingWifiLock.acquire(context)
-                                    // 常亮/自动暗幕由会话驱动：此前全仓只有 setSessionActive(false)，
-                                    // 没有 true，sessionActive 恒为 false → 常亮与 45s 暗幕从未生效。
-                                    if (videoStarted) {
-                                        ScreenDimmer.setSessionActive(true)
-                                        if (DisplayPrefs.screenOffOnConnect(context)) enterPhoneScreenOff()
-                                    }
-                                    if (videoStarted) streamingDiagnosticAttempt = diagnosticAttempt
-                                    // 锁屏/息屏/Doze 迁移写进日志与时间线（锁屏退出的定位依据，只读不改状态）
-                                    if (videoStarted) {
-                                        ScreenLockMonitor.start(
-                                            context,
-                                            log = ::appendLog,
-                                            note = { ConnectionDiagnostics.timeline.note(diagnosticAttempt, it) },
-                                        )
-                                    }
-                                    if (videoStarted) carLifeOutput = output
-                                    // 在 CarWith 启动前布防：CarWith 可能在 start() 内就恢复媒体，
-                                    // 启动后再取 nowPlaying 会把自动播放误当成“连接前已在播放”。
-                                    if (videoStarted) armAutoPlayBehavior(createdCarLife)
-                                    val carLifeStarted = videoStarted && createdCarLife.start()
-                                    appendLog(
-                                        "MODE: CarWith ${if (carLifeStarted) "已请求连接，等待真实视频" else "连接请求失败"} " +
-                                            "${videoW}x$videoH（等待 CarLife 首帧，不代表已完成握手）",
-                                    )
-                                    if (!claimed) {
-                                        ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.CARWITH_BUSY, true)
-                                        appendLog("MODE: CarWith 自检正在占用 CarWith，本次 CarPlay 不启动视频桥接")
-                                    }
-                                    if (carLifeStarted) {
-                                        appendLog("SCREEN: CarWith 尚未收到首帧，保持手机可见以完成原厂连接")
-                                    } else {
-                                        stopAutoPlayWatch()
-                                        ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.CARWITH_FAILED, true)
-                                        if (carLifeOutput === output) carLifeOutput = null
-                                        releaseCarLifeSession(createdCarLife)
-                                    }
+                                client.finishScreenStartup(screen)
+                                abortStartup = null
+                                // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
+                                StreamingWifiLock.acquire(context)
+                                ScreenDimmer.setSessionActive(true)
+                                if (DisplayPrefs.screenOffOnConnect(context)) enterPhoneScreenOff()
+                                streamingDiagnosticAttempt = diagnosticAttempt
+                                // 锁屏/息屏/Doze 迁移写进日志与时间线（锁屏退出的定位依据，只读不改状态）
+                                ScreenLockMonitor.start(
+                                    context,
+                                    log = ::appendLog,
+                                    note = { ConnectionDiagnostics.timeline.note(diagnosticAttempt, it) },
+                                )
+                                carLifeOutput = output
+                                // 在 CarWith 启动前布防：CarWith 可能在 start() 内就恢复媒体，
+                                // 启动后再取 nowPlaying 会把自动播放误当成“连接前已在播放”。
+                                armAutoPlayBehavior(createdCarLife)
+                                val carLifeStarted = createdCarLife.start()
+                                appendLog(
+                                    "MODE: CarWith ${if (carLifeStarted) "已请求连接，等待真实视频" else "连接请求失败"} " +
+                                        "${videoW}x$videoH（等待 CarLife 首帧，不代表已完成握手）",
+                                )
+                                if (carLifeStarted) {
+                                    appendLog("SCREEN: CarWith 尚未收到首帧，保持手机可见以完成原厂连接")
+                                } else {
+                                    stopAutoPlayWatch()
+                                    ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.CARWITH_FAILED, true)
+                                    if (carLifeOutput === output) carLifeOutput = null
+                                    releaseCarLifeSession(createdCarLife)
                                 }
                                 // 音频通道（可选）：SETUP type=100 → UDP RTP 推流。
                                 // 会话已激活（RECORD 完成）后再协商；失败不影响视频主链路。
@@ -4419,6 +4477,7 @@ object SessionController {
                     // 只记异常，不在此结束本轮：finally 按阶段/取消原因统一判定结果
                     ConnectionDiagnostics.timeline.note(diagnosticAttempt, "EXCEPTION ${error.stackTraceToString()}")
                 } finally {
+                    runCatching { abortStartup?.invoke() }.onFailure { appendLog("AIRPLAY: 主屏启动清理失败 - ${it.message}") }
                     if (ownsConnection()) sessionStarting.set(false)
                     // 配对未成功建立推流（fail/异常/start 失败提前退出）时解除静默降噪，
                     // 否则 BT-C 会永久停在门闸外、连真车路径失效。

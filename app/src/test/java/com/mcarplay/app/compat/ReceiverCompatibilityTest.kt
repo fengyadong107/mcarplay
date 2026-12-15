@@ -148,6 +148,33 @@ class ReceiverCompatibilityTest {
     }
 
     @Test
+    fun screenSetupHandoffRequiresTheObservedCheryStackOrExplicitPreset() {
+        val observed = ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo", srcvers = "450.14")
+        val wait = ReceiverCompatibility.BluetoothLossAction.WAIT_FOR_SCREEN
+        val end = ReceiverCompatibility.BluetoothLossAction.END_SESSION
+
+        fun action(
+            signals: ReceiverProfile.Signals,
+            preset: VehiclePreset = VehiclePreset.AUTO,
+            starting: Boolean = true,
+        ) = ReceiverCompatibility.bluetoothLossAction(
+            ReceiverCompatibility.resolve(signals, preset = preset, cheryDisableBluetooth = false),
+            videoRunning = false,
+            networkHandoffReady = false,
+            screenStarting = starting,
+        )
+
+        assertEquals(wait, action(observed))
+        assertEquals(end, action(observed, starting = false))
+        assertEquals(wait, action(ReceiverProfile.Signals(), VehiclePreset.CHERY))
+        assertEquals(end, action(observed, VehiclePreset.GENERIC))
+        assertEquals(end, action(observed, VehiclePreset.WINPLAY))
+        listOf(observed.copy(srcvers = "320.17.7"), observed.copy(srcvers = null), winPlay, diPlay, mib3).forEach {
+            assertEquals(end, action(it))
+        }
+    }
+
+    @Test
     fun singleRecordIsLimitedToTheObservedCheryStack() {
         val observed = ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo", srcvers = "320.17.7")
         val policy = ReceiverCompatibility.resolve(observed)
