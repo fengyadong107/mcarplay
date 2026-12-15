@@ -791,6 +791,8 @@ class MainActivity : AppCompatActivity() {
             .setSingleChoiceItems(labels, checked) { _, which -> checked = which }
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 val chosen = presets[checked]
+                // 换车后全局车型可能仍是奇瑞，再次确认才允许新目标首次试用。
+                TargetDevicePrefs.confirmCheryTrial(this, chosen == VehiclePreset.CHERY)
                 if (chosen != VehiclePresetRuntime.current) {
                     VehiclePresetRuntime.set(this, chosen)
                     SessionController.appendLog("COMPAT: 手动车型适配 → ${chosen.name}")

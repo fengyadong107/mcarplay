@@ -28,6 +28,12 @@ class Iap2LinkChannel(
     @Volatile
     private var terminated = false
     private var readySignalled = false
+    private val startedAt = nowMillis()
+
+    /** 仅在就绪前读到 EOF 或读取失败时记录。使用通道时间，排除建会话前查本机身份及关闭流的耗时。 */
+    @Volatile
+    internal var readClosedBeforeReadyMs: Long? = null
+        private set
 
     /** 对端最后一帧（含纯 ACK）的单调时钟毫秒；从未收到为 -1。 */
     @Volatile
@@ -140,9 +146,15 @@ class Iap2LinkChannel(
             drainOutput()
             val buffer = ByteArray(4096)
             while (true) {
-                val count = stream.read(buffer)
+                val count =
+                    try {
+                        stream.read(buffer)
+                    } catch (error: IOException) {
+                        synchronized(lock) { finishLocked(error, readEnded = true) }
+                        return
+                    }
                 if (count < 0) {
-                    finish(null)
+                    synchronized(lock) { finishLocked(null, readEnded = true) }
                     return
                 }
                 if (count == 0) continue
@@ -267,8 +279,12 @@ class Iap2LinkChannel(
         synchronized(lock) { finishLocked(reason?.let { IOException(it) }) }
     }
 
-    private fun finishLocked(failure: IOException?) {
+    private fun finishLocked(
+        failure: IOException?,
+        readEnded: Boolean = false,
+    ) {
         if (terminated) return
+        if (readEnded && !readySignalled) readClosedBeforeReadyMs = nowMillis() - startedAt
         terminated = true
         controls.offer(POISON) // 哨兵：唤醒阻塞的接收方（LBQ 不接受 null）
         readyLatch.countDown()

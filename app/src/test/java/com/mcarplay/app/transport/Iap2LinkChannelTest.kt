@@ -1,8 +1,11 @@
 package com.mcarplay.app.transport
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -40,6 +43,7 @@ class Iap2LinkChannelTest {
         val channel = Iap2LinkChannel(stream, name = "blocked-write")
         assertTrue("引擎启动后应立刻有帧写出并阻塞", stream.writeStarted.await(2, TimeUnit.SECONDS))
         channel.close()
+        assertNull(channel.readClosedBeforeReadyMs)
         // 没超时即说明 close() 没有被阻塞中的写卡住
     }
 
@@ -52,10 +56,41 @@ class Iap2LinkChannelTest {
         val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
         assertTrue("对端关闭应立即返回，实际等了 ${elapsedMs}ms", elapsedMs < 1_000)
         assertTrue("应判定为已终止，日志才能区分「对端关闭」与「协商超时」", channel.awaitTerminated(0))
+        assertNotNull(channel.readClosedBeforeReadyMs)
         channel.close()
     }
 
-    private class ClosedStream : DuplexStream {
+    @Test(timeout = 5_000)
+    fun failedReadCountsButFailedWriteDoesNot() {
+        val readFailure =
+            object : ClosedStream() {
+                override fun read(buffer: ByteArray): Int = throw IOException("socket closed")
+            }
+        val writeFailure =
+            object : ClosedStream() {
+                override fun write(bytes: ByteArray): Unit = throw IOException("write failed")
+            }
+        Iap2LinkChannel(readFailure).use { channel ->
+            assertTrue(channel.awaitTerminated(2_000))
+            assertNotNull(channel.readClosedBeforeReadyMs)
+        }
+        Iap2LinkChannel(writeFailure).use { channel ->
+            assertTrue(channel.awaitTerminated(2_000))
+            assertNull(channel.readClosedBeforeReadyMs)
+        }
+    }
+
+    @Test(timeout = 5_000)
+    fun closingAfterHandshakeBeforeSessionStartsIsNotAnEarlyClose() {
+        val pair = InMemoryStreamPair()
+        Iap2LinkChannel(pair.sideA).use { phone ->
+            Iap2LinkChannel(pair.sideB).use { assertTrue(phone.awaitReady(2_000)) }
+            assertTrue(phone.awaitTerminated(2_000))
+            assertNull(phone.readClosedBeforeReadyMs)
+        }
+    }
+
+    private open class ClosedStream : DuplexStream {
         override fun read(buffer: ByteArray): Int = -1
 
         override fun write(bytes: ByteArray) = Unit

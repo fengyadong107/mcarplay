@@ -1,29 +1,29 @@
 package com.mcarplay.app.bt
 
+import android.Manifest
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 蓝牙「**只配对、不连接**」策略。
+ * 车机普通蓝牙配置文件。是否主动连接或断开由上层按车机策略决定。
  *
  * 奥迪 MIB3 实测（2026-10-18，用户报告）：手机与车机处于蓝牙**已连接**状态
  * （HFP 通话 / A2DP 媒体配置文件在线）时，车机不开放无线 CarPlay 的 iAP2 服务
  * 窗口——表现为 `BT-C: 连接失败（车机未就绪或不在无线配对窗口）` 每 3 秒重试。
  * 真 iPhone 的无线 CarPlay 也不依赖这些配置文件：控制通道走 iAP2 RFCOMM（独立
- * SDP 服务），声音走 WiFi 上的 AirPlay。因此正确形态是：**系统级配对 + iAP2
- * RFCOMM，其余配置文件一律不连**。
+ * SDP 服务），声音走 WiFi 上的 AirPlay。该车机仍可使用只配对、断开配置文件的策略。
+ * 部分奇瑞车机则可能需要普通蓝牙上线触发回连，见 [tryConnectCar]。
  *
- * 实现说明：`BluetoothHeadset/A2dp/LeAudio.disconnect(BluetoothDevice)` 是
- * **@SystemApi**——编译期不可见，但运行时注解只要求 `BLUETOOTH_CONNECT`
- * （本应用已持有），因此反射可调。查询状态用公开的 `getProfileProxy` +
- * `connectedDevices`（需要主 Looper，应用进程有）。
+ * 查询用公开的 `getProfileProxy`（需要主 Looper，应用进程有）。配置文件的连接和
+ * 断开方法不在公开 SDK 中，即使有 `BLUETOOTH_CONNECT`，系统仍可能拒绝。
  *
  * 曾试过把这段挪到 Shizuku UserService（shell uid）执行，实测不可行：
  * UserService 里 `BluetoothManager.getAdapter()` 返回 null（无主 Looper 的应用
@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object BtProfiles {
     private const val TAG = "BT-PROFILE"
+    private const val PROXY_TIMEOUT_MILLIS = 1_200L
 
     /** 关心的配置文件（按断开优先级排列）。 */
     private val profiles: List<Int> =
@@ -48,8 +49,77 @@ object BtProfiles {
             else -> "profile#$profile"
         }
 
-    /** profile id → 已获取的代理（进程内复用；代理本身无会话状态）。 */
-    private val proxies = HashMap<Int, BluetoothProfile>()
+    /** 每次服务重连都创建新条目，即使系统复用同一个代理对象，旧状态也随之失效。 */
+    private class Proxy(
+        val id: Int,
+        val service: BluetoothProfile,
+    )
+
+    private val proxies = HashMap<Int, Proxy>()
+
+    enum class ConnectResult {
+        ALREADY_ACTIVE,
+        REQUESTED,
+        REJECTED,
+        RESTRICTED,
+        UNAVAILABLE,
+        NOT_BONDED,
+        CANCELLED,
+    }
+
+    /** 仅在监听就绪后由本轮 worker 调用一次。REQUESTED 只表示系统受理，仍需等待车机回连。 */
+    fun tryConnectCar(
+        context: Context,
+        device: BluetoothDevice,
+        isCurrent: () -> Boolean,
+        allowMedia: Boolean = true,
+        allowCalls: Boolean = true,
+    ): ConnectResult {
+        if (Looper.myLooper() == Looper.getMainLooper()) return ConnectResult.UNAVAILABLE
+        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            return ConnectResult.RESTRICTED
+        }
+        val deadline = SystemClock.elapsedRealtime() + PROXY_TIMEOUT_MILLIS
+        return CarProfileConnect(
+            isCurrent = isCurrent,
+            isBonded = { device.bondState == BluetoothDevice.BOND_BONDED },
+            acquire = { id -> awaitProxy(context, id, deadline, isCurrent)?.let { CarProfile(it, device) } },
+        ).request(allowMedia, allowCalls)
+    }
+
+    private class CarProfile(
+        private val proxy: Proxy,
+        private val device: BluetoothDevice,
+    ) : CarProfileConnect.Profile {
+        private val service = proxy.service
+        override val available: Boolean get() = synchronized(proxies) { proxies[proxy.id] === proxy }
+
+        override fun state(): CarProfileConnect.State {
+            when (service.getConnectionState(device)) {
+                BluetoothProfile.STATE_CONNECTED, BluetoothProfile.STATE_CONNECTING -> return CarProfileConnect.State.ACTIVE
+                BluetoothProfile.STATE_DISCONNECTED -> Unit
+                else -> return CarProfileConnect.State.BUSY
+            }
+            // 单连接系统可能为车机断开已连接的耳机，交给用户在系统蓝牙中切换。
+            val occupied = intArrayOf(BluetoothProfile.STATE_CONNECTED, BluetoothProfile.STATE_CONNECTING)
+            return if (service.getDevicesMatchingConnectionStates(occupied).isEmpty()) {
+                CarProfileConnect.State.IDLE
+            } else {
+                CarProfileConnect.State.BUSY
+            }
+        }
+
+        override fun prepare(): (() -> Boolean)? {
+            val method =
+                try {
+                    service.javaClass.getMethod("connect", BluetoothDevice::class.java)
+                } catch (_: NoSuchMethodException) {
+                    return null
+                }
+            if (method.returnType != Boolean::class.javaPrimitiveType) return null
+            return { method.invoke(service, device) as Boolean }
+        }
+    }
 
     data class DisconnectResult(
         val known: Boolean,
@@ -177,48 +247,75 @@ object BtProfiles {
     private fun proxy(
         context: Context,
         profile: Int,
-    ): BluetoothProfile? {
+    ): BluetoothProfile? =
+        try {
+            awaitProxy(context, profile, SystemClock.elapsedRealtime() + PROXY_TIMEOUT_MILLIS) { true }?.service
+        } catch (_: SecurityException) {
+            null
+        }
+
+    private fun awaitProxy(
+        context: Context,
+        profile: Int,
+        deadline: Long,
+        isCurrent: () -> Boolean,
+    ): Proxy? {
         synchronized(proxies) { proxies[profile]?.let { return it } }
+        if (!isCurrent() || SystemClock.elapsedRealtime() >= deadline) return null
+        // getProfileProxy 的回调经主线程 Handler 投递，不能在主线程等待。
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Log.w(TAG, "proxy() 在主线程调用——getProfileProxy 回调会被阻塞，返回 null")
+            return null
+        }
         val adapter =
             (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)
                 ?.adapter
                 ?: return null
         val latch = CountDownLatch(1)
-        val ref = AtomicReference<BluetoothProfile?>(null)
         val requested =
             try {
                 adapter.getProfileProxy(
                     context.applicationContext,
                     object : BluetoothProfile.ServiceListener {
+                        private var owned: Proxy? = null
+
                         override fun onServiceConnected(
                             id: Int,
                             service: BluetoothProfile,
                         ) {
-                            ref.set(service)
+                            // 代理由进程复用。迟到的回调不能覆盖新代理，也不执行连接动作。
+                            synchronized(proxies) {
+                                if (id !in proxies) {
+                                    owned = Proxy(id, service).also { proxies[id] = it }
+                                }
+                            }
                             latch.countDown()
                         }
 
                         override fun onServiceDisconnected(id: Int) {
-                            // 蓝牙服务重启后旧代理失效：清缓存，下次重新获取
-                            synchronized(proxies) { proxies.remove(id) }
+                            synchronized(proxies) {
+                                if (proxies[id] === owned) proxies.remove(id)
+                                owned = null
+                            }
                             latch.countDown()
                         }
                     },
                     profile,
                 )
+            } catch (denied: SecurityException) {
+                throw denied
             } catch (_: Throwable) {
                 false
             }
         if (!requested) return null
-        // `getProfileProxy` 的回调经**主线程 Handler** 投递：若本方法跑在主线程，
-        // 回调永远无法执行 → 必然白等到超时（1.2s）并返回 null。宁可显式失败也不
-        // 静默卡顿——调用方必须转到后台线程（本对象所有入口都是后台调用）。
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-            Log.w(TAG, "proxy() 在主线程调用——getProfileProxy 回调会被阻塞，返回 null")
-            return null
+        while (isCurrent()) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) return null
+            if (latch.await(minOf(remaining, 100L), TimeUnit.MILLISECONDS)) {
+                return synchronized(proxies) { proxies[profile] }
+            }
         }
-        if (!latch.await(1_200, TimeUnit.MILLISECONDS)) return null
-        return ref.get()?.also { synchronized(proxies) { proxies[profile] = it } }
+        return null
     }
 
     /**

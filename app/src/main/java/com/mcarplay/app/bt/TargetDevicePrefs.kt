@@ -1,6 +1,7 @@
 package com.mcarplay.app.bt
 
 import android.content.Context
+import com.mcarplay.app.compat.ReceiverDetectionRuntime
 
 /**
  * 「目标车机」选择偏好（2026-10-16）：
@@ -17,6 +18,9 @@ object TargetDevicePrefs {
     private const val PREFS = "target_device"
     private const val KEY_ADDRESS = "address"
     private const val KEY_NAME = "name"
+    private const val KEY_CHERY_BINDING = "chery_binding"
+    private const val KEY_CHERY_450 = "chery_450"
+    private const val KEY_CHERY_TRIAL = "chery_trial"
 
     data class Target(
         val address: String,
@@ -24,12 +28,15 @@ object TargetDevicePrefs {
     )
 
     /** null = 未指定（自动：出站尝试全部候选、入站接受任一设备）。 */
+    @Synchronized
     fun get(context: Context): Target? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val address = prefs.getString(KEY_ADDRESS, null)?.takeIf { it.isNotBlank() } ?: return null
         return Target(address = address, name = prefs.getString(KEY_NAME, null) ?: address)
     }
 
+    /** 目标切换与会话回调共用一把锁，避免旧会话在换车后写回。 */
+    @Synchronized
     fun set(
         context: Context,
         target: Target?,
@@ -38,12 +45,69 @@ object TargetDevicePrefs {
         if (target == null) {
             prefs.edit().clear().apply()
         } else {
-            prefs
-                .edit()
+            val editor = prefs.edit()
+            if (!matches(target, prefs.getString(KEY_ADDRESS, null))) {
+                editor.remove(KEY_CHERY_BINDING).remove(KEY_CHERY_450).remove(KEY_CHERY_TRIAL)
+            }
+            editor
                 .putString(KEY_ADDRESS, target.address)
                 .putString(KEY_NAME, target.name)
                 .apply()
         }
+    }
+
+    /** 手动确认仅适用于当时选定的目标，不改变已识别的车型。 */
+    @Synchronized
+    internal fun confirmCheryTrial(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (enabled && !prefs.getString(KEY_ADDRESS, null).isNullOrBlank()) {
+            prefs.edit().putBoolean(KEY_CHERY_TRIAL, true).apply()
+        } else {
+            prefs.edit().remove(KEY_CHERY_TRIAL).apply()
+        }
+    }
+
+    @Synchronized
+    internal fun cheryTrialConfirmed(
+        context: Context,
+        address: String,
+    ): Boolean {
+        if (address.isBlank()) return false
+        val values = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).all
+        return address.equals(values[KEY_ADDRESS] as? String, ignoreCase = true) && values[KEY_CHERY_TRIAL] == true
+    }
+
+    /** 仅复用当前目标且本机绑定仍有效的识别结果。 */
+    @Synchronized
+    internal fun learnedChery450(
+        context: Context,
+        address: String,
+    ): Boolean? {
+        val values = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).all
+        if (!address.equals(values[KEY_ADDRESS] as? String, ignoreCase = true)) return null
+        val binding = values[KEY_CHERY_BINDING] as? String ?: return null
+        if (binding != ReceiverDetectionRuntime.binding(address)) return null
+        return values[KEY_CHERY_450] as? Boolean
+    }
+
+    /** 缺失信号不覆盖已有结论，确知不匹配时则记为 false。 */
+    @Synchronized
+    internal fun rememberChery450(
+        context: Context,
+        binding: String,
+        detected: Boolean?,
+    ) {
+        if (detected == null) return
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (binding != ReceiverDetectionRuntime.binding(prefs.getString(KEY_ADDRESS, null))) return
+        prefs
+            .edit()
+            .putString(KEY_CHERY_BINDING, binding)
+            .putBoolean(KEY_CHERY_450, detected)
+            .apply()
     }
 
     fun matches(

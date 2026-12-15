@@ -68,6 +68,8 @@ object ReceiverCompatibility {
         val reconnectOnStreamingInvite: Boolean = false,
         /** 只在实测反复拒收同步包的车机上允许降低控制口探测频率。 */
         val backoffOnSyncRefusal: Boolean = false,
+        /** 车机自报的厂商与 AirPlay 栈是否匹配奇瑞 450.14。信息不全为 null，手选车型不改写。 */
+        val detectedChery450: Boolean? = null,
     )
 
     data class PairingFallback(
@@ -165,9 +167,11 @@ object ReceiverCompatibility {
                 else -> PairingMode.PROBE
             }
         val protocols = signals.externalAccessoryProtocols.map(::normalize).toSet()
+        val manufacturer = normalize(signals.manufacturer)
+        val srcvers = normalize(signals.srcvers)
         val winPlay =
             normalize(signals.model) == "winplay" &&
-                normalize(signals.manufacturer) == "roylyl" &&
+                manufacturer == "roylyl" &&
                 "io.github.roylyl.winplay" in protocols
         val diPlay = normalize(signals.name) == "diplay" && "com.shilapi.xcertplay" in protocols
         val family =
@@ -186,13 +190,12 @@ object ReceiverCompatibility {
         val diPlayWire010 = diPlay && normalize(signals.firmwareVersion) == "0.1.0"
         // 瑞虎 8Plus（iAP2 自报 Cloudrive / Tiggo / CHERY）：真 iPhone 会话期间会发 disableBluetooth 关闭车机蓝牙，
         // 但直接熄火下车时车机可能来不及 setBtEnable，导致下次上车蓝牙保持关闭；默认不发，仅开关打开时启用。
-        val chery = normalize(signals.manufacturer) == "chery"
+        val chery = manufacturer == "chery"
         val cheryReleasesBluetooth = chery && cheryDisableBluetooth
         // 2026-12-15 奇瑞实测，主屏 SETUP 成功后、首个 RECORD 应答前蓝牙链路已断开。
-        val chery450 = chery && normalize(signals.srcvers) == "450.14"
+        val chery450 = chery && srcvers == "450.14"
         // 只登记已取得原厂库和崩溃证据的协议身份；srcvers 是 AirPlay 栈版本，不等于整车固件。
-        val cherySingleRecord =
-            chery && normalize(signals.model) == "tiggo" && normalize(signals.srcvers) == "320.17.7"
+        val cherySingleRecord = chery && normalize(signals.model) == "tiggo" && srcvers == "320.17.7"
         // 大众车机型号自报 VWxxxx（ID7 VW4131、帕萨特 2025 VW4211），厂商字段并不统一（帕萨特报 Toppower）
         val vwStreamingInvite = VW_MODEL.matches(normalize(signals.model))
         val rules =
@@ -239,6 +242,7 @@ object ReceiverCompatibility {
             singleRecordPerSession = cherySingleRecord,
             reconnectOnStreamingInvite = vwStreamingInvite,
             backoffOnSyncRefusal = chery450,
+            detectedChery450 = chery450.takeIf { manufacturer.isNotEmpty() && srcvers.isNotEmpty() },
         )
     }
 

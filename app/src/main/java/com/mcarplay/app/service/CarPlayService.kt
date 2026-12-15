@@ -192,10 +192,10 @@ class CarPlayService : Service() {
                 // 自动连接默认带声音：CarWith 原生音频无需投屏授权；否则先静默领取投屏令牌，
                 // 失败退回只推视频。（旧写法 `!isAvailable && …` 在 CarWith 可用时恒为 false，
                 // 会覆盖用户刚选的「开启声音」——2026-10-27 WinPlay 实测第二次会话无声。）
-                SessionController.audioEnabledForSession =
-                    CarLifeLauncher.isAvailable(app) ||
-                    acquireProjectionSilently()
-                SessionController.startConnection(app, automatic = true)
+                // 手机主动连接普通蓝牙也会触发 ACL 广播，复用现有会话时保留用户的声音选择。
+                val audio =
+                    if (SessionController.isSessionRunning()) null else CarLifeLauncher.isAvailable(app) || acquireProjectionSilently()
+                SessionController.startConnection(app, automatic = true, automaticAudio = audio)
             }
         } else if (intent?.action == ACTION_START_DIAGNOSTIC) {
             fileLog("SVC: 收到「启动 CarWith 自检」")

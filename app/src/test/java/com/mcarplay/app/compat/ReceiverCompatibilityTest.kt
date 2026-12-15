@@ -187,6 +187,23 @@ class ReceiverCompatibilityTest {
     }
 
     @Test
+    fun detectedChery450KeepsRawEvidenceAcrossPresets() {
+        val observed = ReceiverProfile.Signals(manufacturer = " ChErY ", srcvers = " 450.14 ")
+        for (preset in VehiclePreset.entries) {
+            fun detected(signals: ReceiverProfile.Signals) = ReceiverCompatibility.resolve(signals, preset = preset).detectedChery450
+
+            assertEquals(true, detected(observed))
+            assertEquals(false, detected(observed.copy(srcvers = "450.140")))
+            assertEquals(false, detected(observed.copy(manufacturer = "OTHER", name = "CHERY")))
+            for (missing in listOf(null, "", "   ")) {
+                assertNull(detected(observed.copy(manufacturer = missing)))
+                assertNull(detected(observed.copy(srcvers = missing)))
+                assertNull(detected(observed.copy(manufacturer = "OTHER", srcvers = missing)))
+            }
+        }
+    }
+
+    @Test
     fun singleRecordIsLimitedToTheObservedCheryStack() {
         val observed = ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo", srcvers = "320.17.7")
         val policy = ReceiverCompatibility.resolve(observed)

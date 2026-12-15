@@ -9,6 +9,11 @@ import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** 链路在协商完成之前结束，与超时、后续认证失败和会话正常退出分开统计。 */
+internal class LinkClosedBeforeReady(
+    val elapsedMs: Long,
+) : IOException("iAP2 链路在对端关闭（协商阶段）")
+
 /**
  * iAP2 发送端（iPhone 角色）控制会话：完整走通无线 CarPlay 的 bring-up 序列，
  * 最终从 0x5703 / 0x4301 解析出接收端热点与 AirPlay 端点 —— Phase 1 的 Go/No-Go 交付。
@@ -247,9 +252,9 @@ class Iap2SenderSession(
         if (!channel.awaitReady(remainingMillis(deadline))) {
             // awaitReady 对「等满超时」和「等待期间对端关链」都返回 false；后者不是超时，
             // 报告里必须分开，否则会把车机立即挂断误诊成协商慢。
-            throw IOException(
-                if (channel.awaitTerminated(0)) "iAP2 链路在对端关闭（协商阶段）" else "iAP2 链路协商超时",
-            )
+            channel.readClosedBeforeReadyMs?.let { throw LinkClosedBeforeReady(it) }
+            if (channel.awaitTerminated(0)) throw IOException("iAP2 链路已结束")
+            throw IOException("iAP2 链路协商超时")
         }
         log("iap2 link ready peerMaxControl=${channel.peerMaxControlPayload()}")
         reached(ConnectionMilestone.BT_LINK)

@@ -7,6 +7,7 @@ import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,6 +51,20 @@ object ReceiverDetectionRuntime {
     var onBudgetExpired: ((Long) -> Unit)? = null
 
     val ready: Boolean get() = store != null && environment != null
+
+    /** 仅供蓝牙工作线程使用。排在本次环境刷新之后，超时则沿用原连接流程。 */
+    internal fun awaitBluetoothPolicy(): Boolean {
+        if (ready) return true
+        if (application == null || storageError) return false
+        val refreshed = CountDownLatch(1)
+        worker.execute { refreshed.countDown() }
+        return try {
+            refreshed.await(300, TimeUnit.MILLISECONDS) && ready
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
 
     fun initialize(context: Context) {
         if (!initializing.compareAndSet(false, true)) return

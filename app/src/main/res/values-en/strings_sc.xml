@@ -5,8 +5,8 @@
     <string name="sc_hotspot_lost">Car hotspot disconnected (%1$s)</string>
     <string name="sc_hotspot_lost_hint">Car hotspot \"%1$s\" disconnected; start the connection again</string>
     <string name="sc_bt_ready">Bluetooth ready, waiting for the head unit to connect back…</string>
-    <string name="sc_tap_phone_on_receiver">Waiting for \"%1$s\" to connect back; select this phone on the head unit…</string>
-    <string name="sc_tap_phone_on_receiver_hint">\"%1$s\" does not accept connections from the phone; select this phone in the head unit\'s Bluetooth or CarPlay device list</string>
+    <string name="sc_tap_phone_on_receiver">Waiting for \"%1$s\" to connect. If needed, select this phone on the head unit.</string>
+    <string name="sc_tap_phone_on_receiver_hint">If \"%1$s\" still hasn\'t connected, select this phone in the head unit\'s Bluetooth list, then choose CarPlay.</string>
     <string name="sc_screen_withheld">The head unit has not switched to CarPlay; tap the CarPlay icon on the head unit</string>
     <string name="sc_got_credentials">Got the car hotspot credentials, binding Wi-Fi…</string>
     <string name="sc_bind_failed">Joined the car hotspot but could not bind the network; reconnect</string>

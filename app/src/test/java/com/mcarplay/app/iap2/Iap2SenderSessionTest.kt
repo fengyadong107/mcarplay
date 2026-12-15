@@ -7,8 +7,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -19,6 +21,19 @@ import java.util.concurrent.atomic.AtomicReference
  * 验证 Phase 1 全序列（识别→MFi 跳过→HID→WiFi 配置→CarPlay 启动→通知）。
  */
 class Iap2SenderSessionTest {
+    @Test(timeout = 5_000)
+    fun peerClosingBeforeReadyIsDistinctFromNegotiationTimeout() {
+        val pair = InMemoryStreamPair()
+        Iap2LinkChannel(pair.sideA, name = "phone").use { channel ->
+            val session = Iap2SenderSession(channel, log = {})
+            val timeout = assertThrows(IOException::class.java) { session.run(timeoutMillis = 0) }
+            assertFalse(timeout is LinkClosedBeforeReady)
+            assertTrue(pair.sideB.read(ByteArray(256)) > 0)
+            pair.sideB.close()
+            assertThrows(LinkClosedBeforeReady::class.java) { session.run(timeoutMillis = 2_000) }
+        }
+    }
+
     @Test
     fun fullBringUpAgainstMockAccessory() {
         val pair = InMemoryStreamPair()

@@ -818,8 +818,10 @@ object SessionController {
                     targetProvider = targetProvider,
                     diagnostics = bluetoothDiagnostics,
                     onAdapterStateChanged = { state -> bluetoothServer?.onAdapterStateChanged(state) },
+                    canAwaitReturn = { !connectCancelled && bluetoothServer?.isRunning == true },
+                    isStopping = ::isDisconnecting,
                     onAwaitingReceiverTap = { name ->
-                        // 艾瑞泽 8 这类车机只能由车机端发起，需要用户在车机上操作（2026-11-02）
+                        // 车机未自动回连时，保留手动选择 CarPlay 的提示。
                         phaseHint = t(R.string.sc_tap_phone_on_receiver, name)
                         uiHintSink?.invoke(t(R.string.sc_tap_phone_on_receiver_hint, name))
                     },
@@ -1048,10 +1050,11 @@ object SessionController {
     fun startConnection(
         context: Context,
         automatic: Boolean = false,
+        automaticAudio: Boolean? = null,
     ) {
         pendingConnects.incrementAndGet()
         try {
-            startConnectionInner(context, automatic)
+            startConnectionInner(context, automatic, automaticAudio)
         } finally {
             pendingConnects.decrementAndGet()
         }
@@ -1060,7 +1063,8 @@ object SessionController {
     @Synchronized
     private fun startConnectionInner(
         context: Context,
-        automatic: Boolean = false,
+        automatic: Boolean,
+        automaticAudio: Boolean?,
     ) {
         if (automatic && AutoConnectPrefs.isManualStopCoolingDown(context)) {
             appendLog("AUTO: 手动断开后的 30 秒冷却期——丢弃已排队的自动连接")
@@ -1075,17 +1079,25 @@ object SessionController {
                     return@run
                 }
                 synchronized(this) {
-                    if (userStopGeneration == stopGeneration) startConnection(context, automatic)
+                    if (userStopGeneration == stopGeneration) startConnection(context, automatic, automaticAudio)
                 }
             }
             return
         }
         if (!automatic) AutoConnectPrefs.clearManualStop(context)
-        // 必须在任何 retireSession 之前取：retireSession → stopFormalCarLife 会清标记。
-        pendingCarWithReset = CarWithSessionFlag.takeAbnormal(context)
         val alreadyRunning = isSessionRunning()
+        // 主动连接普通蓝牙也会产生 ACL 广播。只唤醒探测，不能重置用户的选择、提示或异常退出标记。
+        if (automatic && alreadyRunning) {
+            startBluetooth(automatic = true)
+            return
+        }
+        if (!alreadyRunning) {
+            if (automatic && automaticAudio != null) audioEnabledForSession = automaticAudio
+            // 必须在任何 retireSession 之前取：retireSession → stopFormalCarLife 会清标记。
+            pendingCarWithReset = CarWithSessionFlag.takeAbnormal(context)
+        }
         val diagnosticAttempt =
-            if (isSessionRunning()) {
+            if (alreadyRunning) {
                 ConnectionDiagnostics.timeline.snapshot()?.id ?: ConnectionDiagnostics.begin("user_start")
             } else {
                 ConnectionDiagnostics.begin("user_start")
@@ -1139,20 +1151,23 @@ object SessionController {
         }
         // 后台发布：start() 首次要向 Shizuku 解析真实蓝牙 MAC（shell），不能在主线程做
         Bg.run("ctrl-publish") { ctrlAdvertiser?.start() }
-        // 真车路径：手机主动连车机（SDP …caff 配件服务）
-        // 测试台路径：监听手机侧 iPhone UUID，等 DiPlay/xcertplay 回连
-        bluetoothClient?.start()
-        bluetoothServer?.start()
+        startBluetooth(automatic)
         // 诊断（奥迪实测：手机与车机「蓝牙已连接」时车机不开放 CarPlay）：
         // 连之前把目标设备的蓝牙配置文件状态打出来，失败时一眼看出是不是这个原因。
         Bg.run("bt-profile-diag") {
             val target = appContext?.let { TargetDevicePrefs.get(it) } ?: return@run
             val connected = BtProfiles.connectedNames(context.applicationContext, target.address)
             appendLog(
-                "BT-PROFILE: 连接前「${target.name}」的蓝牙配置文件状态=" +
+                "BT-PROFILE: 启动期间「${target.name}」的蓝牙配置文件状态=" +
                     (connected.takeIf { it.isNotEmpty() }?.joinToString("/") ?: "未连接"),
             )
         }
+    }
+
+    private fun startBluetooth(automatic: Boolean) {
+        // 先完成两项 SDP 注册。奇瑞可能在普通蓝牙刚上线时立即回连，注册失败仍可走原出站路径。
+        bluetoothServer?.start()
+        bluetoothClient?.start(automatic)
     }
 
     /**
@@ -4364,6 +4379,21 @@ object SessionController {
                                 }
                                 client.finishScreenStartup(screen)
                                 abortStartup = null
+                                // RECORD 与发送器启动均成功。只学习本次真实对端，手动车型预设不作为识别证据。
+                                val observation = endpoint.observation
+                                if (observation != null &&
+                                    observation == client.currentEndpoint.observation &&
+                                    !ReceiverDetectionRuntime.collecting(observation) &&
+                                    !startupCancelled()
+                                ) {
+                                    runCatching {
+                                        TargetDevicePrefs.rememberChery450(
+                                            context,
+                                            observation.binding,
+                                            client.receiverCompatibility().detectedChery450,
+                                        )
+                                    }.onFailure { appendLog("BT-CHERY: 未能保存车机识别结果") }
+                                }
                                 // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
                                 StreamingWifiLock.acquire(context)
                                 ScreenDimmer.setSessionActive(true)
