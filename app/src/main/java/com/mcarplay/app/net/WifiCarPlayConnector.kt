@@ -239,7 +239,7 @@ class WifiCarPlayConnector(
         // 任何兜底都轮不到执行；第 2 轮 20s+1.6s=21.6s 入网时 7000 端口已拒绝连接。
         // 系统选择框正在等用户时不按首窗撤回：挂起形态没有选择框，重发才有意义；框在屏
         // 时重发只会撤掉用户正在看的框（提示「该应用已取消选择设备的请求」）再弹一次，
-        // 2026-10-27 小米实测。此时首窗延长到用户选择或关闭框，最长 timeoutMillis。
+        // 2026-10-27 小米实测。此时首窗延长到选择框关闭并短等入网回调，最长 timeoutMillis。
         val firstWindowMs = minOf(timeoutMillis, 5_000L)
         val secondWindowMs = minOf(timeoutMillis - firstWindowMs, 20_000L).coerceAtLeast(0)
         val unavailable = AtomicBoolean(false)
@@ -250,34 +250,31 @@ class WifiCarPlayConnector(
         if (network == null && !isCancelled() && !unavailable.get() && secondWindowMs > 0) {
             release()
             if (!isCancelled()) {
-                // 快速兜底成功 = 已绑定到车机热点（系统自动重连的场景），直接返回；
+                // 快速兜底成功 = 已绑定到车机热点（系统自动重连的场景），跳过重发；
                 // 对「系统已保存并连着热点」的车型重发 specifier 只会再挂（已保存
                 // SSID 正是挂起条件之一），短路是正确行为。
-                quickFallback?.invoke()?.let { fallback ->
-                    log("WiFi: 快速兜底入网成功（$fallback）——跳过 specifier 重发")
-                    return JoinResult.Joined(fallback)
-                }
+                network = quickFallback?.invoke()
+                if (network != null) log("WiFi: 快速兜底入网成功（$network）——跳过 specifier 重发")
             }
-            if (!isCancelled()) {
+            // 每个请求独立记录拒绝，避免首窗迟到的回调影响重发后的兜底判断。
+            val retryUnavailable = AtomicBoolean(false)
+            if (network == null && !isCancelled()) {
                 log("WiFi: 首窗 ${firstWindowMs / 1000}s 零回调——specifier 可能挂起，重发网络请求（实测重发 1.6s 可入网）")
-                network = requestAndAwait(ssid, request, secondWindowMs, isCancelled, unavailable)
+                network = requestAndAwait(ssid, request, secondWindowMs, isCancelled, retryUnavailable)
             }
-            if (network == null && !isCancelled() && !unavailable.get()) {
+            if (network == null && !isCancelled() && !retryUnavailable.get()) {
                 release()
                 if (!isCancelled()) {
-                    deepFallback?.invoke()?.let { fallback ->
-                        log("WiFi: 深度兜底入网成功（$fallback）")
-                        return JoinResult.Joined(fallback)
-                    }
+                    network = deepFallback?.invoke()
+                    if (network != null) log("WiFi: 深度兜底入网成功（$network）")
                 }
             }
         }
         if (network == null) {
             log("WiFi: 等待加入 \"$ssid\" 失败（首窗 ${firstWindowMs / 1000}s + 重发窗 ${secondWindowMs / 1000}s + 两级兜底）")
-            release()
-            return JoinResult.Unavailable
         }
-        return JoinResult.Joined(network)
+        val joined = finishWifiJoin(network, isCancelled, ::release) ?: return JoinResult.Unavailable
+        return JoinResult.Joined(joined)
     }
 
     /** 发起一次 requestNetwork 并等待到窗口结束/成功/取消；调用方负责 release。 */
@@ -342,24 +339,25 @@ class WifiCarPlayConnector(
             }
         if (!accepted) return null
         val deadline = requestedAt + timeoutMillis
-        val holdDeadline = requestedAt + maxOf(timeoutMillis, holdLimitMillis)
+        val window = WifiJoinWindow(deadline, requestedAt + maxOf(timeoutMillis, holdLimitMillis))
         var holdLogged = false
         while (true) {
             val now = SystemClock.uptimeMillis()
             val holding = userChoicePending?.invoke(requestedAt) == true
-            if (!shouldKeepWaiting(now, deadline, holdDeadline, holding)) break
+            val waitMillis = window.nextWaitMillis(now, holding)
+            if (waitMillis == 0L) break
             if (holding && now >= deadline && !holdLogged) {
                 holdLogged = true
                 log("WiFi: 系统选择框正等待用户选择——继续等待，不撤回重发")
             }
             if (isCancelled()) return null
             try {
-                if (latch.await(200, TimeUnit.MILLISECONDS)) break
+                if (latch.await(waitMillis, TimeUnit.MILLISECONDS)) break
             } catch (_: InterruptedException) {
                 return null
             }
         }
-        return result.get()?.takeIf { it == currentNetwork }
+        return result.get()?.takeIf { binding.isCurrent(newCallback) && it == currentNetwork }
     }
 
     /** 构造 specifier；WEP 或参数不合法返回 null（走旧路径）。 */
@@ -508,14 +506,6 @@ class WifiCarPlayConnector(
     }
 
     companion object {
-        /** 窗口内继续等；窗口已过但选择框仍在等用户时，等到 [holdDeadline]。 */
-        internal fun shouldKeepWaiting(
-            now: Long,
-            deadline: Long,
-            holdDeadline: Long,
-            userChoicePending: Boolean,
-        ): Boolean = now < deadline || (userChoicePending && now < holdDeadline)
-
         /**
          * 系统选择框是浮窗：它只让本应用 onPause、界面仍可见（不 onStop）。按 Home、切换应用、
          * 锁屏都会 onStop，此时不能延长首窗，否则挂起无框时的快速兜底被推迟到总超时。
@@ -526,6 +516,44 @@ class WifiCarPlayConnector(
             uiStopped: Boolean,
             requestedAtMs: Long,
         ): Boolean = !uiStopped && uiPausedAtMs != null && uiPausedAtMs >= requestedAtMs
+    }
+}
+
+/** 等待期间用户可能已断开，即使 onAvailable 唤醒了等待线程，发布成功前也要复查并释放已绑定的请求。 */
+internal inline fun <N : Any> finishWifiJoin(
+    network: N?,
+    isCancelled: () -> Boolean,
+    release: () -> Unit,
+): N? {
+    if (network != null && !isCancelled()) return network
+    release()
+    return null
+}
+
+/** 每次 requestNetwork 独立计时。选择框消失不等于请求挂起，系统可能还在派发 onAvailable。 */
+internal class WifiJoinWindow(
+    deadline: Long,
+    private val holdDeadline: Long,
+) {
+    private var wasPending = false
+    private var callbackDeadline = deadline
+
+    /** 仅在观察到选择框关闭时留出回调时间。后续轮询不续期，也不越过本轮等待上限。 */
+    fun nextWaitMillis(
+        now: Long,
+        userChoicePending: Boolean,
+    ): Long {
+        if (wasPending && !userChoicePending) {
+            callbackDeadline = maxOf(callbackDeadline, now + PICKER_CLOSE_GRACE_MS)
+        }
+        wasPending = userChoicePending
+        val until = if (userChoicePending) holdDeadline else minOf(callbackDeadline, holdDeadline)
+        return (until - now).coerceIn(0L, 200L)
+    }
+
+    private companion object {
+        // 实测首次观察到选择框消失后约 72ms 才收到 onAvailable，预留三个轮询周期。
+        const val PICKER_CLOSE_GRACE_MS = 600L
     }
 }
 
