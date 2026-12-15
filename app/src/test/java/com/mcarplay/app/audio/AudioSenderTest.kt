@@ -7,6 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -75,11 +76,15 @@ class AudioSenderTest {
             receiver.soTimeout = 2000
             val sender = AudioSender("127.0.0.1", receiver.localPort, key, {})
             val pcm = ByteArray(AudioSender.PACKET_BYTES) { (it * 31 + 5).toByte() }
+            val silence = ByteArray(AudioSender.PACKET_BYTES)
+            val stride = AudioSender.CHANNELS * 2
+            val fadeBytes = 240 * stride
             try {
                 org.junit.Assert.assertTrue(sender.startExternalSource())
                 sender.submitExternalPcm(pcm)
-                // 之后上游断流：发送端应自己补静音包，seq/ts 逐包连续
-                repeat(4) { index ->
+                // 补帧追赶墙钟的数量不固定。断流、恢复全程检查 seq/ts 逐包连续。
+                var resumed = false
+                for (index in 0 until 128) {
                     val packet = DatagramPacket(ByteArray(4096), 4096)
                     receiver.receive(packet)
                     val wire = packet.data.copyOf(packet.length)
@@ -92,14 +97,112 @@ class AudioSenderTest {
                     assertEquals(index * AudioSender.SAMPLES_PER_PACKET, timestamp)
                     val nonce = ByteArray(12).also { wire.copyOfRange(wire.size - 8, wire.size).copyInto(it, 4) }
                     val plain = AirPlayCrypto.chachaOpen(key, nonce, wire.copyOfRange(12, wire.size - 8), wire.copyOfRange(4, 12))
-                    if (index == 0) {
-                        assertArrayEquals(pcm, AudioSender.bigEndianS16(plain))
-                    } else {
-                        assertArrayEquals(ByteArray(AudioSender.PACKET_BYTES), plain)
+                    val restored = AudioSender.bigEndianS16(plain)
+                    assertEquals(pcm.size, restored.size)
+                    when {
+                        index == 0 -> assertArrayEquals(pcm, restored)
+                        index == 1 -> {
+                            assertArrayEquals(pcm.copyOfRange(pcm.size - stride, pcm.size), restored.copyOf(stride))
+                            assertArrayEquals(ByteArray(pcm.size - fadeBytes), restored.copyOfRange(fadeBytes, pcm.size))
+                        }
+                        index > 3 && !restored.contentEquals(silence) -> {
+                            assertArrayEquals(ByteArray(stride), restored.copyOf(stride))
+                            assertArrayEquals(pcm.copyOfRange(fadeBytes, pcm.size), restored.copyOfRange(fadeBytes, pcm.size))
+                            resumed = true
+                            break
+                        }
+                        else -> {
+                            assertArrayEquals(silence, restored)
+                            if (index == 3) sender.submitExternalPcm(pcm)
+                        }
                     }
                 }
+                assertTrue("断流后应恢复真实 PCM", resumed)
             } finally {
                 sender.stopExternalSource()
+            }
+        }
+    }
+
+    /** 即使当前输入被拒收，也可能吐出上一帧。 */
+    private class DelayedEncoder(
+        private val accept: (ByteArray) -> Boolean,
+    ) : AacEncoder {
+        override var inputDrops = 0L
+        private var pending = false
+
+        override fun start() = true
+
+        override fun encode(
+            pcm: ByteArray,
+            size: Int,
+        ): List<ByteArray> {
+            val output = if (pending) listOf(byteArrayOf(1)) else emptyList()
+            pending = accept(pcm.copyOf(size))
+            if (!pending) inputDrops++
+            return output
+        }
+
+        override fun stop() = Unit
+    }
+
+    @Test
+    fun rejectedAacInputCannotSupplyFadeOutOrConsumeFadeIn() {
+        val silence = ByteArray(AacLcEncoder.pcmBytes(2))
+        val loud = ByteArray(silence.size) { if (it % 2 == 0) -1 else 127 }
+        val firstFill = CompletableFuture<ByteArray>()
+        val recovered = CompletableFuture<ByteArray>()
+        var loudInputs = 0
+        val encoder =
+            DelayedEncoder { pcm ->
+                // 满幅真声末样本为 32767。拒收断流前的末帧和恢复时的首帧。
+                if (pcm.last() == 0.toByte()) {
+                    if (loudInputs == 1) firstFill.complete(pcm)
+                    true
+                } else if (++loudInputs <= 2) {
+                    false
+                } else {
+                    recovered.complete(pcm)
+                    true
+                }
+            }
+        DatagramSocket(0).use { receiver ->
+            val sender = AudioSender("127.0.0.1", receiver.localPort, key, {}, codec = AudioCodec.AAC_LC, streamType = 102L)
+            try {
+                assertTrue(sender.startStream(null) { encoder })
+                sender.submitExternalPcm(silence + loud)
+                assertArrayEquals(silence, firstFill.get(3, TimeUnit.SECONDS))
+                sender.submitExternalPcm(loud + loud)
+                val resumed = recovered.get(3, TimeUnit.SECONDS)
+                assertArrayEquals(ByteArray(4), resumed.copyOf(4))
+                assertArrayEquals(loud.copyOfRange(240 * 4, loud.size), resumed.copyOfRange(240 * 4, resumed.size))
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
+    fun aacSkipDuringEncodeInvalidatesTheLastRealSamples() {
+        val silence = ByteArray(AacLcEncoder.pcmBytes(2))
+        val firstFill = CompletableFuture<ByteArray>()
+        var input = 0
+        val encoder =
+            DelayedEncoder { pcm ->
+                when (++input) {
+                    2 -> Thread.sleep(1150) // 输出前超过下一槽截止时间 1 秒，触发 skipIfLate。
+                    3 -> firstFill.complete(pcm)
+                }
+                true
+            }
+        DatagramSocket(0).use { receiver ->
+            val sender = AudioSender("127.0.0.1", receiver.localPort, key, {}, codec = AudioCodec.AAC_LC, streamType = 102L)
+            try {
+                assertTrue(sender.startStream(null) { encoder })
+                sender.submitExternalPcm(silence + ByteArray(silence.size) { 0x55 })
+                assertArrayEquals(silence, firstFill.get(5, TimeUnit.SECONDS))
+            } finally {
+                sender.stop()
             }
         }
     }

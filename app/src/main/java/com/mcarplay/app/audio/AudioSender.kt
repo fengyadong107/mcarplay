@@ -429,6 +429,8 @@ class AudioSender(
         }
     }
 
+    private enum class FrameResult { ACCEPTED, DROPPED, STOPPED }
+
     /**
      * 外部 PCM 发送循环：节拍与断流补静音见 [ExternalAudioPacer]。
      * 每个帧槽喂一帧 PCM（AAC 通路可能吐出 0~N 包）。仅确认跳过或未接收的输入需要额外推进时间线。
@@ -437,14 +439,19 @@ class AudioSender(
         val frame = ByteArray(framePcmBytes)
         val silence = ByteArray(framePcmBytes)
         val pacer = ExternalAudioPacer(samplesPerPacket.toInt(), sampleRate)
+        val fader = PcmSilenceFader(sampleRate, CHANNELS)
         val aacTimeline = AacOutputTimeline()
         var lastStatsAt = System.nanoTime()
         var stats = AudioTimingStats()
         var gapFrames = 0L
         var gapCount = 0L
+        var hasRealTail = false
+        var fadeInPending = false
         while (phase == Phase.EXTERNAL) {
             val start = System.nanoTime()
-            when (val step = externalPcm.next(pacer, frame, start)) {
+            val step = externalPcm.next(pacer, frame, start)
+            val result: FrameResult
+            when (step) {
                 is ExternalAudioPacer.Step.Wait -> {
                     val wait = step.nanos.coerceAtMost(ExternalAudioPacer.IDLE_WAIT_NANOS)
                     if (step.awaitPcm) {
@@ -466,15 +473,30 @@ class AudioSender(
                         }
                         gapFrames = 0
                     }
+                    if (fadeInPending) fader.fadeIn(frame)
                     stats.real++
-                    if (!sendExternalFrame(frame, stats, aacTimeline, encoder, pacer)) return
+                    result = sendExternalFrame(frame, stats, aacTimeline, encoder, pacer)
                 }
                 ExternalAudioPacer.Step.Fill -> {
+                    // 只有 Send 会整帧覆盖 frame。首次补帧复用上一帧做淡出，后续仍发未改动的全零缓冲区。
+                    val pcm = if (hasRealTail) frame.also { fader.fadeOut(it) } else silence
                     gapFrames++
                     stats.fill++
-                    if (!sendExternalFrame(silence, stats, aacTimeline, encoder, pacer)) return
+                    result = sendExternalFrame(pcm, stats, aacTimeline, encoder, pacer)
                 }
-                is ExternalAudioPacer.Step.Skip -> skipExternalSlots(step, aacTimeline)
+                is ExternalAudioPacer.Step.Skip -> {
+                    skipExternalSlots(step, aacTimeline)
+                    result = FrameResult.DROPPED
+                }
+            }
+            when (result) {
+                FrameResult.ACCEPTED -> {
+                    hasRealTail = step == ExternalAudioPacer.Step.Send
+                    fadeInPending = step == ExternalAudioPacer.Step.Fill
+                }
+                // 丢帧后不能使用旧尾样本，已补静音时仍须等到第一帧被接收才结束淡入。
+                FrameResult.DROPPED -> hasRealTail = false
+                FrameResult.STOPPED -> return
             }
             val now = System.nanoTime()
             if (now - lastStatsAt >= 30_000_000_000L) {
@@ -499,23 +521,28 @@ class AudioSender(
         log("AUDIO: 外部 PCM 发送线程落后过多，跳过 ${step.frames} 帧（seq/ts 同步前进） pendingSlots=${advance - step.frames}")
     }
 
-    /** 编码（AAC 通路）并发出一帧；返回 false 表示链路已断。 */
+    /** PCM 以 UDP 发送成功为准。AAC 以输入入队为准，同次调用吐出的包可能来自更早的输入。 */
     private fun sendExternalFrame(
         pcm: ByteArray,
         stats: AudioTimingStats,
         aacTimeline: AacOutputTimeline,
         encoder: AacEncoder?,
         pacer: ExternalAudioPacer,
-    ): Boolean {
-        if (codec != AudioCodec.AAC_LC) return isRunning && sendPayload(pcm, stats)
-        if (encoder == null) return false
+    ): FrameResult {
+        if (codec != AudioCodec.AAC_LC) {
+            if (!isRunning || !sendPayload(pcm, stats)) return FrameResult.STOPPED
+            return if (sendGate.dropped == 0) FrameResult.ACCEPTED else FrameResult.DROPPED
+        }
+        if (encoder == null) return FrameResult.STOPPED
         val dropsBefore = encoder.inputDrops
         val start = System.nanoTime()
         val payloads = encoder.encode(pcm, pcm.size)
         val encodedAt = System.nanoTime()
         stats.maxEncodeNs = maxOf(stats.maxEncodeNs, encodedAt - start)
-        val before = aacTimeline.onInput(encoder.inputDrops == dropsBefore)
+        val accepted = encoder.inputDrops == dropsBefore
+        val before = aacTimeline.onInput(accepted)
         if (before > 0) advanceRtp(before)
+        val skippedBefore = pacer.skippedFrames
         for (index in payloads.indices) {
             // 首包发送或回调也可能阻塞。同批后续包发出前重新检查，避免把过期帧补发到车机。
             val now = if (index == 0) encodedAt else System.nanoTime()
@@ -523,10 +550,10 @@ class AudioSender(
             val after = aacTimeline.onOutput()
             if (after == AacOutputTimeline.DISCARD) continue
             val payload = payloads[index]
-            if (!isRunning || !sendPayload(payload, stats)) return false
+            if (!isRunning || !sendPayload(payload, stats)) return FrameResult.STOPPED
             if (after > 0) advanceRtp(after)
         }
-        return true
+        return if (accepted && pacer.skippedFrames == skippedBefore) FrameResult.ACCEPTED else FrameResult.DROPPED
     }
 
     private fun advanceRtp(frames: Long) {

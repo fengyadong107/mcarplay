@@ -1040,7 +1040,7 @@ class AirPlayClient(
     /**
      * SETUP #1：发送会话信息，接收 eventPort/timingPort/enabledFeatures。
      *
-     * features 必须发「完整 iPhone 能力清单」：接收端计算
+     * features 必须包含视频管线依赖的能力：接收端计算
      * enabledFeatures = 车机支持 ∩ 手机提议，**不在提议里的能力一律不启用**。
      * 2026-10-11 奥迪实测教训：只提议 ["videoPlayback"] 时车机返回
      * enabledFeatures=[]（视频管线未启用），随后的屏幕流 SETUP 被 400。
@@ -2082,7 +2082,7 @@ class AirPlayClient(
         /**
          * SETUP 里的 iPhone 能力清单（接收端按「车机支持 ∩ 提议」计算 enabledFeatures，
          * 缺失的能力整个功能被关——2026-10-11 奥迪实测：videoPlayback 单独提议时
-         * 视频管线未启用、屏幕流 400）。清单对照 catplay 真车发送端。
+         * 视频管线未启用、屏幕流 400）。目前只发送实时 RTP 音频，未实现 mainBuffered，故不提议。
          */
         val CONTROLLER_FEATURES =
             listOf(
@@ -2091,7 +2091,6 @@ class AirPlayClient(
                 "cornerMasks",
                 "focusTransfer",
                 "h.264Level5.1",
-                "mainBuffered",
                 "altScreen",
                 "enhancedSiri",
                 "sessionManagement",
