@@ -49,6 +49,8 @@ internal class PassthroughFrameQueue(
         val frame: ExternalVideoFrame,
         val discontinuityBefore: Boolean = false,
         val queuedAtMs: Long = 0L,
+        /** 同一毫秒内主屏也可能切换，恢复时不能仅靠时间戳判断 IDR 是否新鲜。 */
+        val screenEpoch: Long = 0L,
     )
 
     data class Offer(
@@ -76,9 +78,10 @@ internal class PassthroughFrameQueue(
     fun offer(
         frame: ExternalVideoFrame,
         nowMs: Long = 0L,
+        screenEpoch: Long = 0L,
     ): Offer =
         synchronized(this) {
-            val admitted = Entry(frame, discontinuityBefore = armNextFrame, queuedAtMs = nowMs)
+            val admitted = Entry(frame, discontinuityBefore = armNextFrame, queuedAtMs = nowMs, screenEpoch = screenEpoch)
             // 已丢 P 帧后，哪怕消费者刚腾出空位，也别让新 IDR 在旧画面后排队。
             // 未断流时继续按序发送，避免正常 GOP 交界处产生不必要的跳帧。
             val recovering = armNextFrame && frame.keyFrame && frames.isNotEmpty()
@@ -98,7 +101,7 @@ internal class PassthroughFrameQueue(
             // 关键帧晚于队列里的所有帧：清掉旧帧不会破坏解码，反而让新 IDR 立即成为恢复点。
             val evicted = ArrayList<Entry>(capacity)
             frames.drainTo(evicted)
-            frames.offer(Entry(frame, discontinuityBefore = true, queuedAtMs = nowMs))
+            frames.offer(admitted.copy(discontinuityBefore = true))
             armNextFrame = false
             Offer(Outcome.REPLACED_STALE, evicted.size, frames.size, discontinuityBefore = true)
         }

@@ -94,6 +94,28 @@ class ScreenOutputGateTest {
     }
 
     @Test
+    fun ownershipEventsRequestOnceBeforeTheNextFrameAndDoNotCountAsFrames() {
+        val gate = ScreenOutputGate()
+        assertNull(gate.onOwnershipChanged(true, 0))
+        assertEquals(Transition.PAUSED, gate.onOwnershipChanged(false, 1)?.transition)
+        assertNull(gate.onOwnershipChanged(false, 2))
+        val resume = gate.onOwnershipChanged(true, 3)!!
+        assertEquals(Transition.RESUMING, resume.transition)
+        assertTrue(resume.requestKeyFrame)
+        assertEquals(1, resume.keyFrameRequestAttempt)
+        assertEquals(0L, gate.skippedFramesTotal)
+        assertTrue(gate.isHoldingOutput)
+        assertFalse(gate.admit(true, false, 4).requestKeyFrame)
+        assertNull(gate.onOwnershipChanged(true, 1_000))
+        assertFalse(gate.admit(true, false, 1_000, retryAllowed = false).requestKeyFrame)
+        assertEquals(2, gate.admit(true, false, 1_001).keyFrameRequestAttempt)
+        assertEquals(Transition.RESUMED, gate.admit(true, true, 1_002).transition)
+        assertNull(gate.onOwnershipChanged(true, 1_003))
+        assertTrue(gate.admit(true, false, 1_004).send)
+        assertEquals(3L, gate.skippedFramesTotal)
+    }
+
+    @Test
     fun keyFrameRequestRetriesWhileWaitingForIdr() {
         val gate = ScreenOutputGate(keyFrameRetryMs = 500)
         gate.admit(phoneOwnsScreen = false, keyFrame = false, nowMs = 0)
@@ -112,5 +134,16 @@ class ScreenOutputGateTest {
         val secondRetry = gate.admit(phoneOwnsScreen = true, keyFrame = false, nowMs = 1_100)
         assertTrue(secondRetry.requestKeyFrame)
         assertEquals(3, secondRetry.keyFrameRequestAttempt)
+
+        val lateP = gate.admit(phoneOwnsScreen = true, keyFrame = false, nowMs = 3_099)
+        assertFalse(lateP.requestKeyFrame)
+        assertFalse(lateP.send)
+        assertTrue(gate.isHoldingOutput)
+        assertEquals(4, gate.admit(true, false, 3_100).keyFrameRequestAttempt)
+        assertFalse(gate.admit(true, false, 5_099).requestKeyFrame)
+        assertEquals(5, gate.admit(true, false, 5_100).keyFrameRequestAttempt)
+        assertTrue(gate.admit(true, true, 10_001).send)
+        gate.onOwnershipChanged(false, 10_002)
+        assertEquals(1, gate.onOwnershipChanged(true, 10_003)?.keyFrameRequestAttempt)
     }
 }

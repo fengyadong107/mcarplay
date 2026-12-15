@@ -52,6 +52,17 @@ class PassthroughFrameQueueTest {
     }
 
     @Test
+    fun screenEpochTravelsWithAnIdrOnDirectAdmissionAndReplacement() {
+        val queue = PassthroughFrameQueue(capacity = 1)
+        queue.offer(keyFrame(1), nowMs = 1, screenEpoch = 2)
+        assertEquals(2L, queue.snapshot().single().screenEpoch)
+        queue.offer(keyFrame(2), nowMs = 1, screenEpoch = 4)
+        val replacement = queue.poll(0)!!
+        assertTrue(replacement.discontinuityBefore)
+        assertEquals(4L, replacement.screenEpoch)
+    }
+
+    @Test
     fun fullQueueDropsAPFrameAndKeepsTheBacklogIntact() {
         val queue = PassthroughFrameQueue(capacity = 2)
         queue.offer(pFrame(1))

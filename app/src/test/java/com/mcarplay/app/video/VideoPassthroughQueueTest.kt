@@ -146,6 +146,67 @@ class VideoPassthroughQueueTest {
     }
 
     @Test
+    fun chachaWritesOnlyCurrentCiphertextAndDoesNotRetainOversizedFrames() {
+        val limit = 256 * 1024
+
+        fun slice(wireSize: Int): ExternalVideoFrame {
+            val bytes = byteArrayOf(0, 0, 0, 1, 0x41, 0x21) + ByteArray(wireSize - 16 - 6) { 0x55 }
+            return ExternalVideoFrame(bytes, false, 1).apply { singleNonIdrSlice = true }
+        }
+
+        val frames = listOf(keyFrame(1), slice(limit), slice(22), slice(limit + 1), slice(23), slice(8_192))
+        val originals = frames.map { it.data.copyOf() }
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val sender = sender(receiver, externalSource = { true })
+            try {
+                assertEquals(0, sender.retainedCiphertextBytes)
+                assertTrue(sender.start {})
+                receiver.accept().use { car ->
+                    car.soTimeout = 2_000
+                    frames.forEach { assertTrue(sender.submitExternalFrame(it)) }
+                    val received = readVideoFrames(car, frames.size)
+                    assertEquals(frames.size, received.size)
+                    assertEquals(limit, sender.retainedCiphertextBytes)
+                    for (index in frames.indices) {
+                        assertArrayEquals(packLengthPrefixed(AnnexB.split(originals[index])), received[index].plain)
+                        assertArrayEquals(originals[index], frames[index].data)
+                    }
+                }
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
+    fun aesCtrKeepsTheKeystreamAcrossFramesAndDoesNotModifySourceBytes() {
+        val cipher = StreamFrameCipher.AesCtr(key.copyOf(16), key.copyOfRange(16, 32))
+        val decryptor = AirPlayCrypto.Aes128CtrStream(cipher.key, cipher.iv)
+        val slice = ExternalVideoFrame(byteArrayOf(0, 0, 0, 1, 0x41, 0x31), false, 2).apply { singleNonIdrSlice = true }
+        val frames = listOf(keyFrame(1), slice, pFrame(3), slice)
+        val originals = frames.map { it.data.copyOf() }
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val sender = sender(receiver, externalSource = { true }, cipher = cipher)
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use { car ->
+                    car.soTimeout = 2_000
+                    frames.forEach { assertTrue(sender.submitExternalFrame(it)) }
+                    val received = readVideoFrames(car, frames.size, aes = decryptor)
+                    assertEquals(frames.size, received.size)
+                    assertEquals(0, sender.retainedCiphertextBytes)
+                    for (index in frames.indices) {
+                        assertArrayEquals(packLengthPrefixed(AnnexB.split(originals[index])), received[index].plain)
+                        assertArrayEquals(originals[index], frames[index].data)
+                    }
+                }
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
     fun joinedIdrSingleAndMultiSliceFramesKeepWireBytesAndOriginalAnnexB() {
         val parser = CarLifeVideoParser()
         parser.push(1, keyFrame(0).data)
@@ -425,10 +486,11 @@ class VideoPassthroughQueueTest {
         phoneOwnsScreen: () -> Boolean = { true },
         uptimeMillis: () -> Long = { 0L },
         log: (String) -> Unit = {},
+        cipher: StreamFrameCipher = StreamFrameCipher.ChaCha(key),
     ) = VideoSender(
         "127.0.0.1",
         receiver.localPort,
-        StreamFrameCipher.ChaCha(key),
+        cipher,
         640,
         480,
         log = log,
@@ -450,6 +512,7 @@ class VideoPassthroughQueueTest {
         socket: Socket,
         expected: Int,
         configs: MutableList<ByteArray>? = null,
+        aes: AirPlayCrypto.Aes128CtrStream? = null,
     ): List<VideoFrame> {
         val input: InputStream = socket.getInputStream()
         val frames = ArrayList<VideoFrame>()
@@ -461,7 +524,12 @@ class VideoPassthroughQueueTest {
             val body = readExactly(input, bodySize) ?: break
             if (opcode == 1) configs?.add(body)
             if (opcode != 0) continue
-            val plain = AirPlayCrypto.chachaOpen(key, AirPlayCrypto.nonce64(counter), body, header)
+            val plain =
+                if (aes == null) {
+                    AirPlayCrypto.chachaOpen(key, AirPlayCrypto.nonce64(counter), body, header)
+                } else {
+                    body.also(aes::applyKeystream)
+                }
             counter++
             frames += VideoFrame(sliceTagOf(plain), plain)
         }

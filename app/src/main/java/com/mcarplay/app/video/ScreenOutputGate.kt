@@ -41,6 +41,7 @@ internal class ScreenOutputGate(
     }
 
     private var state = State.ACTIVE
+    private var activeDecision = Decision(send = true)
     private var skippedThisPause = 0L
     private var skippedTotal = 0L
     private var lastKeyFrameRequestAtMs: Long? = null
@@ -61,54 +62,55 @@ internal class ScreenOutputGate(
     /**
      * 输出被门控主动扣住：完全暂停，或已归还主屏但还在等新的 IDR。
      *
-     * 这两段本来就不写视频帧，健康监测不得把它们算成传输停滞；恢复本身由门控每秒重试关键帧。
+     * 这两段本来就不写视频帧，健康监测不得把它们算成传输停滞。
      */
     val isHoldingOutput: Boolean get() = state != State.ACTIVE
+
+    /** 资源事件不计入跳帧数。重复归还和音频变更不触发重试，只有后续 P 帧能触发。 */
+    fun onOwnershipChanged(
+        phoneOwnsScreen: Boolean,
+        nowMs: Long,
+    ): Decision? =
+        when {
+            !phoneOwnsScreen && state != State.SUSPENDED -> {
+                pause()
+                Decision(false, Transition.PAUSED, skippedThisPause, skippedTotal)
+            }
+            phoneOwnsScreen && state == State.SUSPENDED -> {
+                state = State.AWAIT_KEY_FRAME
+                requestKeyFrame(Transition.RESUMING, nowMs)
+            }
+            else -> null
+        }
 
     fun admit(
         phoneOwnsScreen: Boolean,
         keyFrame: Boolean,
         nowMs: Long,
+        retryAllowed: Boolean = true,
     ): Decision {
         if (!phoneOwnsScreen) {
-            val transition =
-                if (state == State.SUSPENDED) {
-                    null
-                } else {
-                    state = State.SUSPENDED
-                    skippedThisPause = 0L
-                    lastKeyFrameRequestAtMs = null
-                    keyFrameRequestAttempt = 0
-                    Transition.PAUSED
-                }
+            val transition = if (state == State.SUSPENDED) null else pause()
             skip()
             return Decision(false, transition, skippedThisPause, skippedTotal)
         }
+        if (state == State.ACTIVE) return activeDecision
+        if (keyFrame) {
+            state = State.ACTIVE
+            activeDecision = Decision(true, null, skippedThisPause, skippedTotal)
+            return activeDecision.copy(transition = Transition.RESUMED)
+        }
+        skip()
         if (state == State.SUSPENDED) {
             state = State.AWAIT_KEY_FRAME
-            if (keyFrame) {
-                state = State.ACTIVE
-                return Decision(true, Transition.RESUMED, skippedThisPause, skippedTotal)
-            }
-            skip()
             return requestKeyFrame(Transition.RESUMING, nowMs)
         }
-        if (state == State.AWAIT_KEY_FRAME) {
-            if (keyFrame) {
-                state = State.ACTIVE
-                return Decision(true, Transition.RESUMED, skippedThisPause, skippedTotal)
-            }
-            skip()
-            val request = shouldRequestKeyFrame(nowMs)
-            return Decision(
-                send = false,
-                skippedThisPause = skippedThisPause,
-                skippedTotal = skippedTotal,
-                requestKeyFrame = request,
-                keyFrameRequestAttempt = if (request) keyFrameRequestAttempt else 0,
-            )
+        val last = lastKeyFrameRequestAtMs
+        val interval = if (keyFrameRequestAttempt < FAST_REQUESTS) keyFrameRetryMs else maxOf(keyFrameRetryMs, SLOW_RETRY_MS)
+        if (retryAllowed && last != null && nowMs - last >= interval) {
+            return requestKeyFrame(null, nowMs)
         }
-        return Decision(true, null, skippedThisPause, skippedTotal)
+        return Decision(false, null, skippedThisPause, skippedTotal)
     }
 
     fun summary(): String =
@@ -120,8 +122,16 @@ internal class ScreenOutputGate(
         skippedTotal++
     }
 
+    private fun pause(): Transition {
+        state = State.SUSPENDED
+        skippedThisPause = 0L
+        lastKeyFrameRequestAtMs = null
+        keyFrameRequestAttempt = 0
+        return Transition.PAUSED
+    }
+
     private fun requestKeyFrame(
-        transition: Transition,
+        transition: Transition?,
         nowMs: Long,
     ): Decision {
         lastKeyFrameRequestAtMs = nowMs
@@ -136,19 +146,10 @@ internal class ScreenOutputGate(
         )
     }
 
-    private fun shouldRequestKeyFrame(nowMs: Long): Boolean {
-        val last = lastKeyFrameRequestAtMs ?: return true
-        if (nowMs - last < keyFrameRetryMs) return false
-        lastKeyFrameRequestAtMs = nowMs
-        keyFrameRequestAttempt++
-        return true
-    }
-
     companion object {
-        /**
-         * 等待 IDR 时重试关键帧请求的最小间隔。车机归还主屏后 CarWith 出 IDR 偶尔要 1 s 以上
-         * （2026-11-25 21:00 实测恢复另耗 1.232 s）；500 ms 让恢复等待缩短到半秒级。
-         */
+        // CarWith 可能只按自然 GOP 出 IDR。前三次后降频，只有 P 帧仍在到达才继续补要。
+        private const val FAST_REQUESTS = 3
+        private const val SLOW_RETRY_MS = 2_000L
         const val DEFAULT_KEY_FRAME_RETRY_MS = 500L
     }
 }

@@ -16,6 +16,164 @@ import java.util.concurrent.atomic.AtomicLong
 
 class VideoScreenOwnershipTest {
     @Test
+    fun requestUiWaitsForNotificationAndRetriesOnlyAfterTheModesRequestWindow() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val owner = AtomicBoolean(false)
+            val now = AtomicLong(10)
+            val requests = AtomicInteger()
+            val sender =
+                eventSender(receiver, now, ownsScreen = { owner.get() }) {
+                    requests.incrementAndGet()
+                    true
+                }
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use {
+                    // 主屏启动时已经被拿走。仲裁先更新，在通知到达前旧 IDR 不能打开门控。
+                    owner.set(true)
+                    assertTrue(sender.submitExternalFrame(keyFrame(1)))
+                    awaitSkipped(sender, 1)
+                    assertEquals(0L, sender.framesSentTotal)
+                    sender.onScreenOwnershipChanged(requestKeyFrame = false)
+                    assertFalse(sender.isScreenRequestInFlight)
+                    assertTrue(sender.submitExternalFrame(pFrame(2)))
+                    awaitSkipped(sender, 2)
+                    assertEquals(0, requests.get())
+                    now.addAndGet(ScreenOutputGate.DEFAULT_KEY_FRAME_RETRY_MS)
+                    assertTrue(sender.submitExternalFrame(pFrame(3)))
+                    awaitCondition { requests.get() == 1 && !sender.isScreenRequestInFlight }
+                    assertEquals(0L, sender.framesSentTotal)
+                    assertTrue(sender.submitExternalFrame(keyFrame(4)))
+                    awaitFrames(sender, 1)
+                }
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
+    fun secondPauseAndOrderlyShutdownCancelUndispatchedRequests() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val owner = AtomicBoolean(false)
+            val requests = AtomicInteger()
+            val checking = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val sender =
+                eventSender(
+                    receiver,
+                    AtomicLong(10),
+                    ownsScreen = {
+                        if (Thread.currentThread().name == "app-bg-screen-idr") {
+                            checking.countDown()
+                            release.await(5, TimeUnit.SECONDS)
+                        }
+                        owner.get()
+                    },
+                ) {
+                    requests.incrementAndGet()
+                    true
+                }
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use {
+                    owner.set(true)
+                    sender.onScreenOwnershipChanged()
+                    assertTrue(checking.await(2, TimeUnit.SECONDS))
+                    // 旧任务检查归属时，主屏已再次让出。新归还请求也因有序退出作废。
+                    owner.set(false)
+                    sender.onScreenOwnershipChanged()
+                    owner.set(true)
+                    sender.onScreenOwnershipChanged()
+                    sender.quiesceForOrderlyStop()
+                    release.countDown()
+                    awaitCondition { !sender.isScreenRequestInFlight }
+                    assertEquals(0, requests.get())
+                    sender.stop()
+                    sender.onScreenOwnershipChanged()
+                    assertFalse(sender.isScreenRequestInFlight)
+                }
+            } finally {
+                release.countDown()
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
+    fun returnRequestsBeforeAnyNewFrameAndIgnoresQueuedIdrsWhileCommandIsBlocked() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val owner = AtomicBoolean(true)
+            val now = AtomicLong(100)
+            val drainEntered = CountDownLatch(1)
+            val releaseDrain = CountDownLatch(1)
+            val requestEntered = CountDownLatch(1)
+            val releaseRequest = CountDownLatch(1)
+            val requestThreads = CopyOnWriteArrayList<Thread>()
+            val states = CopyOnWriteArrayList<Boolean>()
+            val sender =
+                VideoSender(
+                    "127.0.0.1",
+                    receiver.localPort,
+                    StreamFrameCipher.ChaCha(ByteArray(32)),
+                    640,
+                    480,
+                    log = {},
+                    externalVideoSource =
+                        object : ExternalVideoSource {
+                            override fun requestKeyFrame(): Boolean {
+                                requestThreads.add(Thread.currentThread())
+                                requestEntered.countDown()
+                                return releaseRequest.await(5, TimeUnit.SECONDS)
+                            }
+                        },
+                    onExternalFrameSent = {
+                        drainEntered.countDown()
+                        releaseDrain.await(5, TimeUnit.SECONDS)
+                    },
+                    phoneOwnsScreen = { owner.get() },
+                    onScreenOutputSuspended = { states.add(it) },
+                    uptimeMs = { now.get() },
+                    screenOwnershipEvents = true,
+                )
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use {
+                    assertTrue(sender.submitExternalFrame(keyFrame(1)))
+                    assertTrue(drainEntered.await(2, TimeUnit.SECONDS))
+                    assertTrue(sender.submitExternalFrame(keyFrame(2)))
+                    owner.set(false)
+                    sender.onScreenOwnershipChanged()
+                    assertTrue(sender.submitExternalFrame(keyFrame(3)))
+                    owner.set(true)
+                    sender.onScreenOwnershipChanged()
+                    assertTrue(requestEntered.await(2, TimeUnit.SECONDS))
+                    assertFalse(requestThreads.contains(Thread.currentThread()))
+                    assertTrue(sender.isPassthroughReprimePending)
+                    repeat(5) { sender.onScreenOwnershipChanged() }
+                    // 所有旧 IDR 和新 P 帧的入队时刻完全相同，释放后只有新 P 帧能走到恢复门控。
+                    assertTrue(sender.submitExternalFrame(pFrame(4)))
+                    now.addAndGet(2_000L)
+                    releaseDrain.countDown()
+                    awaitSkipped(sender, 1)
+                    assertEquals(1L, sender.framesSentTotal)
+                    assertEquals(listOf(false, true), states)
+                    assertTrue(sender.submitExternalFrame(keyFrame(5)))
+                    assertTrue(sender.submitExternalFrame(pFrame(6)))
+                    awaitFrames(sender, 3)
+                    assertEquals(1, requestThreads.size)
+                    assertEquals(listOf(false, true, false), states)
+                    assertFalse(sender.isPassthroughReprimePending)
+                }
+            } finally {
+                releaseDrain.countDown()
+                releaseRequest.countDown()
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
     fun senderPausesWhileCarOwnsScreenAndRetriesTheIdrRequest() {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
             val phoneOwnsScreen = AtomicBoolean(true)
@@ -81,6 +239,7 @@ class VideoScreenOwnershipTest {
                     nowMs.set(1_000)
                     assertTrue(sender.submitExternalFrame(pFrame(3)))
                     assertTrue(firstRequestFailed.await(2, TimeUnit.SECONDS))
+                    awaitCondition { !sender.isScreenRequestInFlight }
                     awaitSkipped(sender, 3)
                     assertEquals("A P frame after screen return must wait for a new IDR", 1L, sender.framesSentTotal)
 
@@ -120,6 +279,28 @@ class VideoScreenOwnershipTest {
 
         assertTrue(sender.admitScreenFrame(keyFrame = true, passthrough = false))
     }
+
+    private fun eventSender(
+        receiver: ServerSocket,
+        now: AtomicLong,
+        ownsScreen: () -> Boolean,
+        request: () -> Boolean,
+    ): VideoSender =
+        VideoSender(
+            "127.0.0.1",
+            receiver.localPort,
+            StreamFrameCipher.ChaCha(ByteArray(32)),
+            640,
+            480,
+            log = {},
+            externalVideoSource =
+                object : ExternalVideoSource {
+                    override fun requestKeyFrame(): Boolean = request()
+                },
+            phoneOwnsScreen = ownsScreen,
+            uptimeMs = { now.get() },
+            screenOwnershipEvents = true,
+        )
 
     private fun admissionOnlySender(phoneOwnsScreen: AtomicBoolean): VideoSender =
         VideoSender(

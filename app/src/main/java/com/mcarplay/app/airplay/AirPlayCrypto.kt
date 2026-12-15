@@ -138,6 +138,22 @@ object AirPlayCrypto {
         return output
     }
 
+    /** 只复用调用方提供的密文缓冲，每条消息仍独立初始化。返回含认证标签的有效字节数。 */
+    internal fun chachaSealInto(
+        key: ByteArray,
+        nonce: ByteArray,
+        plaintext: ByteArray,
+        aad: ByteArray,
+        output: ByteArray,
+    ): Int {
+        require(output !== plaintext && output !== key && output !== nonce && output !== aad)
+        val cipher = ChaCha20Poly1305()
+        cipher.init(true, AEADParameters(KeyParameter(key), MAC_BITS, nonce, aad))
+        require(output.size >= cipher.getOutputSize(plaintext.size))
+        val length = cipher.processBytes(plaintext, 0, plaintext.size, output, 0)
+        return length + cipher.doFinal(output, length)
+    }
+
     fun chachaOpen(
         key: ByteArray,
         nonce: ByteArray,

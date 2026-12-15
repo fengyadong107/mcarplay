@@ -167,6 +167,10 @@ still-redacted recent runtime history.
     the bridge worker, resampling and mixing. `staleDropMs` counts trimmed music,
     `overflowChunks` counts queue overflows and `aacInputDropTotal` is cumulative for the encoder. Check MEDIA
     STOP and INIT around a gap before treating silence slots as lost music.
+  - `AUTO-PLAY` checks parsed MEDIA PCM for the current CarWith session, even if it arrived before the bridge started.
+    TTS and voice prompts do not confirm music playback. The native PCM path skips the local AAC self-decode probe.
+  - `AUDIO: 同步包反复 ECONNREFUSED` marks slower control-port probes on the matching [CHERY profile](RECEIVER-COMPATIBILITY.md).
+    Check audio data packet counts and actual playback separately.
   - `VIDEO: 车机经屏幕数据口回传` / `车机关闭了屏幕数据口` when the receiver writes to or closes the video data port;
   - `TIMING:` drift of the receiver's clock against the phone's monotonic clock, and the timesync request interval;
   - `EVENT: 首次收到车机命令` (the structure of each new command type, never its values), `EVENT: 本轮车机命令统计`,
@@ -366,6 +370,10 @@ does not prove that attempt created the failing thread. Inspect the stack and ti
 唤醒延迟、AAC 和 UDP 耗时。视频队满后的 `waitMs` 记录新关键帧入队前的等待时间。排队、锁等待、加密封包和
 网络写入的峰值可能来自不同帧。对比同一进程相邻 `MEDIA_SAMPLE` 的 GC 累计值可辅助排查。
 若 `debugLogDropped`、`debugLogWriteFailures` 或 `debugLogReadFailures` 大于零，请同时核对日志完整性。
+
+`AUTO-PLAY` 依据本轮 CarWith 的 MEDIA PCM 判断音乐是否已起播，包含音频桥启动前的有效数据，导航提示不参与判断。
+原生 PCM 路径跳过本机 AAC 首帧解码自检。`同步包反复 ECONNREFUSED` 表示符合条件的奇瑞车机进入控制口降频探测，
+音频数据发送量和实际出声需另行核对。
 
 推流时运行日志还会记录 CarWith 与手机编码器的 SPS/PPS 特征、透传/转码码流统计（含车机要关键帧距上个 IDR 的时间）、
 车机时钟漂移、车机命令统计与结构、屏幕数据口回传或关闭，以及每分钟的 Wi-Fi 信号/速率、温控与电量（不含 SSID/BSSID）。

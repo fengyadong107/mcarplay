@@ -9,6 +9,7 @@ import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.airplay.StreamFrameCipher
 import com.mcarplay.app.airplay.TimingServer
 import com.mcarplay.app.net.TcpLiveness
+import com.mcarplay.app.util.Bg
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -71,6 +72,8 @@ class VideoSender(
     /** 主屏归属导致的屏幕视频暂停/恢复；用于让诊断层区分“主动暂停”和“传输停滞”。 */
     private val onScreenOutputSuspended: (Boolean) -> Unit = {},
     private val uptimeMs: () -> Long = { android.os.SystemClock.uptimeMillis() },
+    /** 宿主保证主屏归属变更均通知时，透传只使用门控快照，避免在仲裁与通知之间放行旧 IDR。 */
+    private val screenOwnershipEvents: Boolean = false,
 ) {
     @Volatile
     private var width: Int = (width / 2) * 2
@@ -114,6 +117,14 @@ class VideoSender(
     private val streamStats = PassthroughStreamStats()
     private val streamStatsLogged = AtomicBoolean(false)
     private val screenOutputGate = ScreenOutputGate()
+
+    /** 即使在同一毫秒内出队和归还，旧 IDR 也不能恢复新一轮输出。只在资源事件切换状态时推进。 */
+    @Volatile
+    private var screenEpoch = 0L
+
+    // 均由 screenOutputGate 保护。命令通道可能阻塞，同一时间最多一个后台任务、一个最新请求。
+    private var pendingScreenRequest: ScreenOutputGate.Decision? = null
+    private var screenRequestWorkerRunning = false
     private val screenSuspendedReported = AtomicBoolean(false)
     private val screenOwnershipErrorLogged = AtomicBoolean(false)
     private var lastStreamStatsLogAt = 0L
@@ -157,6 +168,9 @@ class VideoSender(
     /** 有序拆会话时停止新帧，暂留数据 socket，直到 TEARDOWN 后由 stop() 关闭。 */
     private val quiescing = AtomicBoolean(false)
     private var frameCounter = 0L
+    private val frameHeader = ByteArray(HEADER_LEN)
+    private val frameTagSize = if (frameCipher is StreamFrameCipher.ChaCha) TAG_SIZE else 0
+    private var chachaOutput = ByteArray(0)
     private var configSent = false
 
     /** AES-CTR 密钥流实例：状态必须跨帧连续（每帧新建会导致对端解出乱码）。 */
@@ -270,6 +284,13 @@ class VideoSender(
 
     internal val screenFramesSkippedTotal: Long
         get() = synchronized(screenOutputGate) { screenOutputGate.skippedFramesTotal }
+
+    /** 测试等待一次异步派发真正结束，避免与下一次模拟时钟推进并发。 */
+    internal val isScreenRequestInFlight: Boolean
+        get() = synchronized(screenOutputGate) { screenRequestWorkerRunning }
+
+    internal val retainedCiphertextBytes: Int
+        get() = synchronized(writeLock) { chachaOutput.size }
 
     /** 转码恢复后需要重发编码器 VideoConfig；测试用。 */
     internal val isEncoderReprimePending: Boolean
@@ -636,11 +657,14 @@ class VideoSender(
                 // 两条独立的守护线程：#75 的输出停滞看门狗与 #76 的队满补要关键帧。
                 startHealthMonitor()
                 overflowKeyFrameRecovery.start()
+                synchronized(screenOutputGate) {
+                    if (screenOwnershipEvents) onScreenOwnershipChanged()
+                    if (!screenOutputGate.isHoldingOutput) reportScreenSuspended(false, force = true)
+                }
                 Thread({ drainExternalVideo() }, "video-external-drain").apply {
                     isDaemon = true
                     start()
                 }
-                reportScreenSuspended(false, force = true)
                 log("VIDEO: 外部 CarWith H.264 输入已启动 ${width}x$height@$targetFps")
                 return true
             }
@@ -906,6 +930,16 @@ class VideoSender(
         if (externalVideoSource != null && transcoder == null) reprimePending.set(true)
     }
 
+    /** changeModes 归还后立即补要 IDR。requestUI 已安排在确认资源后补要，传 false 只更新门控。 */
+    internal fun onScreenOwnershipChanged(requestKeyFrame: Boolean = true) {
+        synchronized(screenOutputGate) {
+            if (!isExternalPassthrough || !running.get() || stopped.get() || quiescing.get()) return
+            val decision = screenOutputGate.onOwnershipChanged(ownsMainScreen(), uptimeMs()) ?: return
+            screenEpoch++
+            handleScreenDecision(decision, passthrough = true, requestKeyFrame = requestKeyFrame)
+        }
+    }
+
     /**
      * 按主屏归属决定本帧是否发送。
      *
@@ -915,16 +949,30 @@ class VideoSender(
     internal fun admitScreenFrame(
         keyFrame: Boolean,
         passthrough: Boolean,
+        queuedEpoch: Long = screenEpoch,
     ): Boolean {
         // 读取失败时按“车机持有”暂停：宁可晚一帧恢复，也不要把画面继续推给正在显示
         // 原车界面/倒车影像的车机（失败方向必须保守）。
-        val ownsScreen = ownsMainScreen()
-        val decision =
-            synchronized(screenOutputGate) {
-                screenOutputGate.admit(ownsScreen, keyFrame, uptimeMs())
-            }
+        val pollOwnership = !passthrough || !screenOwnershipEvents
+        val ownsScreen = pollOwnership && ownsMainScreen()
+        synchronized(screenOutputGate) {
+            if (queuedEpoch != screenEpoch) return false
+            val owner = if (pollOwnership) ownsScreen else !screenOutputGate.isSuspended
+            val decision = screenOutputGate.admit(owner, keyFrame, uptimeMs(), retryAllowed = pendingScreenRequest == null)
+            handleScreenDecision(decision, passthrough)
+            return decision.send
+        }
+    }
+
+    /** 资源事件和推流线程共用同一次状态迁移，必须持有 screenOutputGate。 */
+    private fun handleScreenDecision(
+        decision: ScreenOutputGate.Decision,
+        passthrough: Boolean,
+        requestKeyFrame: Boolean = true,
+    ) {
         when (decision.transition) {
             ScreenOutputGate.Transition.PAUSED -> {
+                pendingScreenRequest = null
                 // 主动暂停不是传输停滞：在同一把锁内清空看门狗基线并作废未消费的补帧请求
                 invalidateHealthRequest()
                 reportScreenSuspended(true)
@@ -939,6 +987,7 @@ class VideoSender(
             }
 
             ScreenOutputGate.Transition.RESUMED -> {
+                pendingScreenRequest = null
                 reportScreenSuspended(false)
                 log("VIDEO: 主屏输出恢复——首个 IDR 已放行（本次暂停共跳过 ${decision.skippedThisPause} 帧）")
                 prepareScreenResume(passthrough)
@@ -946,16 +995,41 @@ class VideoSender(
 
             null -> Unit
         }
-        if (decision.requestKeyFrame) {
-            val requested = requestKeyFrame(fromReceiver = false)
-            if (decision.transition == null) {
-                log(
-                    "VIDEO: 等待 IDR 超时——重试关键帧请求（第 ${decision.keyFrameRequestAttempt} 次，" +
-                        "结果=${if (requested) "已提交" else "未提交"}）",
-                )
+        if (!requestKeyFrame || !decision.requestKeyFrame || !running.get() || quiescing.get() || stopped.get()) return
+        pendingScreenRequest = decision
+        if (screenRequestWorkerRunning) return
+        screenRequestWorkerRunning = true
+        Bg.run("screen-idr") { drainScreenRequests() }
+    }
+
+    private fun drainScreenRequests() {
+        while (true) {
+            val request =
+                synchronized(screenOutputGate) {
+                    pendingScreenRequest ?: run {
+                        screenRequestWorkerRunning = false
+                        return
+                    }
+                }
+            // 归属读取期间可能再次切屏、收到新 IDR 或结束会话。锁外下发，慢写不挡下一帧或断开。
+            if (ownsMainScreen() &&
+                synchronized(screenOutputGate) { pendingScreenRequest === request } &&
+                running.get() &&
+                !stopped.get() &&
+                !quiescing.get()
+            ) {
+                val requested = runCatching { requestKeyFrame(fromReceiver = false) }.getOrDefault(false)
+                if (request.transition == null && running.get() && !quiescing.get()) {
+                    log(
+                        "VIDEO: 等待 IDR 超时——重试关键帧请求（第 ${request.keyFrameRequestAttempt} 次，" +
+                            "结果=${if (requested) "已提交" else "未提交"}）",
+                    )
+                }
+            }
+            synchronized(screenOutputGate) {
+                if (pendingScreenRequest === request) pendingScreenRequest = null
             }
         }
-        return decision.send
     }
 
     private fun reportScreenSuspended(
@@ -1009,8 +1083,9 @@ class VideoSender(
         if (externalVideoSource == null || !running.get() || quiescing.get()) {
             false
         } else {
+            val epoch = screenEpoch
             val now = uptimeMs()
-            val offer = externalQueue.offer(frame, now)
+            val offer = externalQueue.offer(frame, now, epoch)
             if (frame.keyFrame) {
                 overflowKeyFrameRecovery.recovered(now)?.let { log("VIDEO: 队满后新 IDR 已入队 waitMs=$it evicted=${offer.evicted}") }
             }
@@ -1153,7 +1228,13 @@ class VideoSender(
                     if (entry != null && entry.discontinuityBefore) pipeline.notifyDiscontinuity()
                     // 门控已确认暂停后停止喂帧：解码/编码一场倒车影像的输入是纯功耗；
                     // 恢复时继续喂帧，由编码线程等新的 IDR 再放行输出。
-                    if (entry != null && !screenFeedPaused()) pipeline.submit(entry.frame)
+                    if (entry != null) {
+                        if (entry.screenEpoch != screenEpoch || screenFeedPaused()) {
+                            pipeline.notifyDiscontinuity()
+                        } else {
+                            pipeline.submit(entry.frame)
+                        }
+                    }
                     continue
                 }
                 if (entry == null) {
@@ -1171,7 +1252,7 @@ class VideoSender(
                 markSourceInput()
                 // 透传路径不消费断流标记：它已经随这一帧取出并就此消失，不会残留到
                 // 之后的转码切换（透传丢帧的恢复由调用方 reset 入流门控完成）。
-                if (!admitScreenFrame(frame.keyFrame, passthrough = true)) {
+                if (!admitScreenFrame(frame.keyFrame, passthrough = true, queuedEpoch = entry.screenEpoch)) {
                     maybeSendKeepAlive(output)
                     continue
                 }
@@ -1203,7 +1284,9 @@ class VideoSender(
                 val pps = nalUnits.firstOrNull { (it[0].toInt() and 0x1F) == 8 }
                 if (sps != null && pps != null) {
                     val config = buildAvcC(sps, pps)
-                    if ((awaitingValidConfig || !config.contentEquals(cachedVideoConfig)) && sendVideoConfigBytes(config, output)) {
+                    if ((awaitingValidConfig || !config.contentEquals(cachedVideoConfig)) &&
+                        sendVideoConfigBytes(config, output, entry.screenEpoch)
+                    ) {
                         awaitingValidConfig = false
                         log(
                             "VIDEO: CarWith 参数集 ${PassthroughStreamStats.describeParameterSets(sps, pps)}" +
@@ -1224,7 +1307,7 @@ class VideoSender(
                         packLengthPrefixed(nalUnits)
                     }
                 val writeStart = uptimeMs()
-                if (!sendPlainFrame(packed, output, writeStart)) continue
+                if (!sendPlainFrame(packed, output, writeStart, entry.screenEpoch)) continue
                 val now = uptimeMs()
                 val sent = framesSent
                 streamStats.onFrameSent(
@@ -1285,10 +1368,11 @@ class VideoSender(
     private fun sendVideoConfigBytes(
         avcC: ByteArray,
         output: java.io.OutputStream,
+        queuedEpoch: Long,
     ): Boolean =
         synchronized(writeLock) {
             // 已切换转码：透传线程在切换前取到的旧配置不得混进新流
-            if (transcoder != null || quiescing.get()) return@synchronized false
+            if (transcoder != null || quiescing.get() || queuedEpoch != screenEpoch) return@synchronized false
             val header = buildVideoConfigHeader(avcC.size, width, height)
             trackedWrite {
                 output.write(header)
@@ -1310,38 +1394,24 @@ class VideoSender(
         plain: ByteArray,
         output: java.io.OutputStream,
         startedAt: Long,
+        queuedEpoch: Long,
     ): Boolean {
         val acquiredAt: Long
         val writeAt: Long
         val writtenAt: Long
         synchronized(writeLock) {
             // 已切换转码：透传线程在切换前取到的旧格式帧不得跨配置发出
-            if (transcoder != null || quiescing.get()) return false
+            if (transcoder != null || quiescing.get() || queuedEpoch != screenEpoch) return false
             acquiredAt = uptimeMs()
-            val header =
-                buildHeader(
-                    OP_FRAME,
-                    if (frameCipher is StreamFrameCipher.ChaCha) plain.size + TAG_SIZE else plain.size,
-                )
-            val sealed =
-                when (val cipher = frameCipher) {
-                    is StreamFrameCipher.ChaCha ->
-                        AirPlayCrypto.chachaSeal(cipher.key, AirPlayCrypto.nonce64(frameCounter), plain, header)
-
-                    is StreamFrameCipher.AesCtr -> {
-                        val encrypted = plain.copyOf()
-                        aesStream?.applyKeystream(encrypted)
-                        encrypted
-                    }
-                }
-            frameCounter++
+            val bodyLength = plain.size + frameTagSize
+            val sealed = sealVideoFrame(plain, bodyLength)
             // 写入开始前取快照：写入期间或之后到达的源输入/编码器输出都会大于它
             val sourceSeqBeforeWrite = sourceInputSeq.get()
             val encoderSeqBeforeWrite = encoderOutputSeq.get()
             writeAt = uptimeMs()
             trackedWrite {
-                output.write(header)
-                output.write(sealed)
+                output.write(frameHeader)
+                output.write(sealed, 0, bodyLength)
                 output.flush()
             }
             writtenAt = uptimeMs()
@@ -1537,27 +1607,8 @@ class VideoSender(
             // 只改 csd 不改帧内 SPS 的话，收到第一个关键帧就又变回低 level 了
             val plain = packLengthPrefixed(nalUnits)
 
-            // 加密方式按会话的 et 选择（catplay ScreenFrameCodec）：
-            //  - ChaCha：header 作 AAD，body 长度含 16B tag；
-            //  - AES-128-CTR：无 tag、不改长度，密钥流跨帧连续。
-            // keepAlive/config 帧在两种模式下都不加密。头只能构造一次——ChaCha 的 AAD
-            // 必须是最终发出的那 128 字节（重复构造会带不同时间戳，对端解密必然失败）。
-            val header =
-                buildHeader(
-                    OP_FRAME,
-                    if (frameCipher is StreamFrameCipher.ChaCha) plain.size + TAG_SIZE else plain.size,
-                )
-            val sealed =
-                when (val cipher = frameCipher) {
-                    is StreamFrameCipher.ChaCha ->
-                        AirPlayCrypto.chachaSeal(cipher.key, AirPlayCrypto.nonce64(frameCounter), plain, header)
-                    is StreamFrameCipher.AesCtr -> {
-                        val encrypted = plain.copyOf()
-                        aesStream?.applyKeystream(encrypted)
-                        encrypted
-                    }
-                }
-            frameCounter++
+            val bodyLength = plain.size + frameTagSize
+            val sealed = sealVideoFrame(plain, bodyLength)
             // 写入开始前取快照：写入期间或之后到达的源输入/编码器输出都会大于它
             val sourceSeqBeforeWrite = sourceInputSeq.get()
             val encoderSeqBeforeWrite = encoderOutputSeq.get()
@@ -1565,8 +1616,8 @@ class VideoSender(
             // trackedWrite 让健康线程知道「有写在途」，据此把停滞判成写阻塞而不是编码器故障；
             // 写耗时同时喂给队满诊断（#76），两条路径共用这一个测量点。
             trackedWrite {
-                output.write(header)
-                output.write(sealed)
+                output.write(frameHeader)
+                output.write(sealed, 0, bodyLength)
                 output.flush()
             }
             streamStats.onFrameWrite(android.os.SystemClock.uptimeMillis() - writeStart)
@@ -1580,17 +1631,20 @@ class VideoSender(
             plain.size
         }
 
-    /** 128 字节消息头：u32LE body 长度、opcode、NTP 32.32 LE 时间戳，其余为零。 */
-    private fun buildHeader(
-        opcode: Int,
+    /**
+     * 仅在 writeLock 内调用，锁覆盖填头、加密、同步写完。frameHeader 专用于视频帧，保留位始终为零。
+     * ChaCha 的 AAD 必须与线上头逐字节相同。AES-CTR 直接加密本帧独占的打包副本，不改输入 Annex B。
+     */
+    private fun sealVideoFrame(
+        plain: ByteArray,
         bodyLength: Int,
     ): ByteArray {
-        val header = ByteArray(HEADER_LEN)
+        val header = frameHeader
         header[0] = (bodyLength and 0xFF).toByte()
         header[1] = ((bodyLength ushr 8) and 0xFF).toByte()
         header[2] = ((bodyLength ushr 16) and 0xFF).toByte()
         header[3] = ((bodyLength ushr 24) and 0xFF).toByte()
-        header[4] = opcode.toByte()
+        header[4] = OP_FRAME.toByte()
         // 必须与 TimingServer 计时应答同一时钟域（NTP 1900 纪元）：接收端用计时协议
         // 换算出的偏移解释这个时间戳，时钟域不一致时帧会被当成约 126 年前的数据。
         val nanos = TimingServer.ntpNanosNow()
@@ -1600,18 +1654,27 @@ class VideoSender(
         for (index in 0 until 8) {
             header[8 + index] = ((ntp ushr (8 * index)) and 0xFF).toByte()
         }
-        return header
-    }
-
-    private fun writeMessage(
-        opcode: Int,
-        body: ByteArray,
-        declaredLength: Int,
-        output: java.io.OutputStream,
-    ) {
-        output.write(buildHeader(opcode, declaredLength))
-        output.write(body)
-        output.flush()
+        val sealed =
+            when (val cipher = frameCipher) {
+                is StreamFrameCipher.ChaCha -> {
+                    // 超大 IDR 临时分配，不扩大本流的常驻缓冲。短帧只写有效部分，不能带出上帧尾部。
+                    val output =
+                        when {
+                            bodyLength <= chachaOutput.size -> chachaOutput
+                            bodyLength > MAX_RETAINED_CIPHERTEXT_BYTES -> ByteArray(bodyLength)
+                            else -> ByteArray(bodyLength).also { chachaOutput = it }
+                        }
+                    val written = AirPlayCrypto.chachaSealInto(cipher.key, AirPlayCrypto.nonce64(frameCounter), plain, header, output)
+                    check(written == bodyLength)
+                    output
+                }
+                is StreamFrameCipher.AesCtr -> {
+                    checkNotNull(aesStream).applyKeystream(plain)
+                    plain
+                }
+            }
+        frameCounter++
+        return sealed
     }
 
     /** 按 00 00 00 01 / 00 00 01 起始码切分 AnnexB 码流为 NAL 列表。 */
@@ -1639,6 +1702,7 @@ class VideoSender(
         private const val OP_KEEP_ALIVE = 2
         private const val OP_KEEP_ALIVE_WITH_BODY = 5
         private const val TAG_SIZE = 16
+        private const val MAX_RETAINED_CIPHERTEXT_BYTES = 256 * 1024
 
         /** 透传前这么多帧后先记一次码流统计（会话可能在车机无画面时被用户中途停掉）。 */
         private const val STREAM_STATS_EARLY_FRAMES = 300L
