@@ -44,7 +44,7 @@ class WifiCarPlayConnector(
             val network: Network,
         ) : JoinResult
 
-        /** 系统未允许（用户拒绝/热点不在范围/超时）。可重试。 */
+        /** 未取得可用网络。可重试。 */
         data object Unavailable : JoinResult
 
         /** 该安全类型无法用 WifiNetworkSpecifier 表达（WEP）——调用方走旧路径。 */
@@ -245,8 +245,7 @@ class WifiCarPlayConnector(
         val unavailable = AtomicBoolean(false)
         var network =
             requestAndAwait(ssid, request, firstWindowMs, isCancelled, unavailable, userChoicePending, timeoutMillis)
-        // 系统明确拒绝（onUnavailable：用户拒了授权框/热点不在范围）后重发无意义，
-        // 只会再拒一次——与挂起（零回调）必须区分开。
+        // onUnavailable 或绑定失败后不重发，与挂起（零回调）区分。系统不一定提供具体原因。
         if (network == null && !isCancelled() && !unavailable.get() && secondWindowMs > 0) {
             release()
             if (!isCancelled()) {
@@ -256,10 +255,10 @@ class WifiCarPlayConnector(
                 network = quickFallback?.invoke()
                 if (network != null) log("WiFi: 快速兜底入网成功（$network）——跳过 specifier 重发")
             }
-            // 每个请求独立记录拒绝，避免首窗迟到的回调影响重发后的兜底判断。
+            // 每个请求独立记录不可用状态，避免首窗迟到的回调影响重发后的兜底判断。
             val retryUnavailable = AtomicBoolean(false)
             if (network == null && !isCancelled()) {
-                log("WiFi: 首窗 ${firstWindowMs / 1000}s 零回调——specifier 可能挂起，重发网络请求（实测重发 1.6s 可入网）")
+                log("WiFi: 首窗未取得可用网络，重发 specifier 网络请求")
                 network = requestAndAwait(ssid, request, secondWindowMs, isCancelled, retryUnavailable)
             }
             if (network == null && !isCancelled() && !retryUnavailable.get()) {
@@ -270,9 +269,7 @@ class WifiCarPlayConnector(
                 }
             }
         }
-        if (network == null) {
-            log("WiFi: 等待加入 \"$ssid\" 失败（首窗 ${firstWindowMs / 1000}s + 重发窗 ${secondWindowMs / 1000}s + 两级兜底）")
-        }
+        if (network == null && !isCancelled()) log("WiFi: 未取得可用的车机热点连接")
         val joined = finishWifiJoin(network, isCancelled, ::release) ?: return JoinResult.Unavailable
         return JoinResult.Joined(joined)
     }
@@ -301,20 +298,20 @@ class WifiCarPlayConnector(
                         return
                     }
                     result.set(network)
-                    log("WiFi: 已加入应用专属网络 \"$ssid\"（$network bindProcessToNetwork=true）——不影响其它应用联网")
+                    log("WiFi: 已加入应用专属网络（$network bindProcessToNetwork=true）——不影响其它应用联网")
                     latch.countDown()
                 }
 
                 override fun onUnavailable() {
                     if (!binding.isCurrent(this)) return
                     unavailable.set(true)
-                    log("WiFi: 系统未允许加入 \"$ssid\"（用户拒绝或热点不在范围内）")
+                    log("WiFi: 系统报告应用专属网络不可用（onUnavailable）")
                     latch.countDown()
                 }
 
                 override fun onLost(network: Network) {
                     if (binding.lost(this, network)) {
-                        log("WiFi: 应用专属网络 \"$ssid\" 已断开（$network）")
+                        log("WiFi: 应用专属网络已断开（$network）")
                         onNetworkLost?.invoke(ssid)
                     }
                 }
@@ -324,40 +321,42 @@ class WifiCarPlayConnector(
         binding.replaceRequest(newCallback)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
-        val requestedAt = SystemClock.uptimeMillis()
-        val accepted =
+        val observation =
+            observeWifiJoinFailures(context, request, isCurrent = { binding.isCurrent(newCallback) && !isCancelled() }, log = log)
+        observation.use {
+            if (!binding.isCurrent(newCallback) || isCancelled()) return null
+            val requestedAt = SystemClock.uptimeMillis()
             try {
                 connectivityManager.requestNetwork(request, newCallback)
                 if (!binding.isCurrent(newCallback)) {
                     runCatching { connectivityManager.unregisterNetworkCallback(newCallback) }
                     return null
                 }
-                true
             } catch (error: Exception) {
-                log("WiFi: 发起应用专属网络请求失败（${error.message}）——可能需要位置权限或系统不支持")
-                false
-            }
-        if (!accepted) return null
-        val deadline = requestedAt + timeoutMillis
-        val window = WifiJoinWindow(deadline, requestedAt + maxOf(timeoutMillis, holdLimitMillis))
-        var holdLogged = false
-        while (true) {
-            val now = SystemClock.uptimeMillis()
-            val holding = userChoicePending?.invoke(requestedAt) == true
-            val waitMillis = window.nextWaitMillis(now, holding)
-            if (waitMillis == 0L) break
-            if (holding && now >= deadline && !holdLogged) {
-                holdLogged = true
-                log("WiFi: 系统选择框正等待用户选择——继续等待，不撤回重发")
-            }
-            if (isCancelled()) return null
-            try {
-                if (latch.await(waitMillis, TimeUnit.MILLISECONDS)) break
-            } catch (_: InterruptedException) {
+                log("WiFi: 发起应用专属网络请求失败（${error.javaClass.simpleName}）")
                 return null
             }
+            val deadline = requestedAt + timeoutMillis
+            val window = WifiJoinWindow(deadline, requestedAt + maxOf(timeoutMillis, holdLimitMillis))
+            var holdLogged = false
+            while (true) {
+                val now = SystemClock.uptimeMillis()
+                val holding = userChoicePending?.invoke(requestedAt) == true
+                val waitMillis = window.nextWaitMillis(now, holding)
+                if (waitMillis == 0L) break
+                if (holding && now >= deadline && !holdLogged) {
+                    holdLogged = true
+                    log("WiFi: 系统选择框可能正在等待用户选择——继续等待，不撤回重发")
+                }
+                if (isCancelled()) return null
+                try {
+                    if (latch.await(waitMillis, TimeUnit.MILLISECONDS)) break
+                } catch (_: InterruptedException) {
+                    return null
+                }
+            }
+            return result.get()?.takeIf { binding.isCurrent(newCallback) && it == currentNetwork }
         }
-        return result.get()?.takeIf { binding.isCurrent(newCallback) && it == currentNetwork }
     }
 
     /** 构造 specifier；WEP 或参数不合法返回 null（走旧路径）。 */
@@ -391,7 +390,7 @@ class WifiCarPlayConnector(
             }
             builder.build()
         } catch (error: Exception) {
-            log("WiFi: 构造应用专属网络参数失败（${error.message}）")
+            log("WiFi: 构造应用专属网络参数失败（${error.javaClass.simpleName}）")
             null
         }
     }
@@ -468,17 +467,24 @@ class WifiCarPlayConnector(
                         if (!WifiIdentity.matches(expectedSsid, actual)) return
                     }
                     val bound = binding.bind(this, network)
-                    log(
-                        "WiFi: 已绑定现有WiFi网络 $network " +
-                            "ssid=${expectedSsid ?: "unknown"} bindProcessToNetwork=$bound",
-                    )
+                    log("WiFi: 尝试绑定现有WiFi网络 $network bindProcessToNetwork=$bound")
                     if (bound && reported.compareAndSet(false, true)) onResult(true)
                 }
             }
         binding.replaceRequest(newCallback)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
-        connectivityManager.requestNetwork(request, newCallback)
+        try {
+            connectivityManager.requestNetwork(request, newCallback)
+        } catch (error: Exception) {
+            val owned = binding.clearIfCurrent(newCallback)
+            runCatching { connectivityManager.unregisterNetworkCallback(newCallback) }
+            if (owned && reported.compareAndSet(false, true)) {
+                log("WiFi: 发起现有 WiFi 绑定请求失败（${error.javaClass.simpleName}）")
+                onResult(false)
+            }
+            return
+        }
         if (!binding.isCurrent(newCallback)) {
             runCatching { connectivityManager.unregisterNetworkCallback(newCallback) }
             return
@@ -518,6 +524,14 @@ class WifiCarPlayConnector(
         ): Boolean = !uiStopped && uiPausedAtMs != null && uiPausedAtMs >= requestedAtMs
     }
 }
+
+/** 注册失败与新请求可能交错，检查归属和清除必须与 NetworkBinding 的同步方法共用一把锁。 */
+internal fun <N : Any, R : Any> NetworkBinding<N, R>.clearIfCurrent(owner: R): Boolean =
+    synchronized(this) {
+        if (!isCurrent(owner)) return false
+        replaceRequest(null)
+        true
+    }
 
 /** 等待期间用户可能已断开，即使 onAvailable 唤醒了等待线程，发布成功前也要复查并释放已绑定的请求。 */
 internal inline fun <N : Any> finishWifiJoin(

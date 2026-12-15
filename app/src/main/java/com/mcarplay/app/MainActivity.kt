@@ -207,6 +207,31 @@ class MainActivity : AppCompatActivity() {
 
     /** 当前打开的「加入热点」确认弹窗：取消连接时联动关闭（触发流程中止）。 */
     private var wifiJoinDialog: androidx.appcompat.app.AlertDialog? = null
+
+    // 仅返回用户选择。是否跳到 WLAN 设置由当前入网任务判断，取消和继续等待不跳转。
+    private val wifiDialogSink: (SessionController.DialogSpec, (Boolean?) -> Unit) -> (() -> Unit)? = { spec, onChoice ->
+        if (isFinishing || isDestroyed) {
+            onChoice(null)
+            null
+        } else {
+            wifiJoinDialog?.cancel()
+            val dialog =
+                DarkMessageDialog.show(
+                    activity = this,
+                    title = spec.title,
+                    message = spec.message,
+                    actions =
+                        listOf(
+                            DarkMessageDialog.Action(spec.negative) { onChoice(false) },
+                            DarkMessageDialog.Action(spec.positive, DarkMessageDialog.Emphasis.PRIMARY) { onChoice(true) },
+                        ),
+                    onCancel = { onChoice(null) },
+                )
+            wifiJoinDialog = dialog
+            { dialog.dismiss() }
+        }
+    }
+
     private var receiverDetectionDialog: androidx.appcompat.app.AlertDialog? = null
     private var pendingDetectionTarget: TargetDevicePrefs.Target? = null
 
@@ -965,46 +990,7 @@ class MainActivity : AppCompatActivity() {
         SessionController.logListener = logListener
         // 连接流程的重要提示（WiFi 未开启/热点加入限制等）以 Snackbar 长显
         SessionController.uiHintSink = uiHintSinkRef
-        // 加入热点确认弹窗：继续自动加入 / 打开 WLAN 设置手动连。
-        // 取消连接时 cancel() 联动关闭（触发 onChoice(null) → 流程检查取消标志中止）
-        SessionController.dialogSink = { spec, onChoice ->
-            runOnUiThread {
-                if (isFinishing || isDestroyed) {
-                    onChoice(null)
-                    return@runOnUiThread
-                }
-                var answered = false
-                // 取消（返回键/点外部/被 cancelConnecting 联动关闭）= null，流程据此中止；
-                // 「打开 WLAN」除了回调 false，还要把用户送到系统 WLAN 页手动连。
-                val dialog =
-                    DarkMessageDialog.show(
-                        activity = this,
-                        title = spec.title,
-                        message = spec.message,
-                        actions =
-                            listOf(
-                                DarkMessageDialog.Action(spec.negative) {
-                                    answered = true
-                                    runCatching {
-                                        startActivity(
-                                            android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS),
-                                        )
-                                    }
-                                    onChoice(false)
-                                },
-                                DarkMessageDialog.Action(
-                                    spec.positive,
-                                    DarkMessageDialog.Emphasis.PRIMARY,
-                                ) {
-                                    answered = true
-                                    onChoice(true)
-                                },
-                            ),
-                        onCancel = { if (!answered) onChoice(null) },
-                    )
-                wifiJoinDialog = dialog
-            }
-        }
+        SessionController.dialogSink = wifiDialogSink
         SessionController.ssidSink = ssidSink
         console.render(SessionController.logText())
 
@@ -2376,7 +2362,9 @@ class MainActivity : AppCompatActivity() {
         // 显式断开请用「断开连接」按钮（任意实例都能断到真管线）。
         if (SessionController.logListener === logListener) SessionController.logListener = null
         if (SessionController.uiHintSink === uiHintSinkRef) SessionController.uiHintSink = null
-        SessionController.dialogSink = null
+        wifiJoinDialog?.cancel()
+        wifiJoinDialog = null
+        if (SessionController.dialogSink === wifiDialogSink) SessionController.dialogSink = null
         if (SessionController.ssidSink === ssidSink) SessionController.ssidSink = null
     }
 }

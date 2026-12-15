@@ -9,6 +9,10 @@ import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.transport.Iap2LinkChannel
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DeviceIdentity
+import java.util.concurrent.atomic.AtomicLong
+
+// 与设备身份无关。即使配置尚未载入、无法产生 ReceiverObservation，也能区分并发的两条链路。
+private val nextLinkId = AtomicLong()
 
 /**
  * BT 控制会话核心流程（Server/Client 共用，此前两份近乎复制）：
@@ -22,7 +26,7 @@ internal fun Iap2LinkChannel.runSenderSession(
     onEndpoint: (Iap2SenderSession.CarPlayEndpoint) -> Unit,
     onWifiCredentials: (Iap2SenderSession.WifiConfiguration) -> Unit,
     onEndpointUpdate: (Iap2SenderSession.CarPlayEndpoint) -> Unit,
-    onLinkClosed: () -> Unit = {},
+    onLinkClosed: (Long) -> Unit = {},
     /** 本进程已知的车机热点 SSID（无新凭据时沿用，避免每轮拆链）。 */
     knownCarSsid: () -> String? = { null },
     /** 车机是否已在 WiFi 上发过 ctrl 邀请（无凭据时据此不拆链）。 */
@@ -34,15 +38,18 @@ internal fun Iap2LinkChannel.runSenderSession(
     /** 会话对象建好、开始 bring-up 之前回调；供退役链路时发 0xEA01（见 [retireControlLink]）。 */
     onSession: (Iap2SenderSession) -> Unit = {},
 ) {
+    val linkId = nextLinkId.incrementAndGet()
     val session =
         Iap2SenderSession(
             this,
             { line -> log(line) },
             resolveBluetoothMac(context, log),
             DeviceIdentity.deviceName(context),
-            { wifi -> if (ReceiverDetectionRuntime.isCurrent(observation)) onWifiCredentials(wifi) },
+            { wifi -> if (ReceiverDetectionRuntime.isCurrent(observation)) onWifiCredentials(wifi.copy(btLinkId = linkId)) },
             { update ->
-                if (ReceiverDetectionRuntime.isCurrent(observation)) onEndpointUpdate(update.copy(observation = observation))
+                if (ReceiverDetectionRuntime.isCurrent(observation)) {
+                    onEndpointUpdate(update.copy(observation = observation, btLinkId = linkId))
+                }
             },
             knownCarSsid,
             receiverInvited,
@@ -58,12 +65,12 @@ internal fun Iap2LinkChannel.runSenderSession(
     val endpoint = session.run(timeoutMillis)
     onGeneration(session.linkGeneration)
     if (!ReceiverDetectionRuntime.isCurrent(observation)) return
-    onEndpoint(endpoint.copy(observation = observation))
+    onEndpoint(endpoint.copy(observation = observation, btLinkId = linkId))
     // Phase 2 过渡：保持控制通道存活记录配件消息；AirPlay 配对由 onEndpoint 回调发起
     session.pumpIncomingForever()
     // 链路断开（保活泵退出）：通知主控释放「会话处理中」——否则车机拆链后重连带来的
     // 新端点会被僵尸轮次堵门（2026-10-22 奥迪 3315 真机定谳，见 SessionController.onSenderLinkClosed）
-    if (ReceiverDetectionRuntime.isCurrent(observation)) onLinkClosed()
+    if (ReceiverDetectionRuntime.isCurrent(observation)) onLinkClosed(linkId)
 }
 
 /** 退役链路时，0xEA01 交给 socket 后到关闭 RFCOMM 之间的冲刷宽限。 */

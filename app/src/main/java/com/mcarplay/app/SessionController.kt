@@ -62,7 +62,10 @@ import com.mcarplay.app.net.InviteRetryPolicy
 import com.mcarplay.app.net.StreamingInviteReconnect
 import com.mcarplay.app.net.WifiCarPlayConnector
 import com.mcarplay.app.net.WifiConnectCommand
+import com.mcarplay.app.net.WifiJoinCoordinator
+import com.mcarplay.app.net.WifiJoinCoordinator.Attempt
 import com.mcarplay.app.net.WifiSavedNetworks
+import com.mcarplay.app.net.awaitWhileActive
 import com.mcarplay.app.service.CarPlayService
 import com.mcarplay.app.service.ScreenLockMonitor
 import com.mcarplay.app.service.StreamingWifiLock
@@ -82,6 +85,7 @@ import com.mcarplay.app.video.VideoSender
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -437,8 +441,7 @@ object SessionController {
         java.util.concurrent.ConcurrentHashMap
             .newKeySet<String>()
 
-    /** WiFi 绑定互斥：auto-join 与端点交接两条路径可能同时绑定同一热点。 */
-    private val wifiBindLock = Any()
+    private val wifiJoins = WifiJoinCoordinator()
 
     private val bluetoothDiagnostics = BluetoothDiagnostics(ConnectionDiagnostics::runtimeLog)
 
@@ -593,6 +596,10 @@ object SessionController {
     /** 会话建立互斥（端点交接 → 配对 → 推流全程只允许一条）。 */
     val sessionStarting = AtomicBoolean(false)
 
+    /** 仅真正接手配对的链路可以结束该轮连接。主动拨号和车机回连可能同时存活。 */
+    @Volatile
+    private var pairingLinkId: Long? = null
+
     /**
      * 交接流程已在跑、但 AirPlayClient 尚未创建时收到的晚到端点（0x4301）。
      * 配对线程起步时取用一次后清空——此刻没有 client 可更新，丢了就白等到下一轮。
@@ -662,7 +669,10 @@ object SessionController {
      * 能走到那里说明 BT 组件仍在运行（用户取消路径 disconnect 会停组件、被端点
      * 守卫拦截），清除是安全的。
      */
-    fun onSenderLinkClosed() {
+    @Synchronized
+    fun onSenderLinkClosed(linkId: Long? = null) {
+        if (linkId != null) wifiJoins.forgetDecline(linkId)
+        if (linkId != pairingLinkId) return
         when (bluetoothDisconnectAction()) {
             ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION -> return
             ReceiverCompatibility.BluetoothLossAction.WAIT_FOR_SCREEN -> {
@@ -672,8 +682,18 @@ object SessionController {
             ReceiverCompatibility.BluetoothLossAction.END_SESSION -> Unit
         }
         if (sessionStarting.compareAndSet(true, false)) {
-            ConnectionDiagnostics.issueCurrent(DiagnosticCode.BT_LINK_CLOSED)
+            wifiJoins.cancel()
             connectCancelled = true
+            pendingEndpointUpdate = null
+            // 本轮已经失去操作新连接的资格，不能再依赖旧配对线程的 finally 解开出站探测。
+            BtSessionGate.sessionActive = false
+            currentClient?.let { client ->
+                val generation = client.connectionGeneration
+                val sender = videoSender
+                client.cancelled = true
+                Bg.run("abort-bt-pairing") { abortScreenStartup(client, generation, sender) }
+            }
+            ConnectionDiagnostics.finishCurrent(DiagnosticCode.BT_LINK_CLOSED, failed = true)
             appendLog(">>> 本轮蓝牙链路断开——释放「会话处理中」，等待车机重连端点接手")
         }
     }
@@ -762,7 +782,7 @@ object SessionController {
      * onChoice：true=positive；false=negative；null=无人应答/被关闭（调用方兜底）。
      */
     @Volatile
-    var dialogSink: ((DialogSpec, onChoice: (Boolean?) -> Unit) -> Unit)? = null
+    var dialogSink: ((DialogSpec, onChoice: (Boolean?) -> Unit) -> (() -> Unit)?)? = null
 
     private fun ensureSessionObjects(context: Context) {
         if (bluetoothServer != null) return
@@ -772,7 +792,8 @@ object SessionController {
                 WifiCarPlayConnector(context) { line -> appendLog(line) }.also { connector ->
                     // 应用专属网络被系统断开（车机熄火/离开范围）：明确告知用户，
                     // 而不是让英雄卡在「已连接」与失败之间静默摇摆
-                    connector.onNetworkLost = { ssid ->
+                    connector.onNetworkLost = lost@{ ssid ->
+                        if (connector.currentNetwork != null || boundCarSsid != ssid || isDisconnecting()) return@lost
                         ConnectionDiagnostics.issueCurrent(DiagnosticCode.WIFI_LOST)
                         boundCarSsid = null
                         phaseHint = t(R.string.sc_hotspot_lost, ssid)
@@ -1191,6 +1212,8 @@ object SessionController {
         if (disconnectCompletion != null) return
         val completed = java.util.concurrent.CountDownLatch(1)
         disconnectCompletion = completed
+        pairingLinkId = null
+        wifiJoins.cancel()
         val retiringClient = currentClient
         val retiringWifi = wifiConnector
         val retiringVideo = videoSender
@@ -1531,6 +1554,9 @@ object SessionController {
      * 因此这里必须：绑车机 WiFi → 广播 ctrl；晚于 0x4300 则双方互等死锁（Audi 实测）。
      */
     fun onWifiCredentials(wifi: Iap2SenderSession.WifiConfiguration) {
+        val epoch = wifiJoins.epoch
+        if (isDisconnecting() || (connectCancelled && !isSessionRunning())) return
+        if (sessionStarting.get() && pairingLinkId != wifi.btLinkId) return
         // 会话推流中收到的 0x5703 是冗余凭据（DiPlay 控制器周期重连会重发一轮
         // Phase 1，2026-10-15 实测「连上后自动断开」循环的推手之一）：此时再走绑定
         // 流程会 release+重绑进程网络（扰动正在推流的 socket）、force 重注册 ctrl
@@ -1545,104 +1571,87 @@ object SessionController {
         lastWifiPsk = wifi.passphrase
         lastCarWifiSsid = wifi.ssid
         ConnectionDiagnostics.milestoneCurrent(ConnectionMilestone.WIFI_CREDENTIALS, "source=0x5703")
-        phaseHint = t(R.string.sc_got_credentials)
-        appendLog(">>> 拿到车机热点凭据（0x5703）——立即绑定 WiFi + 广播 _carplay-ctrl")
-        // ctrl 广播已在 startConnection 时发布（catplay：连接前保持发布能力在线）。
-        // 这里登记 SSID 并让注册对齐一次（手机若已手动连在车机热点上、Shizuku 不可用
-        // 时这是唯一一次重注册机会）；加入热点后 bindCarWifiAndRegister 还会 force
-        // 重注册，把组播落到车机所在网络（真车实测必需）。
-        ctrlAdvertiser?.ensureForNetwork(wifi.ssid)
-        appendLog("CTRL: 广播已在启动连接时发布，此处对齐到热点 ${wifi.ssid}")
-        // 绑定与切换统一走自动加入流程：bindCurrentWifi 是「任意 WiFi 即成功」的盲绑，
-        // 手机连着公司 WiFi 时会误判已在车机热点（ctrl 广播落在错误网络 → 双方互等死锁），
-        // 必须先核对真实 SSID 再决定绑定或切换
-        autoJoinCarWifi(wifi)
+        // 车机可能在收到 ctrl 邀请应答后才发 0x4301，不能等待端点才启动入网。
+        requestWifiJoin(epoch, wifi)
     }
 
-    /**
-     * 校对真实 WiFi 并加入车机热点。**静默路径优先**（2026-10-22 起）：
-     *  1. `cmd wifi set-wifi-enabled` + `cmd wifi connect-network`（Shizuku）：系统直接
-     *     连上热点，**0 弹窗、0 用户操作**；热点被存进系统配置，下次进入范围自动重连；
-     *  2. `requestNetwork(TRANSPORT_WIFI)`（**不带 specifier**）拿到 WiFi 的 `Network`
-     *     句柄并绑定进程网络——没有 specifier 就不会弹系统确认框；
-     *  3. 各环节检查 [connectCancelled]——用户取消后不得继续跑（否则 phaseHint 被覆盖、
-     *     ctrl 广播被重新拉起，表现为「取消不了」）。
-     * 静默路径失败（Shizuku 不可用/命令行连网失败）才退回应用专属网络
-     * （`WifiNetworkSpecifier`，首次加入会弹一次系统确认框）。
-     * 全失败时回退「系统 WLAN 手动加入」指引（密码可经「去连接」复制）。
-     */
-    private fun autoJoinCarWifi(wifi: Iap2SenderSession.WifiConfiguration) {
-        Bg.run("wifi-auto-join") {
-            val internetNetwork = preferredInternetNetwork()
-            val shellReady =
-                appContext?.let { ShizukuGate.state(it) == ShizukuGate.State.READY } == true
-            appendLog(
-                "NETWORK: 互联网优先=${if (internetNetwork == InternetNetwork.CAR) "车机网络" else "手机流量"}" +
-                    "（${if (internetNetwork == InternetNetwork.CAR) "允许系统级使用车机热点" else "车机热点仅绑定本进程"}）",
-            )
-            // 1) 首选静默路径：Shizuku 命令行连网（0 弹窗）
-            if (InternetNetworkPolicy.useSystemWifi(internetNetwork, shellReady)) {
-                if (joinCarWifiSilently(wifi) is WifiCarPlayConnector.JoinResult.Joined) return@run
-                if (connectCancelled) return@run
-                // 热点已连上、只是 Network 通道没绑成：绝不能退回 specifier——那会重新
-                // 关联热点并弹系统确认框（用户看到「连上了又弹窗」）。直接中止并提示重连。
-                if (shellWifiStatus().second == wifi.ssid) {
-                    phaseHint = t(R.string.sc_bind_failed)
-                    appendLog(
-                        "WIFI: 已连在 \"${wifi.ssid}\" 但 requestNetwork 未回调——本轮中止" +
-                            "（不退回会弹窗的 specifier 路径）",
-                    )
-                    return@run
-                }
-            }
-            // 2) 回退：应用专属网络（不影响 4G/5G、不会保存为系统网络）
-            if (shellReady && shellWifiDisabled() && !waitForWifiEnabled()) return@run
-            if (connectCancelled) return@run
-            if (internetNetwork == InternetNetwork.PHONE && shellReady) {
-                appendLog("NETWORK: 手机流量优先——跳过系统级存储与 connect-network 兜底")
-            }
-            val result =
-                joinCarWifiSpecifier(
-                    wifi,
-                    allowExistingSystemWifi = InternetNetworkPolicy.allowExistingSystemWifi(internetNetwork),
-                    allowSystemFallback = InternetNetworkPolicy.allowSystemFallback(internetNetwork),
-                )
-            when (result) {
-                is WifiCarPlayConnector.JoinResult.Joined -> Unit
-
-                WifiCarPlayConnector.JoinResult.Unsupported -> {
-                    if (internetNetwork == InternetNetwork.CAR) {
-                        appendLog("WIFI: 热点安全类型 ${wifi.securityType} 无法用应用专属网络表达——退回系统级加入")
-                        legacyJoinCarWifi(wifi, shellReady)
-                    } else {
-                        appendLog("WIFI: 手机流量优先——该热点安全类型无法使用应用专属网络，请到 WLAN 手动加入")
-                        promptSpecifierFailed(wifi, shellReady)
-                    }
-                }
-
-                WifiCarPlayConnector.JoinResult.Unavailable -> promptSpecifierFailed(wifi, shellReady)
-            }
-        }
-    }
-
-    /** 端点先于 0x5703 到达（或上一轮换网失败）时的入网入口，遵循「互联网网络」偏好。 */
-    private fun joinCarWifi(
+    /** 两条入口先登记再异步执行。端点到达时复用正在进行的入网及其用户选择。 */
+    private fun requestWifiJoin(
+        epoch: Long,
         wifi: Iap2SenderSession.WifiConfiguration,
-        shellReady: Boolean,
-    ): WifiCarPlayConnector.JoinResult {
+        onBound: ((Boolean) -> Unit)? = null,
+    ) {
+        val task =
+            wifiJoins.prepare(epoch, wifi, onBound) {
+                val connector = wifiConnector ?: return@prepare false
+                if (boundCarSsid == wifi.ssid && connector.currentNetwork != null) {
+                    appendLog("WIFI: 车机热点已绑定，复用网络通道")
+                    return@prepare true
+                }
+                if (videoSender?.isRunning == true || !wifiJoins.publish(this) { boundCarSsid = null }) return@prepare false
+                try {
+                    if (onBound == null) {
+                        showWifiPhase(t(R.string.sc_got_credentials))
+                        appendLog(">>> 拿到车机热点凭据（0x5703）——立即绑定 WiFi + 广播 _carplay-ctrl")
+                        if (!cancelled) ctrlAdvertiser?.ensureForNetwork(wifi.ssid)
+                    }
+                    if (!cancelled) joinWithFallback(fromEndpoint = onBound != null)
+                    !cancelled && boundCarSsid == wifi.ssid && connector.currentNetwork != null
+                } finally {
+                    // 仍在唯一的入网工作线程内。超时、取消或异常时撤销悬挂请求，阻止迟到回调重新绑定。
+                    if (boundCarSsid == null) connector.release()
+                }
+            }
+        if (task != null) Bg.run("wifi-join") { task() }
+    }
+
+    private fun Attempt.showWifiPhase(message: String) {
+        wifiJoins.publish(this) { phaseHint = message }
+    }
+
+    private fun Attempt.joinWithFallback(fromEndpoint: Boolean) {
         val internetNetwork = preferredInternetNetwork()
-        if (!InternetNetworkPolicy.useSystemWifi(internetNetwork, shellReady)) {
-            return joinCarWifiSpecifier(
-                wifi,
-                allowExistingSystemWifi = InternetNetworkPolicy.allowExistingSystemWifi(internetNetwork),
-                allowSystemFallback = InternetNetworkPolicy.allowSystemFallback(internetNetwork),
-            )
+        val shellReady = shellWifiReady()
+        appendLog(
+            "NETWORK: 互联网优先=${if (internetNetwork == InternetNetwork.CAR) "车机网络" else "手机流量"}" +
+                "（${if (internetNetwork == InternetNetwork.CAR) "允许系统级使用车机热点" else "车机热点仅绑定本进程"}）",
+        )
+        when (joinCarWifi(shellReady, internetNetwork)) {
+            is WifiCarPlayConnector.JoinResult.Joined -> Unit
+            WifiCarPlayConnector.JoinResult.Unsupported -> {
+                if (cancelled) return
+                when {
+                    !InternetNetworkPolicy.allowSystemFallback(internetNetwork) -> promptSpecifierFailed(wifi, shellReady)
+                    fromEndpoint || !shellReady -> waitForManualWifi()
+                    else -> legacyJoinCarWifi(wifi, shellReady)
+                }
+            }
+            WifiCarPlayConnector.JoinResult.Unavailable -> promptSpecifierFailed(wifi, shellReady)
+            null -> Unit // 已在目标热点但绑定失败，或用户取消打开 WLAN。不要再触发系统确认框。
         }
-        val silent = joinCarWifiSilently(wifi)
-        if (silent is WifiCarPlayConnector.JoinResult.Joined) return silent
-        // 热点已连上但通道没绑成：不再走会弹窗的 specifier（见 autoJoinCarWifi 同款判断）
-        if (!connectCancelled && shellWifiStatus().second == wifi.ssid) return silent
-        return joinCarWifiSpecifier(wifi)
+    }
+
+    private fun Attempt.joinCarWifi(
+        shellReady: Boolean,
+        internetNetwork: InternetNetwork,
+    ): WifiCarPlayConnector.JoinResult? {
+        if (cancelled) return null
+        if (InternetNetworkPolicy.useSystemWifi(internetNetwork, shellReady)) {
+            val silent = joinCarWifiSilently(wifi)
+            if (silent is WifiCarPlayConnector.JoinResult.Joined) return silent
+            if (cancelled) return null
+            if (shellWifiStatus().second == wifi.ssid) {
+                showWifiPhase(t(R.string.sc_bind_failed))
+                appendLog("WIFI: 已在车机热点但未绑定网络通道，本轮不再请求应用专属网络")
+                return null
+            }
+        }
+        if (cancelled || (shellReady && shellWifiDisabled() && !waitForWifiEnabled())) return null
+        return joinCarWifiSpecifier(
+            wifi,
+            allowExistingSystemWifi = InternetNetworkPolicy.allowExistingSystemWifi(internetNetwork),
+            allowSystemFallback = InternetNetworkPolicy.allowSystemFallback(internetNetwork),
+        )
     }
 
     private fun preferredInternetNetwork(): InternetNetwork = appContext?.let(InternetNetworkPrefs::get) ?: InternetNetworkPrefs.DEFAULT
@@ -1666,28 +1675,17 @@ object SessionController {
      *  - 绑定只作用于**本进程的 socket**：虚拟屏里的导航/音乐是独立进程，不受影响
      *    （`bindProcessToNetwork` 不是全局/系统级操作）。
      */
-    private fun joinCarWifiSilently(wifi: Iap2SenderSession.WifiConfiguration): WifiCarPlayConnector.JoinResult {
-        // 与 specifier 兜底路径共用同一把锁：两条路径都会 release + 重绑进程网络。
-        // 持锁实现见 [joinCarWifiSilentlyLocked]。
-        return synchronized(wifiBindLock) { joinCarWifiSilentlyLocked(wifi) }
-    }
-
-    /** [joinCarWifiSilently] 的持锁实现（调用方必须持有 [wifiBindLock]）。 */
-    private fun joinCarWifiSilentlyLocked(wifi: Iap2SenderSession.WifiConfiguration): WifiCarPlayConnector.JoinResult {
+    private fun Attempt.joinCarWifiSilently(wifi: Iap2SenderSession.WifiConfiguration): WifiCarPlayConnector.JoinResult {
         val connector = wifiConnector ?: return WifiCarPlayConnector.JoinResult.Unavailable
-        if (connectCancelled) return WifiCarPlayConnector.JoinResult.Unavailable
-        val existing = connector.currentNetwork
-        if (boundCarSsid == wifi.ssid && existing != null) {
-            appendLog("WIFI: 车机热点已就绪且网络通道已绑定——跳过重复加入")
-            return WifiCarPlayConnector.JoinResult.Joined(existing)
-        }
+        if (cancelled) return WifiCarPlayConnector.JoinResult.Unavailable
         if (!ensureWifiEnabledSilently()) return WifiCarPlayConnector.JoinResult.Unavailable
-        if (connectCancelled) return WifiCarPlayConnector.JoinResult.Unavailable
+        if (cancelled) return WifiCarPlayConnector.JoinResult.Unavailable
         val current = shellWifiStatus().second
+        if (cancelled) return WifiCarPlayConnector.JoinResult.Unavailable
         if (current == wifi.ssid) {
             appendLog("WIFI: 手机已连在车机热点 \"${wifi.ssid}\"——直接建立网络通道并绑定")
         } else {
-            phaseHint = t(R.string.sc_silent_join, wifi.ssid)
+            showWifiPhase(t(R.string.sc_silent_join, wifi.ssid))
             appendLog(
                 ">>> 静默加入车机热点 \"${wifi.ssid}\"（cmd wifi connect-network，0 弹窗；" +
                     "当前 ${current ?: "未连接"}）",
@@ -1709,7 +1707,7 @@ object SessionController {
                 return WifiCarPlayConnector.JoinResult.Unavailable
             }
         }
-        if (connectCancelled) return WifiCarPlayConnector.JoinResult.Unavailable
+        if (cancelled) return WifiCarPlayConnector.JoinResult.Unavailable
         val bound = bindCarWifiAndRegister(wifi.ssid)
         val network = connector.currentNetwork
         return if (bound && network != null) {
@@ -1720,8 +1718,9 @@ object SessionController {
     }
 
     /** WLAN 关着时经 Shizuku 直接打开（`cmd wifi set-wifi-enabled`），返回是否已开启。 */
-    private fun ensureWifiEnabledSilently(): Boolean {
+    private fun Attempt.ensureWifiEnabledSilently(): Boolean {
         if (!shellWifiDisabled()) return true
+        if (cancelled) return false
         appendLog("WIFI: WLAN 未开启——经 Shizuku 打开（cmd wifi set-wifi-enabled enabled，免手动）")
         val result = Shell.exec("cmd wifi set-wifi-enabled enabled", 8_000L)
         if (!result.ok) {
@@ -1729,9 +1728,9 @@ object SessionController {
             return false
         }
         val deadline = android.os.SystemClock.uptimeMillis() + WIFI_ENABLE_WAIT_MS
-        while (android.os.SystemClock.uptimeMillis() < deadline && !connectCancelled) {
+        while (android.os.SystemClock.uptimeMillis() < deadline && !cancelled) {
             if (!shellWifiDisabled()) return true
-            Thread.sleep(500)
+            if (awaitCancellation(500)) return false
         }
         if (shellWifiDisabled()) {
             appendLog("WIFI: 等待 WLAN 开启超时（${WIFI_ENABLE_WAIT_MS / 1000}s）")
@@ -1741,7 +1740,7 @@ object SessionController {
     }
 
     /** 轮询 `cmd wifi status` 直到关联到 [ssid]（可取消）。 */
-    private fun waitForCarSsid(
+    private fun Attempt.waitForCarSsid(
         ssid: String,
         timeoutMs: Long,
     ): Boolean {
@@ -1749,7 +1748,7 @@ object SessionController {
         var lastLogAt = 0L
         var current: String? = null
         while (android.os.SystemClock.uptimeMillis() < deadline) {
-            if (connectCancelled) return false
+            if (cancelled) return false
             current = shellWifiStatus().second
             if (current == ssid) {
                 appendLog("WIFI: 已切到车机热点 \"$ssid\"")
@@ -1758,10 +1757,10 @@ object SessionController {
             val now = android.os.SystemClock.uptimeMillis()
             if (now - lastLogAt >= 3_000L) {
                 lastLogAt = now
-                phaseHint = t(R.string.sc_switching, ssid)
+                showWifiPhase(t(R.string.sc_switching, ssid))
                 appendLog("WIFI: 等待切换到 \"$ssid\"（当前 ${current ?: "未连接"}）…")
             }
-            Thread.sleep(500)
+            if (awaitCancellation(500)) return false
         }
         appendLog("WIFI: 等待切换到 \"$ssid\" 超时（当前 ${current ?: "未连接"}）")
         return false
@@ -1775,58 +1774,47 @@ object SessionController {
      * 也因此不再询问「清除系统里保存的同名热点」——静默路径本来就会把热点存进
      * 系统配置（这是设计，不是旧版本残留）。
      */
-    private fun joinCarWifiSpecifier(
+    private fun Attempt.joinCarWifiSpecifier(
         wifi: Iap2SenderSession.WifiConfiguration,
         allowExistingSystemWifi: Boolean = true,
         allowSystemFallback: Boolean = true,
     ): WifiCarPlayConnector.JoinResult {
         val connector = wifiConnector ?: return WifiCarPlayConnector.JoinResult.Unavailable
+        if (cancelled) return WifiCarPlayConnector.JoinResult.Unavailable
         if (allowExistingSystemWifi && connector.isConnectedTo(wifi.ssid)) {
             appendLog("WIFI: 系统已连接同一局域网 \"${wifi.ssid}\"——直接绑定现有 Wi-Fi，跳过加入请求")
             val existing = bindExistingCarWifi(connector, wifi.ssid)
-            if (connectCancelled || wifiConnector !== connector) return WifiCarPlayConnector.JoinResult.Unavailable
+            if (cancelled || wifiConnector !== connector) return WifiCarPlayConnector.JoinResult.Unavailable
             if (existing != null) {
-                boundCarSsid = wifi.ssid
-                phaseHint = t(R.string.sc_bound_existing)
-                ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = existing)
+                if (!publishWifiBinding(existing, R.string.sc_bound_existing)) return WifiCarPlayConnector.JoinResult.Unavailable
                 appendLog(">>> 现有 Wi-Fi 已绑定，ctrl 广播已重新注册，等待车机邀请")
                 return WifiCarPlayConnector.JoinResult.Joined(existing)
             }
             appendLog("WIFI: 检测到同一局域网，但现有 Wi-Fi 网络通道绑定失败——继续尝试专用网络")
         }
-        phaseHint = t(R.string.sc_joining_no_data, wifi.ssid)
+        showWifiPhase(t(R.string.sc_joining_no_data, wifi.ssid))
         appendLog(
             ">>> 以应用专属网络加入 \"${wifi.ssid}\"（不保存为系统 WiFi，其它应用继续走 4G/5G）",
         )
+        if (cancelled) return WifiCarPlayConnector.JoinResult.Unavailable
         val result =
-            synchronized(wifiBindLock) {
-                val existing = connector.currentNetwork
-                if (boundCarSsid == wifi.ssid && existing != null) {
-                    appendLog("WIFI: 应用专属网络已在位——跳过重复加入")
-                    WifiCarPlayConnector.JoinResult.Joined(existing)
-                } else {
-                    connector.joinCarPlayNetwork(
-                        ssid = wifi.ssid,
-                        passphrase = wifi.passphrase,
-                        securityType = wifi.securityType,
-                        timeoutMillis = SPECIFIER_JOIN_TIMEOUT_MS,
-                        isCancelled = { connectCancelled || wifiConnector !== connector },
-                        quickFallback = if (allowSystemFallback) ({ specifierQuickFallback(wifi) }) else null,
-                        deepFallback = if (allowSystemFallback) ({ specifierDeepFallback(wifi) }) else null,
-                        userChoicePending = { requestedAt ->
-                            WifiCarPlayConnector.isUserChoicePending(uiPausedAtMs, uiStopped, requestedAt)
-                        },
-                    )
-                }
-            }
-        if (connectCancelled || wifiConnector !== connector) return WifiCarPlayConnector.JoinResult.Unavailable
+            connector.joinCarPlayNetwork(
+                ssid = wifi.ssid,
+                passphrase = wifi.passphrase,
+                securityType = wifi.securityType,
+                timeoutMillis = SPECIFIER_JOIN_TIMEOUT_MS,
+                isCancelled = { cancelled || wifiConnector !== connector },
+                quickFallback = if (allowSystemFallback) ({ specifierQuickFallback(wifi) }) else null,
+                deepFallback = if (allowSystemFallback) ({ specifierDeepFallback(wifi) }) else null,
+                userChoicePending = { requestedAt ->
+                    WifiCarPlayConnector.isUserChoicePending(uiPausedAtMs, uiStopped, requestedAt)
+                },
+            )
+        if (cancelled || wifiConnector !== connector) return WifiCarPlayConnector.JoinResult.Unavailable
         if (result is WifiCarPlayConnector.JoinResult.Joined) {
-            boundCarSsid = wifi.ssid
-            phaseHint = t(R.string.sc_joined)
-            // 关键时机：bindProcessToNetwork 完成后再注册，车机才能看到 ctrl 广播
-            ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = connector.currentNetwork)
+            if (!publishWifiBinding(result.network)) return WifiCarPlayConnector.JoinResult.Unavailable
             appendLog(">>> WiFi 已加入车机热点（应用专属网络），ctrl 广播已重新注册，等待车机 ctrl 邀请")
-        } else if (allowExistingSystemWifi && !connectCancelled) {
+        } else if (allowExistingSystemWifi && !cancelled) {
             appendLog("WIFI: 应用专属网络加入未成功（${result.javaClass.simpleName}）")
             // 兜底：系统里保存过该热点时，系统可能已自动全局连上它——specifier 挂起
             // 的形态下这条近路反而最稳（2026-10-22 真机：用户选「保留系统网络」+
@@ -1835,12 +1823,10 @@ object SessionController {
             if (currentSsid == wifi.ssid) {
                 appendLog("WIFI: 系统当前已连着 \"$currentSsid\"——直接绑定现有连接（保存网络自动连上的近路）")
                 // bindCurrentWifi 异步回调：短等绑定完成（回调很快，系统已在网）
-                if (bindExistingCarWifi(connector, wifi.ssid) != null) {
-                    boundCarSsid = wifi.ssid
-                    phaseHint = t(R.string.sc_joined)
-                    ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = connector.currentNetwork)
+                val network = bindExistingCarWifi(connector, wifi.ssid)
+                if (network != null && publishWifiBinding(network)) {
                     appendLog(">>> WiFi 已绑定现有 \"$currentSsid\" 连接，ctrl 广播已重新注册")
-                    return WifiCarPlayConnector.JoinResult.Joined(connector.currentNetwork!!)
+                    return WifiCarPlayConnector.JoinResult.Joined(network)
                 }
                 appendLog("WIFI: 绑定现有连接未成功——按失败处理")
             }
@@ -1866,15 +1852,13 @@ object SessionController {
      *
      * @return 已绑定并可直接使用的网络；null = 未命中（调用方继续重发 specifier）。
      */
-    private fun specifierQuickFallback(wifi: Iap2SenderSession.WifiConfiguration): Network? {
+    private fun Attempt.specifierQuickFallback(wifi: Iap2SenderSession.WifiConfiguration): Network? {
         if (!shellWifiReady()) return null
         val connector = wifiConnector ?: return null
         val current = shellWifiStatus().second
         if (current != wifi.ssid) return null
         appendLog("WIFI: 系统已连着 \"$current\"——直接绑定（快速兜底）")
-        val network = bindExistingCarWifi(connector, wifi.ssid)
-        if (network != null) boundCarSsid = wifi.ssid
-        return network
+        return bindExistingCarWifi(connector, wifi.ssid)
     }
 
     /**
@@ -1893,7 +1877,7 @@ object SessionController {
      * ——connect-network 只是幂等复连，**不登记**清理，否则会话末会把用户决定保留
      * 的网络删掉（违背「绝不擅自删除」）。
      */
-    private fun specifierDeepFallback(wifi: Iap2SenderSession.WifiConfiguration): Network? {
+    private fun Attempt.specifierDeepFallback(wifi: Iap2SenderSession.WifiConfiguration): Network? {
         if (!shellWifiReady()) return null
         val connector = wifiConnector ?: return null
         appendLog(
@@ -1901,6 +1885,7 @@ object SessionController {
                 "（本轮窗口大概率已过，为下一轮占位）",
         )
         val preExisting = savedNetworkIds(wifi.ssid).isNotEmpty()
+        if (cancelled) return null
         val security =
             if (wifi.passphrase.isEmpty()) "open" else "wpa2 ${shellQuote(wifi.passphrase)}"
         val r = Shell.exec("cmd wifi connect-network ${shellQuote(wifi.ssid)} $security", 10_000L)
@@ -1916,12 +1901,11 @@ object SessionController {
         }
         // 轮询切网完成（断旧网/关联/DHCP，实测 2-10s）
         repeat(30) {
-            if (connectCancelled) return null
-            Thread.sleep(300)
+            if (cancelled) return null
+            if (awaitCancellation(300)) return null
             if (shellWifiStatus().second == wifi.ssid) {
                 val network = bindExistingCarWifi(connector, wifi.ssid)
                 if (network != null) {
-                    boundCarSsid = wifi.ssid
                     appendLog("WIFI: connect-network 已连上 \"${wifi.ssid}\"")
                 }
                 return network
@@ -1932,24 +1916,41 @@ object SessionController {
     }
 
     /** 绑定当前已连接的 WiFi 并短等绑定完成（兜底路径共用）。返回绑定的网络或 null。 */
-    private fun bindExistingCarWifi(
+    private fun Attempt.bindExistingCarWifi(
         connector: WifiCarPlayConnector,
         ssid: String,
         verifySsid: Boolean = true,
+        timeoutMs: Long = 3_000L,
     ): Network? {
-        var boundOk = false
-        // ssidHint：绑定断开（熄火）时经 onNetworkLost 通知会话层——兜底入网是主路径，
-        // 不通知的话英雄卡停在「已连接」、会话拖到心跳超时才死
-        connector.bindCurrentWifi(ssid, expectedSsid = ssid.takeIf { verifySsid }) { boundOk = it }
-        val waitUntil = SystemClock.uptimeMillis() + 3_000
-        while (!boundOk &&
-            connector.currentNetwork == null &&
-            SystemClock.uptimeMillis() < waitUntil &&
-            !connectCancelled
-        ) {
-            Thread.sleep(100)
+        if (cancelled) return null
+        val latch = CountDownLatch(1)
+        var bound = false
+        connector.bindCurrentWifi(ssid, expectedSsid = ssid.takeIf { verifySsid }) { ok ->
+            bound = ok
+            latch.countDown()
         }
-        return connector.currentNetwork
+        if (latch.awaitWhileActive(timeoutMs) { !cancelled } && bound && !cancelled) {
+            return connector.currentNetwork
+        }
+        connector.release()
+        return null
+    }
+
+    /** 只有当前入网任务能发布绑定。mDNS 注册可能阻塞，必须放在状态锁外。 */
+    private fun Attempt.publishWifiBinding(
+        network: Network,
+        @StringRes hint: Int = R.string.sc_joined,
+    ): Boolean {
+        if (cancelled || wifiConnector?.currentNetwork != network) return false
+        val message = t(hint)
+        val published =
+            wifiJoins.publish(this) {
+                boundCarSsid = wifi.ssid
+                phaseHint = message
+            }
+        if (!published || cancelled) return false
+        ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = network)
+        return !cancelled && wifiConnector?.currentNetwork == network
     }
 
     /** 会话终态清理 shell 兜底存的系统网络（[disconnect] 与推流 onEnded 共用）。 */
@@ -1980,7 +1981,7 @@ object SessionController {
      *
      * 阻塞直到用户选择（[JOIN_DIALOG_TIMEOUT_S] 超时按「保留」处理——不做破坏性动作）。
      */
-    private fun promptForgetSavedNetworkIfAny(ssid: String) {
+    private fun Attempt.promptForgetSavedNetworkIfAny(ssid: String) {
         if (!forgetPromptHandled.add(ssid)) return
         val ids = savedNetworkIds(ssid)
         if (ids.isEmpty()) return
@@ -1998,7 +1999,7 @@ object SessionController {
                     negative = t(R.string.sc_saved_keep),
                 ),
             )
-        if (connectCancelled) return
+        if (cancelled) return
         when (forget) {
             true -> {
                 ids.forEach { id ->
@@ -2027,7 +2028,7 @@ object SessionController {
     }
 
     /** WiFi 未开启时的引导与等待；true = 已开启可继续。 */
-    private fun waitForWifiEnabled(): Boolean {
+    private fun Attempt.waitForWifiEnabled(): Boolean {
         val open =
             askWifiJoinChoice(
                 DialogSpec(
@@ -2036,8 +2037,9 @@ object SessionController {
                     positive = t(R.string.sc_open_wifi_settings),
                     negative = t(R.string.sc_cancel),
                 ),
+                negativeCancels = true,
             )
-        if (connectCancelled) return false
+        if (cancelled) return false
         when (open) {
             true -> {
                 openWlanSettings()
@@ -2045,32 +2047,29 @@ object SessionController {
             }
 
             false -> {
-                phaseHint = t(R.string.sc_cancelled_wifi_needed)
+                showWifiPhase(t(R.string.sc_cancelled_wifi_needed))
                 appendLog("WIFI: 用户取消——自动加入中止（WiFi 未开启）")
                 return false
             }
 
             null -> {
-                phaseHint = t(R.string.sc_wifi_off_needed)
+                showWifiPhase(t(R.string.sc_wifi_off_needed))
                 appendLog("WIFI: 弹窗无人应答——自动加入中止（WiFi 未开启）")
                 return false
             }
         }
         var waited = 0
-        while (shellWifiDisabled() && waited < WLAN_WAIT_TIMEOUT_MS && !connectCancelled) {
+        while (shellWifiDisabled() && waited < WLAN_WAIT_TIMEOUT_MS && !cancelled) {
             if (waited == 0) {
-                phaseHint = t(R.string.sc_waiting_wifi)
+                showWifiPhase(t(R.string.sc_waiting_wifi))
                 appendLog("WIFI: 等待用户打开 WLAN（最长 120 秒，取消连接可中止）")
             }
-            Thread.sleep(2_000)
+            if (awaitCancellation(2_000)) return false
             waited += 2_000
         }
-        if (connectCancelled) {
-            phaseHint = t(R.string.sc_cancelled)
-            return false
-        }
+        if (cancelled) return false
         if (shellWifiDisabled()) {
-            phaseHint = t(R.string.sc_wifi_off)
+            showWifiPhase(t(R.string.sc_wifi_off))
             appendLog("WIFI: 等待超时 WiFi 仍未开启——自动加入中止，请打开 WLAN 后重新连接")
             return false
         }
@@ -2078,11 +2077,11 @@ object SessionController {
     }
 
     /** 静默路径与应用专属网络都失败：让用户重试或转手动连接。 */
-    private fun promptSpecifierFailed(
+    private fun Attempt.promptSpecifierFailed(
         wifi: Iap2SenderSession.WifiConfiguration,
         shellReady: Boolean,
     ) {
-        if (connectCancelled) return
+        if (cancelled) return
         val choice =
             askWifiJoinChoice(
                 DialogSpec(
@@ -2093,20 +2092,22 @@ object SessionController {
                     negative = t(R.string.sc_open_wifi_settings),
                 ),
             )
-        if (connectCancelled) return
+        if (cancelled) return
         when (choice) {
             true -> {
-                when (val retry = joinCarWifi(wifi, shellReady)) {
+                val preference = preferredInternetNetwork()
+                when (val result = joinCarWifi(shellReady, preference)) {
+                    null -> return
                     is WifiCarPlayConnector.JoinResult.Joined -> Unit
-                    WifiCarPlayConnector.JoinResult.Unsupported ->
-                        if (preferredInternetNetwork() == InternetNetwork.CAR) {
+                    WifiCarPlayConnector.JoinResult.Unsupported, WifiCarPlayConnector.JoinResult.Unavailable -> {
+                        if (result == WifiCarPlayConnector.JoinResult.Unsupported &&
+                            InternetNetworkPolicy.allowSystemFallback(preference)
+                        ) {
                             legacyJoinCarWifi(wifi, shellReady)
-                        } else {
-                            appendLog("NETWORK: 手机流量优先——无法使用应用专属网络，转手动 WLAN 指引")
-                            manualJoinCarWifi(wifi)
+                            return
                         }
-                    WifiCarPlayConnector.JoinResult.Unavailable -> {
-                        phaseHint = t(R.string.sc_join_failed_manual)
+                        // 手机流量优先时，「重试」不能替用户选择手动切换系统 Wi-Fi。
+                        showWifiPhase(t(R.string.sc_join_failed_manual))
                         appendLog("WIFI: 重试仍未加入 \"${wifi.ssid}\"——请到系统 WLAN 手动连接")
                     }
                 }
@@ -2115,14 +2116,14 @@ object SessionController {
             false -> manualJoinCarWifi(wifi)
 
             null -> {
-                phaseHint = t(R.string.sc_join_failed_retry)
+                showWifiPhase(t(R.string.sc_join_failed_retry))
                 appendLog("WIFI: 弹窗无人应答——自动加入中止")
             }
         }
     }
 
     /** 手动兜底：密码进剪贴板 + 跳 WLAN 设置，轮询用户是否连上。 */
-    private fun manualJoinCarWifi(wifi: Iap2SenderSession.WifiConfiguration) {
+    private fun Attempt.manualJoinCarWifi(wifi: Iap2SenderSession.WifiConfiguration) {
         val connector = wifiConnector
         if (connector != null && connector.hasExistingWifi() && connector.currentWifiSsid() == null) {
             val useCurrent =
@@ -2135,40 +2136,25 @@ object SessionController {
                         negative = t(R.string.sc_open_wifi_settings),
                     ),
                 )
-            if (connectCancelled || useCurrent == null) return
+            if (cancelled || useCurrent == null) return
             if (useCurrent) {
                 // The user explicitly confirmed Same-LAN; do not require location access to read the SSID.
-                val network =
-                    synchronized(wifiBindLock) {
-                        bindExistingCarWifi(connector, wifi.ssid, verifySsid = false)
-                    }
-                if (network != null) {
-                    boundCarSsid = wifi.ssid
-                    phaseHint = t(R.string.sc_bound_current)
-                    ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = network)
+                val network = bindExistingCarWifi(connector, wifi.ssid, verifySsid = false)
+                if (network != null && publishWifiBinding(network, R.string.sc_bound_current)) {
                     appendLog("WIFI: 用户确认同一局域网，已绑定当前 Wi-Fi（$network）")
                     return
                 }
             }
         }
-        copyHotspotPsk(wifi.passphrase)
+        if (cancelled) return
+        if (wifi.passphrase.isNotEmpty()) copyHotspotPsk(wifi.passphrase)
         openWlanSettings()
-        phaseHint = t(R.string.sc_connect_in_settings, wifi.ssid)
+        showWifiPhase(t(R.string.sc_connect_in_settings, wifi.ssid))
         appendLog(
             "WIFI: 用户选择手动连接——等待 WLAN 连上 \"${wifi.ssid}\"（最长 120 秒）；" +
                 "注意：手动连接会把该热点保存为系统网络，若它没有互联网可能影响移动数据",
         )
-        val manualDeadline = android.os.SystemClock.uptimeMillis() + WLAN_WAIT_TIMEOUT_MS
-        while (android.os.SystemClock.uptimeMillis() < manualDeadline) {
-            if (connectCancelled) return
-            Thread.sleep(5_000)
-            if (shellWifiStatus().second == wifi.ssid) {
-                bindCarWifiAndRegister(wifi.ssid)
-                return
-            }
-        }
-        phaseHint = t(R.string.sc_join_aborted, wifi.ssid)
-        appendLog("WIFI: 手动连接等待超时——自动加入中止")
+        waitForManualWifi(settingsOpened = true)
     }
 
     /**
@@ -2176,12 +2162,12 @@ object SessionController {
      * 系统级保存并切换。注意这会保存热点为系统网络——无互联网时可能影响移动数据，
      * 只作为兼容兜底。
      */
-    private fun legacyJoinCarWifi(
+    private fun Attempt.legacyJoinCarWifi(
         wifi: Iap2SenderSession.WifiConfiguration,
         shellReady: Boolean,
     ) {
         if (!shellReady) {
-            phaseHint = t(R.string.sc_not_on_hotspot, wifi.ssid)
+            showWifiPhase(t(R.string.sc_not_on_hotspot, wifi.ssid))
             appendLog(
                 ">>> 手机不在车机热点 \"${wifi.ssid}\" 且 Shizuku 未就绪（无法自动加入）——" +
                     "请到 系统设置>WLAN 手动加入（密码可点「去连接」复制）",
@@ -2189,12 +2175,13 @@ object SessionController {
             return
         }
         val current = shellWifiStatus().second
+        if (cancelled) return
         if (current == wifi.ssid) {
             appendLog("WIFI: 手机已在车机热点 \"$current\"——直接绑定")
             bindCarWifiAndRegister(wifi.ssid)
             return
         }
-        if (connectCancelled) return
+        if (cancelled) return
         val choice =
             askWifiJoinChoice(
                 DialogSpec(
@@ -2205,40 +2192,41 @@ object SessionController {
                     negative = t(R.string.sc_open_wifi_settings),
                 ),
             )
-        if (connectCancelled) return
+        if (cancelled) return
         if (choice == false) {
             manualJoinCarWifi(wifi)
             return
         }
         if (choice == null) {
-            phaseHint = t(R.string.sc_join_failed_retry)
+            showWifiPhase(t(R.string.sc_join_failed_retry))
             appendLog("WIFI: 弹窗无人应答——自动加入中止")
             return
         }
-        phaseHint = t(R.string.sc_auto_joining, wifi.ssid)
+        showWifiPhase(t(R.string.sc_auto_joining, wifi.ssid))
         appendLog(
             ">>> 手机当前 WiFi: ${current ?: "未连接"}（非车机热点）——" +
                 "经 Shizuku 自动切换到 \"${wifi.ssid}\"",
         )
-        if (connectCancelled) return
+        if (cancelled) return
         val result =
             Shell.exec(
                 WifiConnectCommand.build(wifi.ssid, wifi.passphrase, wifi.securityType),
                 10_000L,
             )
+        if (cancelled) return
         if (!result.ok) {
-            phaseHint = t(R.string.sc_auto_join_failed, wifi.ssid)
+            showWifiPhase(t(R.string.sc_auto_join_failed, wifi.ssid))
             appendLog(
                 "WIFI: connect-network 失败（${result.output.take(80).ifEmpty { "exit=${result.exitCode}" }}）" +
                     "——请到 系统设置>WLAN 手动加入（密码可点「去连接」复制）",
             )
             return
         }
-        phaseHint = t(R.string.sc_joining_may_revert, wifi.ssid)
+        showWifiPhase(t(R.string.sc_joining_may_revert, wifi.ssid))
         appendLog("WIFI: connect-network 已发起（自动保存网络，等待切换…）")
         // 系统切换是异步的（断开当前网/扫描/关联/DHCP，2-10 秒）：轮询 SSID 确认。
         repeat(20) {
-            if (connectCancelled) {
+            if (cancelled) {
                 appendLog("WIFI: 自动加入已取消（用户断开）")
                 return
             }
@@ -2253,9 +2241,9 @@ object SessionController {
                 bindCarWifiAndRegister(wifi.ssid)
                 return
             }
-            Thread.sleep(800)
+            if (awaitCancellation(800)) return
         }
-        phaseHint = t(R.string.sc_not_staying, wifi.ssid)
+        showWifiPhase(t(R.string.sc_not_staying, wifi.ssid))
         uiHintSink?.invoke(t(R.string.sc_not_staying_hint, wifi.ssid))
         appendLog(
             ">>> WiFi 自动加入超时（可能被系统切回原 WiFi）——" +
@@ -2266,9 +2254,6 @@ object SessionController {
     /**
      * 绑定当前 WiFi（应为车机热点）并重注册 ctrl 广播；绑定超时给出指引。
      *
-     * 绑定动作用 [wifiBindLock] 串行化：auto-join 线程与端点交接线程都可能触发，
-     * 并发调用 bindCurrentWifi 会互相 release（解绑瞬间 mDNS 广播直接失效）。
-     *
      * 等待窗口 [WIFI_BIND_WAIT_S] 必须够长：`requestNetwork(WIFI)` 的 onAvailable
      * 在「手机还没连上任何 WiFi、用户正在系统设置里手动加入热点」时，要等到真正
      * 关联+DCHP 完成才回调。旧值 5s 在奥迪实测中是致命竞态——20:02:09.352 判定
@@ -2277,73 +2262,71 @@ object SessionController {
      *
      * @return 进程网络是否绑定成功
      */
-    private fun bindCarWifiAndRegister(ssid: String): Boolean {
-        var bound = false
-        synchronized(wifiBindLock) {
-            // 另一个路径已经绑定同一热点：别再走一遍 release+requestNetwork
-            if (boundCarSsid == ssid && wifiConnector?.currentNetwork != null) {
-                bound = true
-            } else {
-                val latch = java.util.concurrent.CountDownLatch(1)
-                // This caller verified the live SSID through `cmd wifi status`.
-                // Do not depend on transportInfo SSID visibility here: a LAN-only
-                // Wi-Fi without Internet must still produce an onAvailable match.
-                wifiConnector?.bindCurrentWifi(ssid) { ok ->
-                    bound = ok
-                    latch.countDown()
-                }
-                // 分片等待：期间用户取消要能立刻退出，不必等满窗口
-                val deadline = android.os.SystemClock.uptimeMillis() + WIFI_BIND_WAIT_S * 1_000
-                while (!connectCancelled &&
-                    bound.not() &&
-                    android.os.SystemClock.uptimeMillis() < deadline
-                ) {
-                    if (latch.await(200, java.util.concurrent.TimeUnit.MILLISECONDS)) break
-                }
-                if (bound) boundCarSsid = ssid
-            }
-        }
-        if (bound && !connectCancelled) {
-            phaseHint = t(R.string.sc_joined)
-            // 关键时机：bindProcessToNetwork 完成后再注册，车机才能看到 ctrl 广播
-            ctrlAdvertiser?.ensureForNetwork(ssid, force = true, network = wifiConnector?.currentNetwork)
+    private fun Attempt.bindCarWifiAndRegister(ssid: String): Boolean {
+        val connector = wifiConnector ?: return false
+        // Shizuku 已核对 SSID 或车机已在当前网络发出邀请，不依赖系统返回的可见 SSID。
+        val network = bindExistingCarWifi(connector, ssid, verifySsid = false, timeoutMs = WIFI_BIND_WAIT_S * 1_000)
+        if (network != null && publishWifiBinding(network)) {
             appendLog(">>> WiFi 已绑定车机热点，ctrl 广播已重新注册，等待车机 ctrl 邀请（随后才回 0x4301）")
-        } else if (!connectCancelled) {
-            phaseHint = t(R.string.sc_bind_channel_failed, ssid)
-            appendLog(
-                ">>> 等待 ${WIFI_BIND_WAIT_S}s 仍未拿到 \"$ssid\" 的 WiFi 网络句柄——" +
-                    "请确认 WLAN 已连上该热点后重新连接",
-            )
+            return true
         }
-        return bound
+        if (!cancelled) {
+            showWifiPhase(t(R.string.sc_bind_channel_failed, ssid))
+            appendLog(">>> 未拿到车机热点的 WiFi 网络句柄——请确认 WLAN 已连上该热点后重新连接")
+        }
+        return false
     }
+
+    private fun Attempt.askWifiJoinChoice(
+        spec: DialogSpec,
+        negativeCancels: Boolean = false,
+    ): Boolean? =
+        askWifiJoinChoice(spec, isActive = { !cancelled }) { result ->
+            if (result == null || (negativeCancels && !result)) wifiJoins.decline(this)
+        }
 
     /**
      * 弹窗询问用户（阻塞调用线程直到选择/关闭/90 秒超时）：
      * true=positive；false=negative；null=无人应答（调用方决定兜底）。
      */
-    private fun askWifiJoinChoice(spec: DialogSpec): Boolean? {
-        val latch = java.util.concurrent.CountDownLatch(1)
+    private fun askWifiJoinChoice(
+        spec: DialogSpec,
+        isActive: () -> Boolean,
+        onAnswer: (Boolean?) -> Unit = {},
+    ): Boolean? {
+        if (!isActive()) return null
+        val latch = CountDownLatch(1)
+        val pending = AtomicBoolean(true)
         var choice: Boolean? = null
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
+        // 只在主线程读写。超时或取消时关闭原来的对话框，不能误关下一轮的窗口。
+        var dismiss: (() -> Unit)? = null
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        handler.post {
             val sink = dialogSink
-            if (sink == null) {
-                // 无 UI 宿主（Activity 销毁窗口）：宁可中止也不默认替用户决定加入
+            if (!pending.get() || !isActive() || sink == null || uiStopped) {
                 latch.countDown()
                 return@post
             }
-            sink(spec) { result ->
-                choice = result
-                latch.countDown()
-            }
+            dismiss =
+                sink(spec) { result ->
+                    if (pending.compareAndSet(true, false)) {
+                        if (isActive()) onAnswer(result)
+                        choice = result
+                        latch.countDown()
+                    }
+                }
         }
-        latch.await(JOIN_DIALOG_TIMEOUT_S, java.util.concurrent.TimeUnit.SECONDS)
-        return choice
+        return try {
+            if (latch.awaitWhileActive(JOIN_DIALOG_TIMEOUT_S * 1_000, isActive)) choice else null
+        } finally {
+            if (pending.getAndSet(false)) handler.post { dismiss?.invoke() }
+        }
     }
 
-    private fun openWlanSettings() {
+    private fun Attempt.openWlanSettings() {
         appContext?.let { ctx ->
             android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (cancelled) return@post
                 runCatching {
                     ctx.startActivity(
                         android.content
@@ -2356,9 +2339,10 @@ object SessionController {
     }
 
     /** 热点密码复制到剪贴板（手动到 WLAN 页连接时粘贴），并提示用户。 */
-    private fun copyHotspotPsk(passphrase: String) {
+    private fun Attempt.copyHotspotPsk(passphrase: String) {
         appContext?.let { ctx ->
             android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (cancelled) return@post
                 runCatching {
                     com.mcarplay.app.util
                         .copySensitiveText(ctx, "carplay-wifi", passphrase)
@@ -2411,6 +2395,7 @@ object SessionController {
     private fun awaitCtrlInvite(
         ssid: String,
         timeoutMillis: Long,
+        isCancelled: () -> Boolean,
     ): Boolean {
         val advertiser = ctrlAdvertiser
         val deadline = android.os.SystemClock.uptimeMillis() + timeoutMillis
@@ -2418,7 +2403,7 @@ object SessionController {
         var lastLogAt = startedAt
         var reannouncedAt = 0L
         while (android.os.SystemClock.uptimeMillis() < deadline) {
-            if (connectCancelled) return false
+            if (isCancelled()) return false
             val invites = advertiser?.inviteCount ?: 0
             val now = android.os.SystemClock.uptimeMillis()
             when (
@@ -2454,6 +2439,7 @@ object SessionController {
                             (if (advertisedAt > 0L) "广播可见 ${now - advertisedAt}ms 仍无邀请" else "${now - startedAt}ms 未确认广播可见") +
                             "——强制重新公告一次（catplay 同款 force_announce）",
                     )
+                    if (isCancelled()) return false
                     ctrlAdvertiser?.ensureForNetwork(ssid, force = true, network = wifiConnector?.currentNetwork)
                 }
 
@@ -2962,6 +2948,7 @@ object SessionController {
         }
         val client = currentClient
         if (sessionStarting.get()) {
+            if (pairingLinkId != endpoint.btLinkId) return
             if (client != null && client.pairingInProgress) {
                 // 合并而非替换：0x4301 可能不带 IPv4（Audi MMI 9310 实测端点解析依赖
                 // mDNS/网关），直接替换会把已解析到的地址抹掉，配对循环反而连不上。
@@ -2975,7 +2962,10 @@ object SessionController {
                     },
                 )
             } else {
-                pendingEndpointUpdate = endpoint
+                synchronized(this) {
+                    if (connectCancelled || !sessionStarting.get() || pairingLinkId != endpoint.btLinkId) return
+                    pendingEndpointUpdate = endpoint
+                }
                 appendLog(">>> [$source] 0x4301 晚到（交接尚未创建配对客户端）——暂存，配对起步时采用")
             }
             return
@@ -2991,8 +2981,11 @@ object SessionController {
 
     /** 把交接期间暂存的晚到端点并入新建的客户端（建 client 与收到 0x4301 的竞态窗口）。 */
     private fun drainPendingEndpoint(client: AirPlayClient) {
-        val late = pendingEndpointUpdate ?: return
-        pendingEndpointUpdate = null
+        val late =
+            synchronized(this) {
+                if (client !== currentClient || connectCancelled) return
+                pendingEndpointUpdate.also { pendingEndpointUpdate = null }
+            } ?: return
         if (client.updateEndpoint(preferEndpoint(late, client.currentEndpoint), "交接期间晚到 0x4301")) {
             appendLog("AIRPLAY: 交界窗口的 0x4301 端点已并入配对客户端")
         }
@@ -3009,13 +3002,21 @@ object SessionController {
     private fun watchForPendingStartSession(
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         source: String,
+        wifiEpoch: Long,
     ) {
+        fun pending(): Boolean =
+            wifiEpoch == wifiJoins.epoch &&
+                pairingLinkId == endpoint.btLinkId &&
+                !connectCancelled &&
+                !sessionStarting.get() &&
+                ReceiverDetectionRuntime.isCurrent(endpoint.observation)
+
         Bg.run("pending-start-session-watch") {
             var promptedSsid: String? = null
             var triedInvites = 0
             var tick = 0
             val deadline = android.os.SystemClock.uptimeMillis() + PENDING_START_SESSION_WAIT_MS
-            while (!connectCancelled && android.os.SystemClock.uptimeMillis() < deadline) {
+            while (pending() && android.os.SystemClock.uptimeMillis() < deadline) {
                 // 晚到 0x4301 已触发新一轮交接——观察任务让位。
                 if (sessionStarting.get()) return@run
                 // 车机 ctrl 邀请 = 手机已在车机网络上（大众 2026-10-31：首次配对前不回 0x5703、不发 0x4301，
@@ -3024,10 +3025,10 @@ object SessionController {
                 val invites = ctrlAdvertiser?.inviteCount ?: 0
                 if (invites > triedInvites) {
                     triedInvites = invites
-                    if (continueOnInvitedWifi(endpoint, source)) return@run
+                    if (continueOnInvitedWifi(endpoint, source, wifiEpoch)) return@run
                 }
                 Thread.sleep(1_000)
-                if (connectCancelled) return@run
+                if (!pending()) return@run
                 if (++tick % 5 != 0) continue
                 val ssid = shellWifiStatus().second ?: continue
                 // 同一 SSID 只问一次（用户选「继续等待」后不再打扰）；换网络再问。
@@ -3042,14 +3043,15 @@ object SessionController {
                             positive = t(R.string.sc_continue_as_hotspot),
                             negative = t(R.string.sc_keep_waiting),
                         ),
+                        ::pending,
                     )
-                if (choice == true && !connectCancelled && !sessionStarting.get()) {
+                if (choice == true && pending()) {
                     appendLog(">>> [$source] 用户确认当前网络 \"$ssid\" 为车机热点——以合成端点重走连接")
                     onCarPlayEndpoint(endpoint.copy(ssid = ssid), "$source/手动入网")
                     return@run
                 }
             }
-            if (!connectCancelled && !sessionStarting.get()) {
+            if (pending()) {
                 appendLog(
                     ">>> [$source] 空端点等待 ${PENDING_START_SESSION_WAIT_MS / 60_000} 分钟超时——" +
                         "车机未下发 0x4301。拆掉保活链路让重连循环接管，请导出日志反馈",
@@ -3069,8 +3071,9 @@ object SessionController {
     private fun continueOnInvitedWifi(
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         source: String,
+        wifiEpoch: Long,
     ): Boolean {
-        if (connectCancelled || sessionStarting.get()) return false
+        if (wifiEpoch != wifiJoins.epoch || connectCancelled || sessionStarting.get()) return false
         val liveSsid = shellWifiStatus().second?.takeIf { it.isNotEmpty() }
         val label = liveSsid ?: INVITED_WIFI_LABEL
         appendLog(
@@ -3078,11 +3081,18 @@ object SessionController {
             ">>> [$source] 车机已在 WiFi 上发 ctrl 邀请（无 0x5703/0x4301）——按手机当前 " +
                 (liveSsid?.let { "WiFi \"$it\"" } ?: "WiFi（SSID 不可读）") + " 绑定后继续",
         )
-        if (!bindCarWifiAndRegister(label)) {
+        val wifi = Iap2SenderSession.WifiConfiguration(label, "", 0, 0, endpoint.btLinkId)
+        val bind =
+            wifiJoins.prepare(wifiEpoch, wifi, onlyIfIdle = true) {
+                if (boundCarSsid == label && wifiConnector?.currentNetwork != null) return@prepare true
+                if (!wifiJoins.publish(this) { boundCarSsid = null }) return@prepare false
+                bindCarWifiAndRegister(label)
+            } ?: return false
+        if (!bind()) {
             appendLog(">>> [$source] 未能绑定当前 WiFi——继续等待下一次车机邀请或晚到的 0x4301")
             return false
         }
-        if (connectCancelled || sessionStarting.get()) return false
+        if (wifiEpoch != wifiJoins.epoch || connectCancelled || sessionStarting.get()) return false
         onCarPlayEndpoint(endpoint.copy(ssid = label), "$source/ctrl邀请")
         return true
     }
@@ -3496,10 +3506,14 @@ object SessionController {
     ) {
         val context = appContext ?: return
 
-        fun ownsConnection(): Boolean = ReceiverDetectionRuntime.isCurrent(endpoint.observation)
+        val wifiEpoch = wifiJoins.epoch
+
+        fun currentLink(): Boolean = wifiJoins.epoch == wifiEpoch && ReceiverDetectionRuntime.isCurrent(endpoint.observation)
+
+        fun ownsConnection(): Boolean = pairingLinkId == endpoint.btLinkId && currentLink()
 
         fun wasCancelled(): Boolean = connectCancelled || !ownsConnection()
-        if (!ownsConnection()) return
+        if (!currentLink()) return
         // 冗余端点防护：接收端控制器（DiPlay 实测）在我们配对推流后才完成既有的
         // RFCOMM 重连并重发 0x4301。此时重启配对会 retireSession 掉健康会话
         // （编码器 stop 竞态 = 「连上后自动断开」循环的根因）。推流中的端点一律忽略；
@@ -3508,9 +3522,20 @@ object SessionController {
             appendLog(">>> [$source] 会话推流中——忽略冗余端点（接收端周期重连的重复 0x4301）")
             return
         }
-        if (!sessionStarting.compareAndSet(false, true)) {
-            appendLog(">>> [$source] 已有会话在处理中，忽略本次端点（等待上一轮结束）")
-            return
+        synchronized(this) {
+            if (!currentLink() || isDisconnecting() || (connectCancelled && !isSessionRunning())) return
+            if (wifiJoins.consumeDecline(endpoint.btLinkId, endpoint.ssid)) {
+                appendLog("WIFI: 用户已取消本次入网，忽略同一蓝牙链路迟到的热点信息")
+                return
+            }
+            if (!sessionStarting.compareAndSet(false, true)) {
+                appendLog(">>> [$source] 已有会话在处理中，忽略本次端点（等待上一轮结束）")
+                return
+            }
+            pairingLinkId = endpoint.btLinkId
+            // 仅新端点清除上轮 BT 断开的取消标志。旧 Wi-Fi 任务仍持有已取消的令牌。
+            connectCancelled = false
+            pendingEndpointUpdate = null
         }
         val diagnosticAttempt = ConnectionDiagnostics.receiverAttempt()
         ReceiverDetectionRuntime.attach(endpoint.observation, diagnosticAttempt)
@@ -3518,13 +3543,6 @@ object SessionController {
             diagnosticAttempt,
             "RECEIVER srcvers=${endpoint.sourceVersion} features=${endpoint.advertisedFeatures}",
         )
-        // 新轮次起步清取消标志：上一轮可能因「BT 链路断开」置位退出（见
-        // onSenderLinkClosed）——能走到这里说明 BT 组件仍在运行（用户取消路径会
-        // 停组件、被上方守卫拦截），该标志属于已退场的旧轮次，不清会误伤本轮。
-        connectCancelled = false
-        // 新一轮交接开始：清掉上一轮（可能中途失败）遗留的晚到端点暂存，
-        // 否则它会在本轮的 drain 阶段覆盖掉本会话刚解析出的端点。
-        pendingEndpointUpdate = null
         // 空端点 = 新协议车机声明会发 0x4301 但窗口内未到（Iap2SenderSession 已不拆链，
         // 保活泵会把晚到的 0x4301 经 onLateEndpoint 送回本函数重走完整流程）。
         // 这里不占 sessionStarting：晚到端点走「上一轮已结束」分支；等待期间轮询手机
@@ -3539,7 +3557,7 @@ object SessionController {
             )
             phaseHint = t(R.string.sc_waiting_4301)
             if (ownsConnection()) sessionStarting.set(false)
-            watchForPendingStartSession(endpoint, source)
+            watchForPendingStartSession(endpoint, source, wifiEpoch)
             return
         }
         if (endpoint.ssid != INVITED_WIFI_LABEL) {
@@ -3625,7 +3643,6 @@ object SessionController {
                 try {
                     if (wasCancelled()) {
                         appendLog("AIRPLAY: 用户已取消——中止配对")
-                        if (ownsConnection()) sessionStarting.set(false)
                         return@run
                     }
                     if (endpointSelfContained) {
@@ -3634,14 +3651,19 @@ object SessionController {
                         // 等 ctrl 邀请（catplay CarPlayCtrlServer：邀请=车机已发现手机且
                         // AirPlay 窗口已开，收到即刻连接）。此前是「固定睡 1.6s 赌它已到」，
                         // 快的时候白等、慢的时候不够；改为事件驱动。
-                        awaitCtrlInvite(endpoint.ssid, CTRL_INVITE_WAIT_MS)
+                        awaitCtrlInvite(endpoint.ssid, CTRL_INVITE_WAIT_MS, ::wasCancelled)
                     }
                     // 端点解析放在邀请之后：车机的 `_airplay._tcp` 常在受邀后才上线，
                     // 且这一步最长 3s——必须在后台线程做，不能占住网络回调线程。
+                    if (wasCancelled()) return@run
                     var effectiveEndpoint = resolveEndpointHost(endpoint, source)
-                    // 交接流程起步期间车机补发的 0x4301（比 mDNS 合成更权威）在此并入。
-                    pendingEndpointUpdate?.let { late ->
-                        pendingEndpointUpdate = null
+                    // 旧轮次不能在 mDNS 返回后拿走新连接的 0x4301。
+                    val lateEndpoint =
+                        synchronized(this) {
+                            if (wasCancelled()) return@run
+                            pendingEndpointUpdate.also { pendingEndpointUpdate = null }
+                        }
+                    lateEndpoint?.let { late ->
                         effectiveEndpoint = preferEndpoint(late, effectiveEndpoint)
                         appendLog(
                             "AIRPLAY: 并入交接期间晚到的 0x4301 端点 → " +
@@ -3657,7 +3679,6 @@ object SessionController {
                     }
                     if (wasCancelled()) {
                         appendLog("AIRPLAY: 用户已取消——中止配对")
-                        if (ownsConnection()) sessionStarting.set(false)
                         return@run
                     }
 
@@ -3708,19 +3729,25 @@ object SessionController {
                                 scheduleModesReclaim(created)
                             }
                         }
-                    if (ownsConnection()) retireSession()
-                    // 会话静默降噪（2026-10-10）：从交接点起暂停其它接收端的出站连接探测
-                    // （典型：连着 DiPlay 测试台时不再噪音式探测 Audi）。会话结束/断开时解除。
-                    BtSessionGate.sessionActive = true
-                    // 第一阶段：保持 BT 在位直接配对 + SETUP（协议上正确的形态）
-                    phaseHint = t(R.string.sc_pairing)
-                    ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.PAIRING)
+
+                    fun publishClient(candidate: AirPlayClient): Boolean =
+                        synchronized(this) {
+                            if (wasCancelled()) return false
+                            // 与蓝牙断开互斥，不能让旧配对线程在断开后重新关闭出站探测。
+                            BtSessionGate.sessionActive = true
+                            currentClient = candidate
+                            true
+                        }
+
+                    if (wasCancelled()) return@run
+                    retireSession()
                     var client = newClient()
-                    if (wasCancelled()) {
+                    if (!publishClient(client)) {
                         client.close()
                         return@run
                     }
-                    currentClient = client
+                    phaseHint = t(R.string.sc_pairing)
+                    ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.PAIRING)
                     drainPendingEndpoint(client)
                     val compatibility = ReceiverCompatibility.describe(client.receiverCompatibility())
                     appendLog(compatibility)
@@ -3742,7 +3769,6 @@ object SessionController {
                     if (wasCancelled()) {
                         if (ownsConnection()) retireSession()
                         appendLog("AIRPLAY: 用户已取消——中止配对")
-                        if (ownsConnection()) sessionStarting.set(false)
                         return@run
                     }
                     // 配对失败后的兜底路径（纯函数决策，真机抓包场景由 PairingFallbackTest 钉死）
@@ -3770,17 +3796,15 @@ object SessionController {
                         // 这里只模拟交接后的退役状态，不结束 EA 会话。
                         detachActiveBtSessions(eaStopReason = null)
                         client = newClient()
-                        if (wasCancelled()) {
+                        if (!publishClient(client)) {
                             client.close()
                             return@run
                         }
-                        currentClient = client
                         drainPendingEndpoint(client)
                         keys = client.runPairing()
                         if (wasCancelled()) {
                             if (ownsConnection()) retireSession()
                             appendLog("AIRPLAY: 用户已取消——中止配对")
-                            if (ownsConnection()) sessionStarting.set(false)
                             return@run
                         }
                     }
@@ -4465,109 +4489,66 @@ object SessionController {
                     ConnectionDiagnostics.timeline.note(diagnosticAttempt, "EXCEPTION ${error.stackTraceToString()}")
                 } finally {
                     runCatching { abortStartup?.invoke() }.onFailure { appendLog("AIRPLAY: 主屏启动清理失败 - ${it.message}") }
-                    if (ownsConnection()) sessionStarting.set(false)
-                    // 配对未成功建立推流（fail/异常/start 失败提前退出）时解除静默降噪，
-                    // 否则 BT-C 会永久停在门闸外、连真车路径失效。
-                    // 推流活跃时保持关闭，由 VideoSender.onEnded（推流终止）负责解除。
-                    if (ownsConnection() && videoSender?.isRunning != true) {
-                        ConnectionDiagnostics.timeline.abandon(diagnosticAttempt, wasCancelled())
-                        BtSessionGate.sessionActive = false
-                        // 收尾竞态：晚到 0x4301 若恰好在「配对已失败、互斥尚未释放」的
-                        // 窗口内到达，会被暂存但没人消费。此处补投一次——车机等 15s
-                        // 无人连入就拆链，错过这一投就是整轮失败（2026-10-18 分析）。
-                        val pending = pendingEndpointUpdate
-                        if (pending != null && !wasCancelled()) {
-                            pendingEndpointUpdate = null
-                            appendLog(">>> 收尾时发现暂存的晚到 0x4301——立即按新端点重走一轮")
-                            Bg.run("late-endpoint-retry") {
-                                onCarPlayEndpoint(pending, "0x4301 晚到（本轮收尾补投）")
-                            }
+                    // 释放互斥和取走本轮暂存端点必须同时完成，避免拿走快速重连后的新 0x4301。
+                    val pending =
+                        synchronized(this) {
+                            if (!ownsConnection()) return@synchronized null
+                            sessionStarting.set(false)
+                            if (videoSender?.isRunning == true) return@synchronized null
+                            ConnectionDiagnostics.timeline.abandon(diagnosticAttempt, wasCancelled())
+                            BtSessionGate.sessionActive = false
+                            pendingEndpointUpdate.also { pendingEndpointUpdate = null }
+                        }
+                    if (pending != null && !wasCancelled()) {
+                        appendLog(">>> 收尾时发现暂存的晚到 0x4301——立即按新端点重走一轮")
+                        Bg.run("late-endpoint-retry") {
+                            if (!wasCancelled()) onCarPlayEndpoint(pending, "0x4301 晚到（本轮收尾补投）")
                         }
                     }
                 }
             }
         }
-        // 已绑定过网络（autoJoinCarWifi 刚绑好并重注册过）就不要再走一遍加入流程：
-        // WifiCarPlayConnector 内部先 release() → bindProcessToNetwork(null)，
-        // 会把刚注册好的 ctrl mDNS 广播打断，再等系统重建绑定。
         val wifiConfig =
             Iap2SenderSession.WifiConfiguration(
                 endpoint.ssid,
                 endpoint.passphrase,
                 endpoint.channel,
                 endpoint.securityType,
+                endpoint.btLinkId,
             )
-        if (boundCarSsid == endpoint.ssid && wifiConnector?.currentNetwork != null) {
-            appendLog(">>> [$source] 已绑定车机热点 ${endpoint.ssid}，跳过重复绑定")
-            continueWithNetwork(true)
-        } else {
-            // 端点先于 0x5703 到达（或上一轮换网失败）：同样的入口——静默路径优先，
-            // 失败再退回应用专属网络。不要按 TRANSPORT_WIFI 盲绑当前任意 WiFi：
-            // 切网途中会绑到旧网络，AirPlay 必然连不上。
-            Bg.run("wifi-join-on-endpoint") {
-                while (!wasCancelled()) {
-                    val shellReady =
-                        appContext?.let { ShizukuGate.state(it) == ShizukuGate.State.READY } == true
-                    when (val result = joinCarWifi(wifiConfig, shellReady)) {
-                        is WifiCarPlayConnector.JoinResult.Joined -> {
-                            continueWithNetwork(true)
-                            return@run
-                        }
-
-                        WifiCarPlayConnector.JoinResult.Unsupported -> {
-                            // WEP 等无法用 specifier 表达：等用户在系统 WLAN 里连上后绑定
-                            waitForManualWifiThenContinue(wifiConfig) { bound ->
-                                continueWithNetwork(bound)
-                            }
-                            return@run
-                        }
-
-                        WifiCarPlayConnector.JoinResult.Unavailable -> {
-                            promptSpecifierFailed(wifiConfig, shellReady)
-                            // promptSpecifierFailed 内部可能已重试/转手动；两者都会
-                            // 通过 joinCarWifiSpecifier → continueWithNetwork 续上流程，
-                            // 这里只在彻底失败时结束本轮
-                            if (boundCarSsid == wifiConfig.ssid && wifiConnector?.currentNetwork != null) {
-                                continueWithNetwork(true)
-                            } else {
-                                if (ownsConnection()) sessionStarting.set(false)
-                            }
-                            return@run
-                        }
-                    }
-                }
-                if (ownsConnection()) sessionStarting.set(false)
-            }
-        }
+        if (ownsConnection()) requestWifiJoin(wifiEpoch, wifiConfig, continueWithNetwork)
     }
 
-    /** specifier 不可用时的手动兜底：轮询系统 WLAN 是否连上目标热点，而后绑定。 */
-    private fun waitForManualWifiThenContinue(
-        wifi: Iap2SenderSession.WifiConfiguration,
-        onBound: (Boolean) -> Unit,
-    ) {
-        val deadline = android.os.SystemClock.uptimeMillis() + CAR_WIFI_BIND_WAIT_MS
-        var lastHintAt = android.os.SystemClock.uptimeMillis()
-        while (android.os.SystemClock.uptimeMillis() < deadline && !connectCancelled) {
-            val current = shellWifiStatus().second
-            if (current == wifi.ssid) {
-                onBound(bindCarWifiAndRegister(wifi.ssid))
+    /** 用户在 WLAN 页手动切换时只打开一次设置。无 Shizuku 时使用可读 SSID，并在绑定时再次核对。 */
+    private fun Attempt.waitForManualWifi(settingsOpened: Boolean = false) {
+        val connector = wifiConnector ?: return
+        val deadline = SystemClock.uptimeMillis() + if (settingsOpened) WLAN_WAIT_TIMEOUT_MS else CAR_WIFI_BIND_WAIT_MS
+        val settingsAt = SystemClock.uptimeMillis() + 5_000L
+        var opened = settingsOpened
+        while (!cancelled && SystemClock.uptimeMillis() < deadline) {
+            val shellSsid = if (shellWifiReady()) shellWifiStatus().second else null
+            if (cancelled) return
+            if (shellSsid == wifi.ssid) {
+                bindCarWifiAndRegister(wifi.ssid)
                 return
             }
-            if (android.os.SystemClock.uptimeMillis() - lastHintAt > 5_000) {
-                lastHintAt = android.os.SystemClock.uptimeMillis()
-                phaseHint = t(R.string.sc_waiting_join, wifi.ssid)
-                appendLog("WIFI: 等待用户在系统 WLAN 中加入车机热点（当前 ${current ?: "未连接"}）…")
-                openWlanSettings()
+            if (shellSsid == null && connector.isConnectedTo(wifi.ssid)) {
+                val network = bindExistingCarWifi(connector, wifi.ssid)
+                if (network != null && publishWifiBinding(network)) return
             }
-            Thread.sleep(1_000)
+            if (!opened && SystemClock.uptimeMillis() >= settingsAt) {
+                showWifiPhase(t(R.string.sc_waiting_join, wifi.ssid))
+                appendLog("WIFI: 等待用户在系统 WLAN 中加入车机热点")
+                openWlanSettings()
+                opened = true
+            }
+            if (awaitCancellation(if (settingsOpened) 5_000 else 1_000)) return
         }
-        if (!connectCancelled) {
-            phaseHint = t(R.string.sc_not_on_hotspot, wifi.ssid)
-            appendLog(">>> 等待车机热点超时——请到 设置>WLAN 加入 \"${wifi.ssid}\" 后重新连接")
+        if (!cancelled) {
+            showWifiPhase(t(if (settingsOpened) R.string.sc_join_aborted else R.string.sc_not_on_hotspot, wifi.ssid))
+            appendLog("WIFI: 手动连接等待超时——自动加入中止")
             uiHintSink?.invoke(t(R.string.sc_not_joined_hint, wifi.ssid))
         }
-        onBound(false)
     }
 
     /** 触摸/隧道事件低频计数（迁移自 MainActivity 字段，保持日志节流行为一致）。 */

@@ -54,7 +54,7 @@
     <string name="sc_open_wifi_settings">Open Wi-Fi settings</string>
     <string name="sc_cancel">Cancel</string>
     <string name="sc_join_failed_title">Could not join the car hotspot</string>
-    <string name="sc_join_failed_body">Joining \"%1$s\" automatically did not succeed (the hotspot may be out of range, or the system refused).\n\nRetry joins again (first silently, then with the system prompt if needed); or connect manually in Wi-Fi settings (the password is on the clipboard).</string>
+    <string name="sc_join_failed_body">Could not join “%1$s” automatically.\n\nChoose Retry to try again or open Wi-Fi settings to connect manually. The hotspot password will be copied if available.</string>
     <string name="sc_retry">Retry</string>
     <string name="sc_use_current_title">Use the current Wi-Fi?</string>
     <string name="sc_use_current_body">If the phone and the receiver are on the same router (for example DiPlay same-LAN mode), you can use the current Wi-Fi.\n\nMake sure both are on the same network; if the receiver has its own hotspot, join \"%1$s\" in Wi-Fi settings.</string>

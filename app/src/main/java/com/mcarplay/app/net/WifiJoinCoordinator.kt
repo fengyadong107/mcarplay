@@ -1,0 +1,159 @@
+package com.mcarplay.app.net
+
+import com.mcarplay.app.iap2.Iap2SenderSession.WifiConfiguration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * 0x5703 先入网，0x4301 可以随时接上同一次请求（包括确认框、重试和手动兜底）。
+ * 登记和取消只持有短锁。系统网络、进程绑定及其清理由后台线程串行操作。
+ */
+internal class WifiJoinCoordinator {
+    private val workerLock = Any()
+    private var active: Attempt? = null
+    private val declinedByLink = mutableMapOf<Long, String>()
+
+    @Volatile
+    var epoch = 0L
+        private set
+
+    internal class Attempt(
+        val wifi: WifiConfiguration,
+        internal var continuation: ((Boolean) -> Unit)?,
+    ) {
+        private val stopped = CountDownLatch(1)
+        val cancelled: Boolean get() = stopped.count == 0L
+
+        internal fun cancel() = stopped.countDown()
+
+        fun awaitCancellation(millis: Long): Boolean = stopped.await(millis, TimeUnit.MILLISECONDS)
+    }
+
+    /** 在回答弹窗时记录，不能等工作线程退出，此时另一条链路可能已开始加入。 */
+    @Synchronized
+    fun decline(attempt: Attempt) {
+        if (active !== attempt || attempt.continuation != null) return
+        val linkId = attempt.wifi.btLinkId ?: return
+        declinedByLink[linkId] = attempt.wifi.ssid
+    }
+
+    /** 同一条链路的迟到端点应在取得配对互斥之前退出。 */
+    @Synchronized
+    fun consumeDecline(
+        linkId: Long?,
+        ssid: String,
+    ): Boolean {
+        if (linkId == null || declinedByLink[linkId] != ssid) return false
+        declinedByLink.remove(linkId)
+        return true
+    }
+
+    /** 返回唯一需要执行的任务。在提交到线程池之前就登记，避免旧任务排队后抢占新轮次。 */
+    @Synchronized
+    fun prepare(
+        expectedEpoch: Long,
+        wifi: WifiConfiguration,
+        onBound: ((Boolean) -> Unit)? = null,
+        onlyIfIdle: Boolean = false,
+        join: Attempt.() -> Boolean,
+    ): (() -> Boolean)? {
+        if (epoch != expectedEpoch) return null
+        val previous = active
+        // 端点取得配对互斥到登记入网之间，用户也可能刚好取消。
+        val linkId = wifi.btLinkId
+        if (linkId != null && declinedByLink[linkId] == wifi.ssid) {
+            if (onBound == null) return null
+            declinedByLink.remove(linkId)
+            return {
+                if (expectedEpoch == epoch) onBound(false)
+                false
+            }
+        }
+        if (previous != null) {
+            if (onlyIfIdle) return null
+            val sameSsid = previous.wifi.ssid == wifi.ssid
+            // 端点可以只带 SSID，不能用空密码替换已经取得的完整凭据。信道不参与入网。
+            val sameCredentials = previous.wifi.passphrase == wifi.passphrase && previous.wifi.securityType == wifi.securityType
+            if (sameSsid && previous.wifi.btLinkId == wifi.btLinkId && (wifi.passphrase.isEmpty() || sameCredentials)) {
+                if (onBound != null) previous.continuation = onBound
+                return null
+            }
+            // 已有端点在等待时，另一热点的凭据不能把它带到错误的网络。
+            if (previous.continuation != null &&
+                onBound == null &&
+                (!sameSsid || previous.wifi.btLinkId != wifi.btLinkId)
+            ) {
+                return null
+            }
+            previous.cancel()
+        }
+        if (linkId != null) declinedByLink.remove(linkId)
+        val attempt = Attempt(wifi, onBound ?: previous?.continuation)
+        active = attempt
+        return { execute(attempt, join) }
+    }
+
+    private fun execute(
+        attempt: Attempt,
+        join: Attempt.() -> Boolean,
+    ): Boolean =
+        synchronized(workerLock) {
+            if (attempt.cancelled) return false
+            var bound = false
+            try {
+                bound = attempt.join()
+            } finally {
+                // 失败或抛异常也要交还端点互斥。旧任务不得清掉替代者或唤醒已退役的端点。
+                val completion =
+                    synchronized(this) {
+                        if (active === attempt) {
+                            active = null
+                            attempt.cancel()
+                            attempt.continuation
+                        } else {
+                            null
+                        }
+                    }
+                completion?.invoke(bound)
+            }
+            bound
+        }
+
+    /** 仅用于发布内存状态，不能在此锁中调系统 API 或等待网络。 */
+    @Synchronized
+    fun publish(
+        attempt: Attempt,
+        block: () -> Unit,
+    ): Boolean {
+        if (active !== attempt) return false
+        block()
+        return true
+    }
+
+    @Synchronized
+    fun forgetDecline(linkId: Long) {
+        declinedByLink.remove(linkId)
+    }
+
+    @Synchronized
+    fun cancel() {
+        ++epoch
+        declinedByLink.clear()
+        active?.cancel()
+        active = null
+    }
+}
+
+/** Android 的网络回调和 UI 对话框可能永远不回复。等待中可取消，唤醒后仍须确认归属。 */
+internal fun CountDownLatch.awaitWhileActive(
+    timeoutMs: Long,
+    isActive: () -> Boolean,
+): Boolean {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    while (isActive()) {
+        val remaining = deadline - System.nanoTime()
+        if (remaining <= 0) return false
+        if (await(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(200)), TimeUnit.NANOSECONDS)) return isActive()
+    }
+    return false
+}

@@ -105,6 +105,8 @@ class Iap2SenderSession(
         val observation: ReceiverObservation? = null,
         /** 端口仅为网关兜底；现场声明或 mDNS 解析出的端口永不据此轮询。 */
         val portIsFallback: Boolean = false,
+        /** 仅在本机交接时填入，关联同一条 RFCOMM 链路的凭据、端点和关闭事件。 */
+        val btLinkId: Long? = null,
     )
 
     private val parser = Iap2Csm.Parser()
@@ -1077,6 +1079,7 @@ class Iap2SenderSession(
         val passphrase: String,
         val channel: Int,
         val securityType: Int,
+        val btLinkId: Long? = null,
     )
 
     private fun parseWifiConfiguration(frame: Iap2Csm.Frame): WifiConfiguration {

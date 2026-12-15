@@ -3,6 +3,7 @@ package com.mcarplay.app.airplay
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest.Peer
 import com.mcarplay.app.bt.BtAclTracker
+import com.mcarplay.app.bt.BtSessionGate
 import com.mcarplay.app.compat.ReceiverCompatibility.BluetoothLossAction.END_SESSION
 import com.mcarplay.app.compat.ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION
 import com.mcarplay.app.compat.ReceiverCompatibility.BluetoothLossAction.WAIT_FOR_SCREEN
@@ -35,6 +36,32 @@ class CheryBluetoothHandoffTest {
 
     @After
     fun clearAcl() = BtAclTracker.clear()
+
+    @Test
+    fun linkLossDuringPairingReleasesOutboundGateButProtectedHandoffKeepsIt() {
+        val previousGate = BtSessionGate.sessionActive
+        try {
+            withSession { client, _ ->
+                BtSessionGate.sessionActive = true
+                SessionController.onSenderLinkClosed(linkId = 999)
+                assertFalse(client.cancelled)
+                assertTrue(SessionController.sessionStarting.get())
+                assertTrue(BtSessionGate.sessionActive)
+                assertStartupCancelledOnLoss()
+                assertTrue(client.cancelled)
+                assertFalse(BtSessionGate.sessionActive)
+            }
+            withSession { client, _ ->
+                BtSessionGate.sessionActive = true
+                assertNotNull(client.runScreenStream(null, "display-test"))
+                loseBluetoothDuringStartup()
+                assertFalse(client.cancelled)
+                assertTrue(BtSessionGate.sessionActive)
+            }
+        } finally {
+            BtSessionGate.sessionActive = previousGate
+        }
+    }
 
     @Test
     fun rfcommAndAclLossWhileFirstRecordIsPendingPreserveStartup() {

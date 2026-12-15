@@ -54,7 +54,7 @@
     <string name="sc_open_wifi_settings">打开 WLAN 设置</string>
     <string name="sc_cancel">取消</string>
     <string name="sc_join_failed_title">未能加入车机热点</string>
-    <string name="sc_join_failed_body">自动加入 \"%1$s\" 没有成功（热点可能不在范围内，或系统拒绝了连接）。\n\n「重试」会再自动加入一次（先走免弹窗的静默路径，仍不行才会弹系统确认框）；也可以到 WLAN 设置手动连接（密码已复制到剪贴板）。</string>
+    <string name="sc_join_failed_body">未能自动加入「%1$s」。\n\n选择「重试」可再次自动连接。选择「打开 WLAN 设置」可手动连接，有热点密码时会复制到剪贴板。</string>
     <string name="sc_retry">重试</string>
     <string name="sc_use_current_title">使用当前 Wi-Fi？</string>
     <string name="sc_use_current_body">如果手机和接收端都已连接同一路由器（例如 DiPlay 同局域网模式），可以直接使用当前 Wi-Fi。\n\n请确认两端网络相同；若接收端提供独立热点，请前往 WLAN 设置加入 \"%1$s\"。</string>
