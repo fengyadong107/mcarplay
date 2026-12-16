@@ -15,6 +15,10 @@ object BtSessionGate {
     /** 每条回连独立持有当前阶段的退役动作，锁内只移交所有权，不做 I/O。 */
     private val incoming = mutableMapOf<Inbound, (String?) -> Unit>()
 
+    @Volatile
+    internal var inboundRevision = 0L
+        private set
+
     // 只保留每个地址最新链路的恢复资格。登记本身不影响出站，直到该链路确认早断。
     private val handoffs = mutableMapOf<String, Handoff>()
 
@@ -123,6 +127,7 @@ object BtSessionGate {
         ): Inbound? =
             synchronized(BtSessionGate) {
                 if (generation != expectedGeneration) return null
+                inboundRevision++
                 Inbound(this, address).also { incoming[it] = { closeSocket() } }
             }
 

@@ -16,6 +16,11 @@
     <string name="ma_cancel_connect_body">This stops the current attempt and drops both the Bluetooth and Wi-Fi links; tap Connect again to retry.</string>
     <string name="ma_keep_connecting">Keep connecting</string>
     <string name="ma_cancel_connect">Cancel connecting</string>
+    <string name="ma_reconnect">Reconnect</string>
+    <string name="ma_reconnect_title">Reconnect to the car?</string>
+    <string name="ma_reconnect_body">Bluetooth audio for the selected car will briefly disconnect before CarPlay tries again. The app will leave Wi-Fi connected and skip the retry during a call.</string>
+    <string name="ma_reconnect_requested">Reconnection requested</string>
+    <string name="ma_reconnect_unavailable">Cannot reconnect right now. Check the connection status.</string>
     <string name="ma_carwith_missing_title">CarWith components not ready</string>
     <string name="ma_carwith_missing_body">The bridge needs Xiaomi CarWith and the Xiaomi CarLife component. Check the system car-connection settings first; this does not mean every Android phone can use it.</string>
     <string name="ma_export_report">Export diagnostic report</string>

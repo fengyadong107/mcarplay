@@ -1,6 +1,7 @@
 package com.mcarplay.app
 
 import android.content.Context
+import android.media.AudioManager
 import android.net.Network
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -451,6 +452,8 @@ object SessionController {
     /** DCL 双检锁的可发布字段（无 volatile 的双检锁是坏发布——虽然当前仅主线程调用，别留隐患）。 */
     @Volatile
     private var bluetoothServer: Iap2BluetoothServer? = null
+
+    @Volatile
     private var bluetoothClient: Iap2BluetoothClient? = null
     private var ctrlAdvertiser: CarPlayCtrlAdvertiser? = null
 
@@ -640,6 +643,44 @@ object SessionController {
      */
     @Volatile
     var phaseHint: String? = null
+
+    /** 蓝牙客户端仍在运行、且未配对/未推流/未断开：恢复资格只看当前活状态，不依赖已结束的时间线尝试。 */
+    private fun waitingForCarBluetooth(): Boolean {
+        if (isDisconnecting() || sessionStarting.get() || videoSender?.isRunning == true) return false
+        return bluetoothClient?.isRunning == true
+    }
+
+    /** 与恢复时的 IN_CALL 判定一致：通话/语音模式下不显示也不接受手动重连。 */
+    private fun callAudioBusy(): Boolean =
+        (appContext?.getSystemService(AudioManager::class.java)?.mode ?: AudioManager.MODE_NORMAL) != AudioManager.MODE_NORMAL
+
+    internal fun canRetryCarConnection(): Boolean = !callAudioBusy() && bluetoothClient?.canRetryCarConnection() == true
+
+    /** 只唤醒当前连接线程，保留本轮 Wi-Fi、ctrl 公告和手机端 iAP2 监听。 */
+    internal fun retryCarConnection(): Boolean = !callAudioBusy() && bluetoothClient?.retryCarConnection() == true
+
+    internal fun profileRecoveryGraceMs(
+        address: String,
+        lossMs: Long,
+    ): Long = if (waitingForCarBluetooth()) bluetoothClient?.recoveryGraceMs(address, lossMs) ?: 0L else 0L
+
+    private fun onProfileRecovery(state: Iap2BluetoothClient.RecoveryState?) {
+        if (!waitingForCarBluetooth()) return
+        if (state == null) {
+            phaseHint = t(R.string.sc_bt_ready)
+            return
+        }
+        val text =
+            when (state) {
+                Iap2BluetoothClient.RecoveryState.WAITING -> R.string.sc_bt_wait_return
+                Iap2BluetoothClient.RecoveryState.IN_CALL -> R.string.sc_bt_call_busy
+                Iap2BluetoothClient.RecoveryState.MEDIA_ACTIVE -> R.string.sc_bt_media_busy
+                Iap2BluetoothClient.RecoveryState.UNAVAILABLE -> R.string.sc_bt_retry_unavailable
+            }
+        phaseHint = t(text)
+        val bound = boundCarSsid != null && wifiConnector?.currentNetwork != null
+        appendLog("BT-RECOVERY state=$state wifiBound=$bound")
+    }
 
     /** 取消「连接中」：停链路 + 置取消标志，卡在错误网络/等待回连时用户可主动脱身。 */
     @Synchronized
@@ -849,6 +890,11 @@ object SessionController {
                     // 上一轮配对断链会置 connectCancelled，但监听仍在接收新连接。用户停止则会关闭监听。
                     canAwaitReturn = { !isDisconnecting() && bluetoothServer?.isRunning == true },
                     isStopping = ::isDisconnecting,
+                    profileRecoveryAllowed = ::waitingForCarBluetooth,
+                    canAutoRecover = { peer ->
+                        wifiJoins.hasFailedHandoff(peer, boundCarSsid, wifiConnector?.currentNetwork?.networkHandle)
+                    },
+                    onProfileRecovery = ::onProfileRecovery,
                     onAwaitingReceiverTap = { name ->
                         // 车机未自动回连时，保留手动选择 CarPlay 的提示。
                         phaseHint = t(R.string.sc_tap_phone_on_receiver, name)
@@ -1331,8 +1377,11 @@ object SessionController {
         if (sender == null || !sender.isRunning) return
 
         fun wanted() =
-            videoSender === sender && sender.isRunning && !connectCancelled &&
-                (attempt == null || sender.hasCurrentScreenOutput()) && DisplayPrefs.screenOffOnConnect(ctx)
+            videoSender === sender &&
+                sender.isRunning &&
+                !connectCancelled &&
+                (attempt == null || sender.hasCurrentScreenOutput()) &&
+                DisplayPrefs.screenOffOnConnect(ctx)
 
         fun claim() = wanted() && (attempt == null || ScreenDimmer.claimScreenOff(attempt))
 

@@ -20,9 +20,18 @@ internal class CheryReconnect(
 
     private var attempted = false
     private var fastCloses = 0
+    private var lastInbound = BtSessionGate.inboundRevision
     private var nextDialAt = 0L
     private var prompted = false
     private var lastAcl = BtAclTracker.observe(address)
+
+    val confirmedStall: Boolean get() = mode == Mode.CONFIRMED && fastCloses >= mode.threshold
+
+    /** 退避休眠期间一条回连可能已完整地开始又结束，不能跨过它累计快断；已开始的退避照常等完。 */
+    fun observeInbound(revision: Long) {
+        if (revision != lastInbound && fastCloses > 0) fastCloses = 0
+        lastInbound = revision
+    }
 
     /** 仅在快断退避时持有。用户再次点击或 ACL 重新拉起时唤醒，不干扰初始回连窗口。 */
     var retrySignal: CountDownLatch? = null

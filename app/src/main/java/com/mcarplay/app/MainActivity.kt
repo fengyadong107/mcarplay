@@ -105,6 +105,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ctaButton: LinearLayout
     private lateinit var ctaIcon: ImageView
     private lateinit var ctaLabel: TextView
+    private lateinit var retryCarButton: TextView
+    private var retryCarDialog: androidx.appcompat.app.AlertDialog? = null
     private lateinit var audioTag: TextView
     private lateinit var readyCount: TextView
     private lateinit var readyBody: View
@@ -338,6 +340,31 @@ class MainActivity : AppCompatActivity() {
                     },
             actions = actions,
         )
+    }
+
+    private fun promptRetryCarConnection() {
+        if (retryCarDialog?.isShowing == true) return
+        if (!SessionController.canRetryCarConnection()) {
+            snack(getString(R.string.ma_reconnect_unavailable))
+            tickHero()
+            return
+        }
+        retryCarDialog =
+            DarkMessageDialog.show(
+                activity = this,
+                title = getString(R.string.ma_reconnect_title),
+                message = getString(R.string.ma_reconnect_body),
+                actions =
+                    listOf(
+                        DarkMessageDialog.Action(getString(R.string.action_not_now)) {},
+                        DarkMessageDialog.Action(getString(R.string.ma_reconnect), DarkMessageDialog.Emphasis.PRIMARY) {
+                            val queued = SessionController.retryCarConnection()
+                            snack(getString(if (queued) R.string.ma_reconnect_requested else R.string.ma_reconnect_unavailable))
+                            tickHero()
+                        },
+                    ),
+            )
+        retryCarDialog?.setOnDismissListener { retryCarDialog = null }
     }
 
     /** 「取消连接」确认弹窗（防误触）：中止当前连接尝试并断开蓝牙/WiFi 链路。 */
@@ -897,6 +924,7 @@ class MainActivity : AppCompatActivity() {
         ctaButton = findViewById(R.id.ctaButton)
         ctaIcon = findViewById(R.id.ctaIcon)
         ctaLabel = findViewById(R.id.ctaLabel)
+        retryCarButton = findViewById(R.id.retryCarButton)
         audioTag = findViewById(R.id.audioTag)
         readyCount = findViewById(R.id.readyCount)
         setupTabs()
@@ -1193,6 +1221,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         // ---- 英雄卡主操作 ----
+        retryCarButton.setOnClickListener { promptRetryCarConnection() }
         ctaButton.setOnClickListener {
             when (heroState) {
                 HeroState.CONNECTED -> promptDisconnect()
@@ -1446,10 +1475,12 @@ class MainActivity : AppCompatActivity() {
                     HeroState.CONNECTING
                 else -> HeroState.IDLE
             }
-        if (s != heroState) {
+        // 同处「连接中」时，蓝牙重连资格也会随握手进度和重连任务变化。
+        val showRetry = s == HeroState.CONNECTING && SessionController.canRetryCarConnection()
+        if (s != heroState || showRetry != (retryCarButton.visibility == View.VISIBLE)) {
             if (s == HeroState.CONNECTED) connectedAt = SystemClock.elapsedRealtime()
             heroState = s
-            applyHeroState(s)
+            applyHeroState(s, showRetry)
         }
         // 连接中：副标题跟随阶段提示（英雄卡内即可见，不必划到底部看日志）
         if (s == HeroState.CONNECTING) {
@@ -1618,7 +1649,10 @@ class MainActivity : AppCompatActivity() {
             getString(R.string.ma_hero_stats, SessionController.activeScalePercent, fps.toInt(), SessionController.activeTargetFps)
     }
 
-    private fun applyHeroState(s: HeroState) {
+    private fun applyHeroState(
+        s: HeroState,
+        showRetry: Boolean = false,
+    ) {
         heroDot.backgroundTintList =
             android.content.res.ColorStateList.valueOf(
                 when (s) {
@@ -1638,6 +1672,9 @@ class MainActivity : AppCompatActivity() {
             )
         heroProgress.visibility = if (s == HeroState.CONNECTING) View.VISIBLE else View.GONE
         heroStats.visibility = if (s == HeroState.CONNECTED) View.VISIBLE else View.GONE
+        retryCarButton.visibility = if (showRetry) View.VISIBLE else View.GONE
+        ctaIcon.visibility = if (showRetry) View.GONE else View.VISIBLE
+        if (!showRetry) retryCarDialog?.dismiss()
 
         when (s) {
             HeroState.IDLE -> {
@@ -1653,7 +1690,11 @@ class MainActivity : AppCompatActivity() {
             }
             HeroState.CONNECTING -> {
                 heroSubline.text = SessionController.phaseHint ?: getString(R.string.ma_connecting_hint)
-                styleCta(R.drawable.bg_cta_fill, R.color.m3_on_primary, R.drawable.ic_close, getString(R.string.ma_cancel_connect))
+                if (showRetry) {
+                    styleCta(R.drawable.bg_btn_tonal, R.color.ui_accent_text, R.drawable.ic_close, getString(R.string.action_cancel))
+                } else {
+                    styleCta(R.drawable.bg_cta_fill, R.color.m3_on_primary, R.drawable.ic_close, getString(R.string.ma_cancel_connect))
+                }
                 audioTag.visibility = View.GONE
             }
             HeroState.CONNECTED -> {
@@ -2346,6 +2387,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        retryCarDialog?.dismiss()
         receiverDetectionDialog?.dismiss()
         // 强制声明不得随 Activity 销毁残留窗口（旋转时 Activity 重建，onResume 会续弹）
         runCatching { activeDisclaimer?.dismiss() }

@@ -5,6 +5,10 @@
     <string name="sc_hotspot_lost">车机热点已断开（%1$s）</string>
     <string name="sc_hotspot_lost_hint">车机热点 \"%1$s\" 已断开——请重新启动连接</string>
     <string name="sc_bt_ready">蓝牙就绪，等待车机回连…</string>
+    <string name="sc_bt_media_busy">车机或手机正在播放音频，已跳过自动重连。可点「重新连接」手动重试</string>
+    <string name="sc_bt_wait_return">已请求蓝牙重连，等待车机连接。也可在车机上选择本机</string>
+    <string name="sc_bt_call_busy">通话或语音占用中，结束后可点「重新连接」</string>
+    <string name="sc_bt_retry_unavailable">暂时无法重连蓝牙，请在车机上选择本机并启动 CarPlay</string>
     <string name="sc_tap_phone_on_receiver">等待「%1$s」回连，若仍未连接，请在车机上选择本机</string>
     <string name="sc_tap_phone_on_receiver_hint">若「%1$s」仍未连接，请在车机蓝牙列表中选择本机，再选择 CarPlay</string>
     <string name="sc_screen_withheld">车机未切到 CarPlay 画面——请在车机上点 CarPlay 图标</string>

@@ -1,14 +1,18 @@
 package com.mcarplay.app.bt
 
 import android.Manifest
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.mcarplay.app.bt.CarProfileRecovery.State
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -87,10 +91,42 @@ object BtProfiles {
         ).request(allowMedia, allowCalls)
     }
 
+    /** 仅供已确认奇瑞目标的连接线程调用。只重连 A2DP，不动 HFP、设备级连接和连接策略。 */
+    internal fun recoverCar(
+        context: Context,
+        device: BluetoothDevice,
+        allowMediaInterruption: Boolean,
+        onDisconnectAccepted: (Long) -> Unit,
+        isCurrent: () -> Boolean,
+    ): CarProfileRecovery.Result {
+        if (Looper.myLooper() == Looper.getMainLooper()) return CarProfileRecovery.Result.UNAVAILABLE
+        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            return CarProfileRecovery.Result.RESTRICTED
+        }
+        val deadline = SystemClock.elapsedRealtime() + PROXY_TIMEOUT_MILLIS
+
+        fun current(): Boolean {
+            val target = TargetDevicePrefs.get(context) ?: return false
+            return TargetDevicePrefs.matches(target, device.address) && isCurrent()
+        }
+
+        val audio = context.getSystemService(AudioManager::class.java) ?: return CarProfileRecovery.Result.UNAVAILABLE
+        return CarProfileRecovery(
+            isCurrent = ::current,
+            isBonded = { device.bondState == BluetoothDevice.BOND_BONDED },
+            audioIdle = { audio.mode.takeIf { it >= 0 }?.let { it == AudioManager.MODE_NORMAL } },
+            musicActive = { audio.isMusicActive },
+            outputTypes = { audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type } },
+            acquire = { id -> awaitProxy(context, id, deadline, ::current)?.let { CarProfile(it, device) } },
+            now = SystemClock::elapsedRealtime,
+        ).request(allowMediaInterruption, onDisconnectAccepted)
+    }
+
     private class CarProfile(
         private val proxy: Proxy,
         private val device: BluetoothDevice,
-    ) : CarProfileConnect.Profile {
+    ) : CarProfileConnect.Profile,
+        CarProfileRecovery.Profile {
         private val service = proxy.service
         override val available: Boolean get() = synchronized(proxies) { proxies[proxy.id] === proxy }
 
@@ -109,10 +145,40 @@ object BtProfiles {
             }
         }
 
-        override fun prepare(): (() -> Boolean)? {
+        override fun recoveryState(): State {
+            if (proxy.id == BluetoothProfile.HEADSET) {
+                val headset = service as? BluetoothHeadset ?: return State.UNKNOWN
+                if (headset.isAudioConnected(device)) return State.IN_CALL
+            }
+            // 即使目标已在线，也要检查多点连接、耳机正在连接等情况。查询矛盾时不能当作已断开。
+            val active =
+                intArrayOf(BluetoothProfile.STATE_CONNECTED, BluetoothProfile.STATE_CONNECTING, BluetoothProfile.STATE_DISCONNECTING)
+            val devices = service.getDevicesMatchingConnectionStates(active)
+            if (devices.any { it != device }) return State.OCCUPIED
+            return when (service.getConnectionState(device)) {
+                BluetoothProfile.STATE_CONNECTED -> if (devices.isNotEmpty()) State.CONNECTED else State.CHANGING
+                BluetoothProfile.STATE_DISCONNECTED -> if (devices.isEmpty()) State.DISCONNECTED else State.CHANGING
+                BluetoothProfile.STATE_CONNECTING -> State.CONNECTING
+                BluetoothProfile.STATE_DISCONNECTING -> State.DISCONNECTING
+                else -> State.UNKNOWN
+            }
+        }
+
+        override fun isPlaying(): Boolean? = (service as? BluetoothA2dp)?.isA2dpPlaying(device)
+
+        override fun prepareRecovery(): CarProfileRecovery.Commands? {
+            if (proxy.id != BluetoothProfile.A2DP || service !is BluetoothA2dp) return null
+            val connect = prepare() ?: return null
+            val disconnect = command("disconnect") ?: return null
+            return CarProfileRecovery.Commands(disconnect, connect)
+        }
+
+        override fun prepare(): (() -> Boolean)? = command("connect")
+
+        private fun command(name: String): (() -> Boolean)? {
             val method =
                 try {
-                    service.javaClass.getMethod("connect", BluetoothDevice::class.java)
+                    service.javaClass.getMethod(name, BluetoothDevice::class.java)
                 } catch (_: NoSuchMethodException) {
                     return null
                 }

@@ -133,6 +133,21 @@ still-redacted recent runtime history.
   `accept_pending` means validation was still in progress at the cutoff.
   Timing fields are milliseconds from the discovery request, with -1 for
   events that did not occur. The summary omits names, addresses and TXT data.
+- `BT-RECOVERY` records an attempt to reconnect the selected car's Bluetooth
+  media profile (A2DP). Automatic retry requires a previously identified
+  Chery 450.14 or a manually confirmed Chery trial target, a failed endpoint
+  discovery on the same still-bound hotspot
+  and two consecutive outbound read closures within one second each before
+  iAP2 became ready. An incoming connection breaks that streak. Each client
+  worker gets at most one automatic attempt. A confirmed manual retry can
+  also run during backoff after repeated fast closures without a hotspot.
+  Calls and other Bluetooth audio devices block both paths. Active media
+  playback blocks the automatic attempt. When the system accepts the media
+  disconnect, the app keeps listening for the car and pauses outbound dialing
+  for eight seconds after the operation. Skipped attempts keep the usual backoff.
+  `REQUESTED` means the system accepted a reconnect request. Confirm a new
+  handshake and a real endpoint separately. If the system refuses the request,
+  select the phone on the head unit and start CarPlay.
 - `CARWITH_NOTIFICATION_PROBE` is a process-wide, read-only presence probe that
   reuses the existing notification-access grant. It records only whether a
   notification from `com.miui.carlink` was observed, whether

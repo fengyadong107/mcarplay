@@ -202,6 +202,38 @@ class CheryReconnectTest {
     }
 
     @Test
+    fun inboundBreaksFastCloseStreakButKeepsStartedBackoff() {
+        val server = BtSessionGate.Inbounds()
+        plan.observeInbound(BtSessionGate.inboundRevision)
+        assertFalse(plan.finished(car, 490))
+        assertTrue(plan.finished(car, 492, CountDownLatch(1)))
+        assertEquals(6_000L, plan.remainingMillis(car))
+        requireNotNull(server.accept(server.generation, car) {}).close()
+        plan.observeInbound(BtSessionGate.inboundRevision)
+        assertFalse(plan.confirmedStall)
+        assertEquals(6_000L, plan.remainingMillis(car))
+        now += 6_000
+        assertFalse(plan.finished(car, 490))
+        assertFalse(plan.confirmedStall)
+        assertFalse(plan.finished(car, 492))
+        assertTrue(plan.confirmedStall)
+    }
+
+    @Test
+    fun recoveryRequiresLearned450OrExplicitCheryTrial() {
+        assertTrue(Iap2BluetoothClient.recoveryAllowed(VehiclePreset.AUTO, true, false))
+        assertTrue(Iap2BluetoothClient.recoveryAllowed(VehiclePreset.CHERY, true, false))
+        assertTrue(Iap2BluetoothClient.recoveryAllowed(VehiclePreset.CHERY, null, true))
+        assertFalse(Iap2BluetoothClient.recoveryAllowed(VehiclePreset.AUTO, null, true))
+        assertFalse(Iap2BluetoothClient.recoveryAllowed(VehiclePreset.CHERY, null, false))
+        for (preset in listOf(VehiclePreset.AUTO, VehiclePreset.CHERY)) {
+            for (trial in listOf(true, false)) {
+                assertFalse(Iap2BluetoothClient.recoveryAllowed(preset, false, trial))
+            }
+        }
+    }
+
+    @Test
     fun twoShortRetryIntervalsThenInfrequentProbesAndOnlyOnePrompt() {
         assertFalse(plan.finished(other, 510))
         assertFalse(plan.finished(car, 508))

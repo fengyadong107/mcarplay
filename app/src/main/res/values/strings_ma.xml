@@ -16,6 +16,11 @@
     <string name="ma_cancel_connect_body">将停止当前连接尝试：蓝牙与 WiFi 链路都会断开，需重新点「启动连接」。</string>
     <string name="ma_keep_connecting">继续连接</string>
     <string name="ma_cancel_connect">取消连接</string>
+    <string name="ma_reconnect">重新连接</string>
+    <string name="ma_reconnect_title">重新连接车机？</string>
+    <string name="ma_reconnect_body">将短暂断开所选车机的蓝牙音频，再尝试连接 CarPlay。应用不会主动断开 Wi-Fi。通话期间不会重连。</string>
+    <string name="ma_reconnect_requested">已请求重新连接车机</string>
+    <string name="ma_reconnect_unavailable">当前无法重连，请查看连接状态</string>
     <string name="ma_carwith_missing_title">CarWith 组件未就绪</string>
     <string name="ma_carwith_missing_body">当前桥接需要小米 CarWith 与小米 CarLife 组件。请先检查系统车联设置；此提示不代表所有 Android 手机均可使用。</string>
     <string name="ma_export_report">导出诊断报告</string>
