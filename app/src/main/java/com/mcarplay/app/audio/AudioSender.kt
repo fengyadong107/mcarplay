@@ -418,8 +418,12 @@ class AudioSender(
         externalPcm.offer(pcm, kind, System.nanoTime(), receivedNs)
     }
 
-    internal fun externalMediaStopped() {
-        externalPcm.mediaStopped()
+    internal fun externalMediaStopped(discardMusicTail: Boolean) {
+        externalPcm.mediaStopped(framePcmBytes, discardMusicTail)
+    }
+
+    internal fun externalPromptEnded() {
+        externalPcm.promptEnded(framePcmBytes)
     }
 
     fun stopExternalSource() {

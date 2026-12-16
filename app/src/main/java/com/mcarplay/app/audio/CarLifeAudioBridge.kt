@@ -2,6 +2,7 @@ package com.mcarplay.app.audio
 
 import com.mcarplay.app.carlife.CarLifeAudioEvent
 import com.mcarplay.app.carlife.CarLifeChannel
+import com.mcarplay.app.carlife.CarLifeProtocol
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -105,9 +106,13 @@ class CarLifeAudioBridge(
             converters.remove(channel)
             if (event is CarLifeAudioEvent.Stop && channel == CarLifeChannel.MEDIA) {
                 mixer.mediaStopped()
-                sender.externalMediaStopped()
+                sender.externalMediaStopped(discardMusicTail = event.kind == CarLifeProtocol.MEDIA_STOP)
             }
             flushPrompts()
+            if (event is CarLifeAudioEvent.Stop && channel != CarLifeChannel.MEDIA) {
+                // TTS 和语音可能并行，另一条提示仍在输出时继续拼帧。
+                if (CarLifeChannel.TTS !in converters && CarLifeChannel.VOICE !in converters) sender.externalPromptEnded()
+            }
             return
         }
         val converter =

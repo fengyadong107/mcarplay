@@ -20,7 +20,8 @@ internal class ExternalPcmQueue(
         val at: Long,
     ) {
         var offset = 0
-        val remaining get() = pcm.size - offset
+        var end = pcm.size
+        val remaining get() = end - offset
     }
 
     private val lock = ReentrantLock()
@@ -29,6 +30,7 @@ internal class ExternalPcmQueue(
     private var bytes = 0L
     private var lastMediaAt: Long? = null
     private var lastMediaReceivedNs: Long? = null
+    private var promptDeadline: Long? = null
     private var maxSourceGap = 0L
     private var maxBridge = 0L
     private var lastInputAt: Long? = null
@@ -49,10 +51,13 @@ internal class ExternalPcmQueue(
             lastInputAt?.let { maxInputGap = maxOf(maxInputGap, now - it) }
             lastInputAt = now
             if (kind != ExternalPcmKind.PROMPT) {
+                promptDeadline = null
                 lastMediaReceivedNs?.let { maxSourceGap = maxOf(maxSourceGap, receivedNs - it) }
                 maxBridge = maxOf(maxBridge, now - receivedNs)
                 lastMediaReceivedNs = receivedNs
                 lastMediaAt = now
+            } else if (promptDeadline != null) {
+                promptDeadline = now + ExternalAudioPacer.FILL_AFTER_NANOS
             }
             if (chunks.size == CAPACITY) {
                 // 极端溢出时优先淘汰纯音乐。全为提示时保留已排队的提示，拒收新块。
@@ -68,18 +73,75 @@ internal class ExternalPcmQueue(
         }
     }
 
-    fun mediaStopped() {
+    fun mediaStopped(
+        frameBytes: Int,
+        discardMusicTail: Boolean = true,
+        now: Long = System.nanoTime(),
+    ) {
         lock.withLock {
             lastMediaAt = null
             lastMediaReceivedNs = null
             lastInputAt = null
+            if (discardMusicTail) trimStoppedMusic(frameBytes)
+            // STOP 后允许提示稍晚到达。PAUSE 保留音乐，仅在未满帧里仍有提示时恢复收尾宽限。
+            if (discardMusicTail || tailContainsPrompt(frameBytes)) {
+                promptDeadline = now + ExternalAudioPacer.FILL_AFTER_NANOS
+            }
         }
+    }
+
+    fun promptEnded(frameBytes: Int) {
+        lock.withLock {
+            if (promptDeadline != null) padPromptTail(frameBytes)
+        }
+    }
+
+    private fun tailContainsPrompt(frameBytes: Int): Boolean {
+        var tail = (bytes % frameBytes).toInt()
+        val iterator = chunks.descendingIterator()
+        while (tail > 0) {
+            val chunk = iterator.next()
+            if (!chunk.musicOnly) return true
+            tail -= chunk.remaining
+        }
+        return false
+    }
+
+    // 整帧仍按原节拍发送。只清理末尾不足一帧内的纯音乐，避免换曲时与新歌拼帧。
+    private fun trimStoppedMusic(frameBytes: Int) {
+        var tail = (bytes % frameBytes).toInt()
+        val iterator = chunks.descendingIterator()
+        while (tail > 0) {
+            val chunk = iterator.next()
+            val size = minOf(tail, chunk.remaining)
+            if (chunk.musicOnly) {
+                chunk.end -= size
+                bytes -= size
+                if (chunk.remaining == 0) iterator.remove()
+            }
+            tail -= size
+        }
+    }
+
+    // STOP 后可能没有下一块音乐。只补齐已有提示或混音的尾帧，不额外占一个队列位置。
+    private fun padPromptTail(frameBytes: Int) {
+        val tail = (bytes % frameBytes).toInt()
+        if (tail == 0) return
+        val padding = frameBytes - tail
+        val last = chunks.removeLast()
+        val padded = ByteArray(last.remaining + padding)
+        last.pcm.copyInto(padded, 0, last.offset, last.end)
+        chunks.addLast(Chunk(padded, false, last.at))
+        bytes += padding
+        maxBytes = maxOf(maxBytes, bytes)
+        available.signal()
     }
 
     fun clear() {
         lock.withLock {
             chunks.clear()
             bytes = 0
+            promptDeadline = null
             lastMediaAt = null
             lastMediaReceivedNs = null
             lastInputAt = null
@@ -102,7 +164,12 @@ internal class ExternalPcmQueue(
         now: Long,
     ): ExternalAudioPacer.Step =
         lock.withLock {
+            val promptWait = if (bytes > 0 && bytes < frame.size) promptDeadline?.minus(now) else null
+            if (promptWait != null && promptWait <= 0) padPromptTail(frame.size)
             val step = pacer.next(now, bytes >= frame.size)
+            if (step is ExternalAudioPacer.Step.Wait && promptWait != null && promptWait > 0 && promptWait < step.nanos) {
+                return ExternalAudioPacer.Step.Wait(promptWait)
+            }
             if (step == ExternalAudioPacer.Step.Send) {
                 val age = now - chunks.first.at
                 maxAge = maxOf(maxAge, age)
