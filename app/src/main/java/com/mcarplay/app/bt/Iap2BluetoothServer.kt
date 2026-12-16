@@ -304,7 +304,10 @@ class Iap2BluetoothServer(
                 SESSION_TIMEOUT_MILLIS,
                 log,
                 // 手动退役时 EA01 可能异步结束，迟到的断链回调不能取消新轮配对。
-                onEndpoint = { if (inbound.isCurrent) onEndpoint(it) },
+                onEndpoint = { endpoint ->
+                    val deliver = if (endpoint.closedBeforeEndpoint) inbound.finish() else inbound.isCurrent
+                    if (deliver) onEndpoint(endpoint)
+                },
                 onWifiCredentials = { if (inbound.isCurrent) onWifiCredentials(it) },
                 onEndpointUpdate = { if (inbound.isCurrent) onEndpointUpdate(it) },
                 onLinkClosed = { if (inbound.isCurrent) onLinkClosed(it) },

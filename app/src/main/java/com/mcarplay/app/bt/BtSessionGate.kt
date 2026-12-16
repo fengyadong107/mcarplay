@@ -52,10 +52,16 @@ object BtSessionGate {
                 true
             }
 
-        override fun close() {
+        /** 已断链的会话须在通知热点恢复前撤销自己的登记，防止快速发现误判为已有回连。 */
+        fun finish(): Boolean {
             // detach 已接手时，不能抢在异步 0xEA01 冲刷之前关闭通道。
-            val retire = synchronized(BtSessionGate) { incoming.remove(this) }
-            retire?.invoke(null)
+            val retire = synchronized(BtSessionGate) { incoming.remove(this) } ?: return false
+            retire(null)
+            return true
+        }
+
+        override fun close() {
+            finish()
         }
     }
 

@@ -1,14 +1,18 @@
 package com.mcarplay.app.bt
 
 import com.mcarplay.app.bt.BtProfiles.ConnectResult
+import com.mcarplay.app.bt.CheryReconnect.Mode
 import com.mcarplay.app.compat.BluetoothBringup
 import com.mcarplay.app.compat.VehiclePreset
 import com.mcarplay.app.service.AclLossGuard
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
 
 class CheryReconnectTest {
     private val car = "AA:BB:CC:DD:EE:01"
@@ -16,29 +20,134 @@ class CheryReconnectTest {
     private var now = 100L
     private val plan = CheryReconnect(car) { now }
     private val logs = mutableListOf<String>()
+    private val iap2 = Iap2BluetoothClient.ACCESSORY_IAP2_UUID
+    private val hfp = UUID.fromString("0000111e-0000-1000-8000-00805f9b34fb")
+    private val a2dp = UUID.fromString("0000110b-0000-1000-8000-00805f9b34fb")
 
     @After
     fun clearAcl() = BtAclTracker.clear()
 
     @Test
-    fun onlyConfirmedCarOrExplicitCheryWithCarServicesCanStart() {
-        fun eligible(
+    fun onlyConfirmedOrExplicitlyApprovedCarsGetProfileRequestsAndAnInitialWait() {
+        fun mode(
             preset: VehiclePreset,
             learned: Boolean?,
-            services: Boolean = true,
-        ) = CheryReconnect.eligible(preset, learned, services, false, BluetoothBringup.KEEP_PROFILES)
+            services: List<UUID> = listOf(iap2, hfp, a2dp),
+            trial: Boolean = true,
+            detecting: Boolean = false,
+            bluetooth: BluetoothBringup = BluetoothBringup.KEEP_PROFILES,
+        ) = Iap2BluetoothClient.reconnectMode(preset, learned, services, trial, detecting, bluetooth)
 
-        assertTrue(eligible(VehiclePreset.AUTO, true, services = false))
-        assertFalse(eligible(VehiclePreset.AUTO, null))
-        assertTrue(eligible(VehiclePreset.CHERY, null))
-        assertFalse(eligible(VehiclePreset.CHERY, null, services = false))
-        assertTrue(eligible(VehiclePreset.CHERY, true, services = false))
-        for (preset in VehiclePreset.entries) {
-            assertFalse(eligible(preset, false))
-            if (preset != VehiclePreset.AUTO && preset != VehiclePreset.CHERY) assertFalse(eligible(preset, true))
-            assertFalse(CheryReconnect.eligible(preset, true, true, true, BluetoothBringup.KEEP_PROFILES))
-            assertFalse(CheryReconnect.eligible(preset, true, true, false, BluetoothBringup.DISCONNECT_PROFILES))
+        assertEquals(Mode.CONFIRMED, mode(VehiclePreset.AUTO, true, emptyList()))
+        assertEquals(Mode.CONFIRMED, mode(VehiclePreset.CHERY, true, emptyList()))
+        assertEquals(Mode.CONFIRMED, mode(VehiclePreset.CHERY, null))
+        assertNull(mode(VehiclePreset.CHERY, null, trial = false))
+        assertEquals(Mode.OBSERVE_ONLY, mode(VehiclePreset.AUTO, null, listOf(iap2, hfp), trial = false))
+        assertEquals(Mode.OBSERVE_ONLY, mode(VehiclePreset.AUTO, null, listOf(iap2, a2dp)))
+        for (services in listOf(emptyList(), listOf(hfp, a2dp), listOf(iap2))) {
+            assertNull(mode(VehiclePreset.AUTO, null, services))
+            assertNull(mode(VehiclePreset.CHERY, null, services))
         }
+        for (preset in VehiclePreset.entries) {
+            assertNull(mode(preset, false))
+            for (learned in listOf(true, null)) {
+                if (preset != VehiclePreset.AUTO && preset != VehiclePreset.CHERY) assertNull(mode(preset, learned))
+                assertNull(mode(preset, learned, detecting = true))
+                assertNull(mode(preset, learned, bluetooth = BluetoothBringup.DISCONNECT_PROFILES))
+            }
+        }
+    }
+
+    @Test
+    fun unknownAutoOnlyObservesThreeConsecutiveFastHandshakeClosures() {
+        for (automatic in listOf(true, false)) {
+            val observer = CheryReconnect(car, Mode.OBSERVE_ONLY) { now }
+            observer.prepare(automatic, { true }, { error("no profile operation") }, logs::add)
+            assertFalse(observer.waiting(car))
+            assertFalse(observer.finished(car, 447))
+            assertFalse(observer.finished(car, 543))
+            assertFalse(observer.waiting(car))
+            assertFalse(observer.finished(car, null))
+            assertFalse(observer.finished(car, 447))
+            assertFalse(observer.finished(other, 447))
+            assertFalse(observer.finished(car, 543))
+            assertTrue(observer.finished(car.lowercase(), 502))
+            assertTrue(observer.waiting(car))
+            now += 6_000
+            assertFalse(observer.waiting(car))
+            assertFalse(observer.finished(car, 510))
+            assertTrue(observer.waiting(car))
+        }
+        assertTrue(logs.isEmpty())
+    }
+
+    @Test
+    fun missedStartupCanRecoverBackoffButNeverInitialProfileSetup() {
+        for (peer in listOf(null, other, car)) {
+            val session = CheryReconnect(car) { now }
+            // 已有回连或配对列表暂缺、候选不符、策略或 SDP 尚未就绪。
+            assertNull(session.probe(peer, if (peer == car) null else Mode.CONFIRMED) { error("not eligible") })
+            assertFalse(session.firstProbe)
+            assertNull(session.probe(car, null) { error("policy still loading") })
+            val recovered = checkNotNull(session.probe(car.lowercase(), Mode.CONFIRMED) { error("late profile setup") })
+            assertFalse(recovered.waiting(car))
+            assertFalse(recovered.finished(car, 470))
+            assertTrue(recovered.finished(car, 510))
+            assertEquals(6_000L, recovered.remainingMillis(car))
+            assertNull(session.probe(null, null))
+            val restored = checkNotNull(session.probe(car, Mode.CONFIRMED) { error("duplicate profile setup") })
+            assertFalse(restored.waiting(car))
+            assertFalse(restored.finished(car, 470))
+            assertFalse(restored.finished(car, 510)) // 本轮已经提示
+            assertTrue(restored.waiting(car))
+        }
+    }
+
+    @Test
+    fun laterSdpEvidenceCanEnableObservationWithoutCountingEarlierFailures() {
+        fun mode(services: List<UUID>) =
+            Iap2BluetoothClient.reconnectMode(VehiclePreset.AUTO, null, services, false, false, BluetoothBringup.KEEP_PROFILES)
+
+        assertNull(plan.probe(car, mode(emptyList())))
+        for (index in 1..3) {
+            val observer = checkNotNull(plan.probe(car, mode(listOf(iap2, hfp))) { error("no profile operation") })
+            assertEquals(index == 3, observer.finished(car, 490))
+        }
+        assertEquals(6_000L, plan.remainingMillis(car))
+    }
+
+    @Test
+    fun onlyFirstConfirmedProbePreparesProfilesEvenAfterListenerRecovery() {
+        var requests = 0
+        val initial =
+            plan.probe(car, Mode.CONFIRMED) {
+                plan.prepare(false, { true }, {
+                    requests++
+                    ConnectResult.REQUESTED
+                }, logs::add)
+            }
+        assertEquals(3_000L, checkNotNull(initial).remainingMillis(car))
+        assertNull(plan.probe(null, null))
+        val resumed = plan.probe(car, Mode.CONFIRMED) { error("already prepared") }
+        assertFalse(checkNotNull(resumed).waiting(car))
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun wokenLongBackoffDoesNotReuseAReleasedSignalWhenDialFails() {
+        val signal = CountDownLatch(1)
+        repeat(4) {
+            now += plan.remainingMillis(car)
+            plan.finished(car, 490, signal)
+        }
+        assertEquals(30_000L, plan.remainingMillis(car))
+        signal.countDown()
+        assertFalse(plan.waiting(car))
+        assertNull(plan.retrySignal)
+        plan.reset()
+        assertNull(plan.retrySignal)
+        assertFalse(plan.finished(car, 500))
+        assertFalse(plan.waiting(car))
     }
 
     @Test
@@ -93,24 +202,44 @@ class CheryReconnectTest {
     }
 
     @Test
-    fun twoRapidClosuresFromTheReportGiveTwelveSecondsAndOnlyOnePrompt() {
+    fun twoShortRetryIntervalsThenInfrequentProbesAndOnlyOnePrompt() {
         assertFalse(plan.finished(other, 510))
         assertFalse(plan.finished(car, 508))
         assertFalse(plan.waiting(car))
         now += 3_496
         assertTrue(plan.finished(car, 496))
         assertFalse(plan.waiting(other))
-        now += 11_999
-        assertTrue(plan.waiting(car))
-        now++
-        assertFalse(plan.waiting(car))
-        assertFalse(plan.finished(car, 506))
-        assertTrue(plan.waiting(car))
+        for (delay in listOf(6_000L, 6_000L, 30_000L, 30_000L)) {
+            now += delay - 1
+            assertTrue(plan.waiting(car))
+            now++
+            assertFalse(plan.waiting(car))
+            now += 506
+            assertFalse(plan.finished(car, 506))
+        }
         plan.reset()
         assertFalse(plan.waiting(car))
         assertFalse(plan.finished(car, 510))
         assertFalse(plan.finished(car, 496))
         assertTrue(plan.waiting(car))
+    }
+
+    @Test
+    fun rearmingWakesOnlyThePendingBackoffAndNeverRestartsProfileSetup() {
+        val signal = CountDownLatch(1)
+        plan.prepare(false, { true }, { ConnectResult.ALREADY_ACTIVE }, logs::add)
+        assertNull(plan.retrySignal)
+        now += 3_000
+        assertFalse(plan.finished(car, 500))
+        assertTrue(plan.finished(car, 500, signal))
+        assertTrue(plan.waiting(car))
+        signal.countDown()
+        assertFalse(plan.waiting(car))
+        assertFalse(plan.finished(car, 500, CountDownLatch(1)))
+        assertTrue(plan.waiting(car))
+        plan.reset()
+        assertNull(plan.retrySignal)
+        plan.prepare(false, { true }, { error("already requested") }, logs::add)
     }
 
     @Test
@@ -146,5 +275,73 @@ class CheryReconnectTest {
         assertTrue(guard.shouldEndSession())
         BtAclTracker.record(car, true, now)
         assertFalse(guard.shouldEndSession())
+    }
+
+    @Test
+    fun reportedLossAt10884msIsPrecededByARealRetryButMissingThatRetryNeverOverridesAclPolicy() {
+        val probes = OutboundProbePolicy()
+        val start = now
+        probes.arm(start, OutboundProbePolicy.USER_WINDOW_MILLIS)
+        BtAclTracker.record(car, true, start)
+        assertFalse(plan.finished(car, 508))
+        probes.beginSelfLinkChange(start)
+        probes.endSelfLinkChange(start)
+        now += 496
+        assertTrue(plan.finished(car, 496))
+        now += 3_000
+        assertTrue(plan.waiting(car))
+        now += 3_000
+        assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
+        assertFalse(plan.waiting(car))
+        val noRetry = OutboundProbePolicy()
+        noRetry.arm(start, OutboundProbePolicy.USER_WINDOW_MILLIS)
+        noRetry.beginSelfLinkChange(start)
+        noRetry.endSelfLinkChange(start)
+        probes.beginSelfLinkChange(now)
+        probes.endSelfLinkChange(now)
+        now += 500
+        assertFalse(plan.finished(car, 500))
+        now = start + 10_884
+        BtAclTracker.record(car, false, now)
+        assertFalse(noRetry.shouldProbe(BtAclTracker.observe(car), now))
+        assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
+        assertFalse(plan.waiting(car))
+        assertFalse(probes.shouldProbe(BtAclTracker.observe(car), start + OutboundProbePolicy.USER_WINDOW_MILLIS))
+    }
+
+    @Test
+    fun prolongedFastClosuresDoNotOutvoteOfflinePolicyAndARealReconnectionWakesTheRetry() {
+        val probes = OutboundProbePolicy()
+        probes.arm(now, OutboundProbePolicy.USER_WINDOW_MILLIS)
+        BtAclTracker.record(car, true, now)
+        repeat(4) {
+            now += plan.remainingMillis(car)
+            probes.beginSelfLinkChange(now)
+            probes.endSelfLinkChange(now)
+            now += 500
+            plan.finished(car, 500, log = logs::add)
+        }
+        assertEquals(30_000L, plan.remainingMillis(car))
+        assertEquals(2, logs.size)
+        now += 11_000
+        BtAclTracker.record(car, false, now)
+        assertFalse(probes.shouldProbe(BtAclTracker.observe(car), now))
+        val guard = AclLossGuard(car)
+        now += 2_000
+        BtAclTracker.record(car, true, now)
+        assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
+        assertFalse(guard.shouldEndSession())
+        assertFalse(plan.waiting(car))
+        probes.beginSelfLinkChange(now)
+        probes.endSelfLinkChange(now)
+        now += 496
+        assertFalse(plan.finished(car, 496))
+        assertEquals(30_000L, plan.remainingMillis(car))
+        now += 1_000
+        BtAclTracker.record(car, false, now)
+        assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
+        assertFalse(plan.waiting(car))
+        assertFalse(plan.finished(car, 500))
+        assertTrue(plan.waiting(car))
     }
 }

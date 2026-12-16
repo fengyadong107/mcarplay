@@ -1,6 +1,9 @@
 package com.mcarplay.app.iap2
 
+import com.mcarplay.app.compat.VehiclePreset
+import com.mcarplay.app.compat.VehiclePresetRuntime
 import com.mcarplay.app.diagnostics.ConnectionMilestone
+import com.mcarplay.app.transport.DuplexStream
 import com.mcarplay.app.transport.Iap2LinkChannel
 import com.mcarplay.app.transport.InMemoryStreamPair
 import org.junit.Assert.assertEquals
@@ -13,6 +16,7 @@ import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -98,6 +102,7 @@ class Iap2SenderSessionTest {
         assertEquals("CHERY", endpoint.receiverSignals.manufacturer)
         assertEquals("Tiggo", endpoint.receiverSignals.model)
         assertEquals(0, endpoint.airPlayPort)
+        assertFalse(endpoint.closedBeforeEndpoint)
         assertTrue(endpoint.ipAddresses.isEmpty())
         assertFalse("iAP2 结束尚未经过 AirPlay 配对", milestones.contains(ConnectionMilestone.PAIR_VERIFY))
         assertFalse(milestones.contains(ConnectionMilestone.RECORD))
@@ -111,6 +116,7 @@ class Iap2SenderSessionTest {
             val wifi = Iap2SenderSession.WifiConfiguration("Synthetic-Car-AP", "synthetic-password", 149, 2)
             val endpoint = cheryBringUp(wifi, airPlayPort = port)
             assertEquals(port, endpoint.airPlayPort)
+            assertFalse(endpoint.closedBeforeEndpoint)
             assertEquals(listOf("192.168.49.1", "fd00::1"), endpoint.ipAddresses)
             assertEquals(wifi.ssid, endpoint.ssid)
             assertEquals(149, endpoint.channel)
@@ -119,23 +125,132 @@ class Iap2SenderSessionTest {
         }
     }
 
+    @Test(timeout = 5_000)
+    fun cheryClosingAfterAvailabilityAckHandsOffOnlyThisRoundsWifiImmediately() {
+        val wifi = Iap2SenderSession.WifiConfiguration("Synthetic-Car-AP", "synthetic-password", 149, 2)
+        val delivered = mutableListOf<Iap2SenderSession.WifiConfiguration>()
+        val started = System.nanoTime()
+        val endpoint = cheryBringUp(wifi, closeAt = CloseAt.AFTER_AVAILABILITY_ACK) { delivered += it }
+        val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        assertTrue("断链应立即退出，不能等满 0x4301 的 3s 窗口，实际 ${elapsed}ms", elapsed < 2_500)
+        assertEquals(listOf(wifi), delivered)
+        assertTrue(endpoint.closedBeforeEndpoint)
+        assertEquals(wifi.ssid, endpoint.ssid)
+        assertEquals(wifi.passphrase, endpoint.passphrase)
+        assertEquals(wifi.channel, endpoint.channel)
+        assertEquals(wifi.securityType, endpoint.securityType)
+        assertEquals("CHERY", endpoint.receiverSignals.manufacturer)
+        assertEquals("Tiggo", endpoint.receiverSignals.model)
+        assertEquals(0, endpoint.airPlayPort)
+        assertTrue(endpoint.ipAddresses.isEmpty())
+        assertNull(endpoint.sourceVersion)
+        assertFalse(endpoint.portIsFallback)
+    }
+
+    @Test
+    fun cheryTransportWriteFailureCanOnlyHandOffWithoutARealStartSession() {
+        val wifi = Iap2SenderSession.WifiConfiguration("Synthetic-Car-AP", "synthetic-password", 149, 2)
+        // 0x4301 未声明，直接走 0x4e0e 的写失败路径，手机和模拟车机都不等待 0x4300 的 ACK。
+        val missing = cheryBringUp(wifi, providesStartSession = false, closeAt = CloseAt.TRANSPORT_WRITE)
+        assertTrue(missing.closedBeforeEndpoint)
+        assertEquals(0, missing.airPlayPort)
+        val announced = cheryBringUp(wifi, airPlayPort = 47001, closeAt = CloseAt.TRANSPORT_WRITE)
+        assertFalse(announced.closedBeforeEndpoint)
+        assertEquals(47001, announced.airPlayPort)
+    }
+
+    @Test
+    fun closedLinkCannotUseManualCheryPresetOrCachedOrInvalidCredentials() {
+        val wifi = Iap2SenderSession.WifiConfiguration("Synthetic-Car-AP", "synthetic-password", 149, 2)
+        val previous = VehiclePresetRuntime.current
+        try {
+            VehiclePresetRuntime.current = VehiclePreset.CHERY
+            assertThrows(IOException::class.java) {
+                cheryBringUp(wifi, closeAt = CloseAt.AFTER_AVAILABILITY_ACK, manufacturer = "Other")
+            }
+        } finally {
+            VehiclePresetRuntime.current = previous
+        }
+        assertThrows(IOException::class.java) {
+            cheryBringUp(null, closeAt = CloseAt.AFTER_AVAILABILITY_ACK)
+        }
+        for (invalid in listOf(wifi.copy(ssid = " "), wifi.copy(ssid = "车".repeat(11)), wifi.copy(passphrase = ""))) {
+            assertThrows(IOException::class.java) {
+                cheryBringUp(invalid, closeAt = CloseAt.AFTER_AVAILABILITY_ACK)
+            }
+        }
+        assertThrows(IOException::class.java) {
+            cheryBringUp(wifi, closeAt = CloseAt.AFTER_AVAILABILITY_ACK, rejectChallenge = true)
+        }
+        assertThrows(IOException::class.java) {
+            cheryBringUp(wifi, closeAt = CloseAt.AVAILABILITY_WRITE)
+        }
+    }
+
+    @Test(timeout = 5_000)
+    fun interruptedCheryHandshakeDoesNotHandOffOnClose() {
+        val wifi = Iap2SenderSession.WifiConfiguration("Synthetic-Car-AP", "synthetic-password", 149, 2)
+        assertThrows(IOException::class.java) {
+            cheryBringUp(wifi, closeAt = CloseAt.AFTER_AVAILABILITY_ACK, interruptAfterEnqueue = true)
+        }
+    }
+
+    private enum class CloseAt { AVAILABILITY_WRITE, AFTER_AVAILABILITY_ACK, TRANSPORT_WRITE }
+
     private fun cheryBringUp(
-        wifi: Iap2SenderSession.WifiConfiguration,
+        wifi: Iap2SenderSession.WifiConfiguration?,
         providesStartSession: Boolean = true,
         airPlayPort: Int = 7000,
         milestones: MutableList<ConnectionMilestone> = mutableListOf(),
+        closeAt: CloseAt? = null,
+        manufacturer: String = "CHERY",
+        rejectChallenge: Boolean = false,
+        interruptAfterEnqueue: Boolean = false,
         onWifi: (Iap2SenderSession.WifiConfiguration) -> Unit = {},
     ): Iap2SenderSession.CarPlayEndpoint {
         val pair = InMemoryStreamPair()
-        val phone = Iap2LinkChannel(pair.sideA, name = "chery-phone")
+        val availabilityWriteStarted = AtomicBoolean()
+        // 仅在复现报告时，模拟车机等手机记录入队和收到纯 ACK 后再关链。生产逻辑无需 ACK。
+        val availabilityQueuedAndAcked = CountDownLatch(2)
+        val stream =
+            object : DuplexStream by pair.sideA {
+                override fun write(bytes: ByteArray) {
+                    for (frame in Iap2Csm.Parser().offer(bytes)) {
+                        when (frame.messageId) {
+                            Iap2MessageIds.CARPLAY_AVAILABILITY -> {
+                                if (closeAt == CloseAt.AVAILABILITY_WRITE) throw IOException("0x4300 write failed")
+                                availabilityWriteStarted.set(true)
+                            }
+
+                            Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER ->
+                                if (closeAt == CloseAt.TRANSPORT_WRITE) throw IOException("0x4e0e write failed")
+                        }
+                    }
+                    pair.sideA.write(bytes)
+                }
+            }
+        val phone =
+            Iap2LinkChannel(stream, name = "chery-phone") { line ->
+                if (line.startsWith("LINK rx: ctl=0x40 ") &&
+                    line.endsWith("session=0 len=0") &&
+                    availabilityWriteStarted.compareAndSet(true, false)
+                ) {
+                    availabilityQueuedAndAcked.countDown()
+                }
+            }
         val accessory = Iap2LinkChannel(pair.sideB, name = "synthetic-chery")
         val mock =
             MockAccessory(
                 accessory,
-                shape = MockAccessory.Shape.CHERY,
-                wifiConfiguration = wifi,
+                // 无 0x5703 时借用纯新协议清单，仍自报 CHERY，且本地有旧 SSID。
+                shape = if (wifi == null) MockAccessory.Shape.BMW_ID9 else MockAccessory.Shape.CHERY,
+                manufacturer = manufacturer,
+                wifiConfiguration = wifi ?: Iap2SenderSession.WifiConfiguration("", "", 0, 0),
                 providesStartSession = providesStartSession,
                 airPlayPort = airPlayPort,
+                rejectChallenge = rejectChallenge,
+                closeAt = closeAt,
+                availabilityQueuedAndAcked = availabilityQueuedAndAcked,
             )
         val failure = AtomicReference<Throwable?>()
         val worker =
@@ -144,19 +259,28 @@ class Iap2SenderSessionTest {
                 start()
             }
         try {
-            val endpoint =
-                Iap2SenderSession(
-                    phone,
-                    log = {},
-                    bluetoothMac = "02:00:00:00:00:01",
-                    onWifiCredentials = onWifi,
-                    onMilestone = { milestones += it },
-                ).run(timeoutMillis = 5_000)
+            val result =
+                runCatching {
+                    Iap2SenderSession(
+                        phone,
+                        log = { line ->
+                            if (line.startsWith("iap2 tx=0x4300")) {
+                                if (interruptAfterEnqueue) Thread.currentThread().interrupt()
+                                availabilityQueuedAndAcked.countDown()
+                            }
+                        },
+                        bluetoothMac = "02:00:00:00:00:01",
+                        onWifiCredentials = onWifi,
+                        knownCarSsid = { "Cached-AP" },
+                        onMilestone = { milestones += it },
+                    ).run(timeoutMillis = 5_000)
+                }
+            if (interruptAfterEnqueue) assertTrue("不能吞掉取消信号", Thread.interrupted())
             worker.join(2_000)
             assertFalse("合成车机会话未结束", worker.isAlive)
             failure.get()?.let { throw AssertionError("合成车机会话失败", it) }
             assertEquals("CHERY 首次 MFi 必须只发 32B 挑战", listOf(32), mock.mfiChallengeSizes)
-            return endpoint
+            return result.getOrThrow()
         } finally {
             phone.close()
             accessory.close()
@@ -810,6 +934,10 @@ class Iap2SenderSessionTest {
             Iap2SenderSession.WifiConfiguration("MockAP", "secret-passphrase", 36, 2),
         private val providesStartSession: Boolean = true,
         private val airPlayPort: Int = 49152,
+        private val manufacturer: String = if (shape == Shape.CHERY) "CHERY" else "Mock Manufacturer",
+        private val rejectChallenge: Boolean = false,
+        private val closeAt: CloseAt? = null,
+        private val availabilityQueuedAndAcked: CountDownLatch? = null,
     ) {
         private val parser = Iap2Csm.Parser()
         private val pending = ArrayDeque<Iap2Csm.Frame>()
@@ -861,7 +989,7 @@ class Iap2SenderSessionTest {
                 Iap2MessageIds.IDENTIFICATION_INFORMATION,
                 Iap2Csm.string(0, identityName()),
                 Iap2Csm.string(1, if (shape == Shape.CHERY) "Tiggo" else "MU-1"),
-                Iap2Csm.string(2, if (shape == Shape.CHERY) "CHERY" else "Mock Manufacturer"),
+                Iap2Csm.string(2, manufacturer),
                 Iap2Csm.string(4, "test-1.0"),
                 *declarationParams(),
                 *eaProtocols
@@ -878,7 +1006,11 @@ class Iap2SenderSessionTest {
                     .parseParams(challenge.body)
                     .single { it.id == 0 }
                     .value.size
-            send(Iap2MessageIds.MFI_RESPONSE, Iap2Csm.param(0, ByteArray(70) { (it * 7).toByte() }))
+            if (rejectChallenge) {
+                send(Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
+            } else {
+                send(Iap2MessageIds.MFI_RESPONSE, Iap2Csm.param(0, ByteArray(70) { (it * 7).toByte() }))
+            }
             expect(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
 
             // 设备状态问候紧跟 0xAA05（真机次序，早于订阅与 0x5702；PR17 分段等待也靠它）
@@ -944,11 +1076,18 @@ class Iap2SenderSessionTest {
             }
 
             // CarPlay 启动
+            if (closeAt == CloseAt.AVAILABILITY_WRITE) return
             expect(Iap2MessageIds.CARPLAY_AVAILABILITY)
+            if (closeAt == CloseAt.AFTER_AVAILABILITY_ACK) {
+                check(availabilityQueuedAndAcked?.await(2, TimeUnit.SECONDS) == true) { "未观察到 0x4300 入队和链路 ACK" }
+                channel.close()
+                return
+            }
             if (providesStartSession && !lateStartSession && !startSessionDuringHidWait) {
                 sendStartSession()
             }
 
+            if (closeAt == CloseAt.TRANSPORT_WRITE) return
             expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
             if (providesStartSession && lateStartSession) {
                 // 车机打开 CarPlay 窗口后补发（Phase 1 早已结束）

@@ -17,6 +17,87 @@ class WifiJoinCoordinatorTest {
     private val completions = mutableListOf<Boolean>()
 
     @Test
+    fun earlyCloseObservesOriginalNetworkWithoutASecondJoinOrEndpointLock() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val task =
+            joins.prepare(joins.epoch, wifi) {
+                entered.countDown()
+                release.await(2, TimeUnit.SECONDS)
+                networkHandle = 42L
+                true
+            }!!
+        val worker = runAsync(task)
+        assertTrue(entered.await(2, TimeUnit.SECONDS))
+        try {
+            assertNull(joins.awaitBinding(1, wifi.ssid, 0))
+            assertNull(joins.awaitBinding(2, wifi.ssid, 0))
+            val binding = FutureTask { joins.awaitBinding(1, wifi.ssid, 2000) }
+            Thread(binding).start()
+            release.countDown()
+            val ready = requireNotNull(binding.get(2, TimeUnit.SECONDS))
+            assertTrue(worker.get(2, TimeUnit.SECONDS))
+            assertTrue(joins.ownsBinding(ready, 42L))
+            assertFalse(joins.ownsBinding(ready, 43L))
+            assertNull(joins.awaitBinding(1, "other", 0))
+            assertNull(joins.awaitBinding(2, wifi.ssid, 0))
+            // 新回连，即使同名同网络，也不能让旧验证再拿到配对资格。
+            val next = joins.prepare(joins.epoch, wifi.copy(btLinkId = 2), completions::add) { true }!!
+            assertFalse(joins.ownsBinding(ready, 42L))
+            assertTrue(next())
+            assertEquals(listOf(true), completions)
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun declineFailureOrCancellationCannotPromoteAnOldWifiTask() {
+        val declined =
+            joins.prepare(joins.epoch, wifi) {
+                joins.decline(this)
+                networkHandle = 42L
+                true
+            }!!
+        declined()
+        assertNull(joins.awaitBinding(1, wifi.ssid, 0))
+        assertTrue(joins.consumeDecline(1, wifi.ssid))
+        joins.prepare(joins.epoch, wifi) {
+            networkHandle = 42L
+            false
+        }!!()
+        assertNull(joins.awaitBinding(1, wifi.ssid, 0))
+        joins.prepare(joins.epoch, wifi) {
+            networkHandle = 42L
+            true
+        }!!()
+        val ready = requireNotNull(joins.awaitBinding(1, wifi.ssid, 0))
+        joins.cancel()
+        assertFalse(joins.ownsBinding(ready, 42L))
+        assertNull(joins.awaitBinding(1, wifi.ssid, 0))
+        // 旧配对被蓝牙断链中止，但监听仍运行。新回连即使同热点同网络也有独立资格。
+        joins.prepare(joins.epoch, wifi.copy(btLinkId = 2)) {
+            networkHandle = 42L
+            true
+        }!!()
+        assertTrue(joins.ownsBinding(requireNotNull(joins.awaitBinding(2, wifi.ssid, 0)), 42L))
+        assertFalse(joins.ownsBinding(ready, 42L))
+    }
+
+    @Test
+    fun aRealEndpointTakesOverTheJoinWhileRecoveryIsWaiting() {
+        val task =
+            joins.prepare(joins.epoch, wifi) {
+                networkHandle = 123L
+                true
+            }!!
+        assertNull(joins.prepare(joins.epoch, wifi, completions::add) { error("must reuse join") })
+        assertTrue(task())
+        assertEquals(listOf(true), completions)
+        assertNull(joins.awaitBinding(1, wifi.ssid, 0))
+    }
+
+    @Test
     fun credentialAndEndpointShareOneRequestIncludingUserChoice() {
         val prompt = CountDownLatch(1)
         val answer = CountDownLatch(1)

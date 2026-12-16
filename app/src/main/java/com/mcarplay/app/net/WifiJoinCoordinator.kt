@@ -12,6 +12,14 @@ internal class WifiJoinCoordinator {
     private val workerLock = Any()
     private var active: Attempt? = null
     private val declinedByLink = mutableMapOf<Long, String>()
+    private var lastBinding: Binding? = null
+
+    /** 只保留本次凭据任务成功绑定的网络身份，不保存密码。新任务即使同名也使旧观察失效。 */
+    internal class Binding(
+        val linkId: Long,
+        val ssid: String,
+        val networkHandle: Long,
+    )
 
     @Volatile
     var epoch = 0L
@@ -22,12 +30,36 @@ internal class WifiJoinCoordinator {
         internal var continuation: ((Boolean) -> Unit)?,
     ) {
         private val stopped = CountDownLatch(1)
+        var networkHandle: Long? = null
         val cancelled: Boolean get() = stopped.count == 0L
 
         internal fun cancel() = stopped.countDown()
 
         fun awaitCancellation(millis: Long): Boolean = stopped.await(millis, TimeUnit.MILLISECONDS)
     }
+
+    /** 只在后台观察既有 0x5703 的结果。不能注册 continuation，否则会挡住更新的真实回连。 */
+    fun awaitBinding(
+        linkId: Long,
+        ssid: String,
+        timeoutMs: Long,
+    ): Binding? {
+        fun matching() = lastBinding?.takeIf { it.linkId == linkId && it.ssid == ssid }
+        val pending =
+            synchronized(this) {
+                val attempt = active ?: return matching()
+                if (attempt.wifi.btLinkId != linkId || attempt.wifi.ssid != ssid || attempt.continuation != null) return null
+                attempt
+            }
+        if (!pending.awaitCancellation(timeoutMs)) return null
+        return synchronized(this) { matching() }
+    }
+
+    @Synchronized
+    fun ownsBinding(
+        binding: Binding,
+        networkHandle: Long?,
+    ): Boolean = lastBinding === binding && binding.networkHandle == networkHandle
 
     /** 在回答弹窗时记录，不能等工作线程退出，此时另一条链路可能已开始加入。 */
     @Synchronized
@@ -88,6 +120,7 @@ internal class WifiJoinCoordinator {
             previous.cancel()
         }
         if (linkId != null) declinedByLink.remove(linkId)
+        lastBinding = null
         val attempt = Attempt(wifi, onBound ?: previous?.continuation)
         active = attempt
         return { execute(attempt, join) }
@@ -108,6 +141,11 @@ internal class WifiJoinCoordinator {
                     synchronized(this) {
                         if (active === attempt) {
                             active = null
+                            val linkId = attempt.wifi.btLinkId
+                            val network = attempt.networkHandle
+                            if (bound && network != null && linkId != null && attempt.continuation == null && linkId !in declinedByLink) {
+                                lastBinding = Binding(linkId, attempt.wifi.ssid, network)
+                            }
                             attempt.cancel()
                             attempt.continuation
                         } else {
@@ -138,6 +176,7 @@ internal class WifiJoinCoordinator {
     @Synchronized
     fun cancel() {
         ++epoch
+        lastBinding = null
         declinedByLink.clear()
         active?.cancel()
         active = null

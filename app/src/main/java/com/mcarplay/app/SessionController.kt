@@ -56,6 +56,7 @@ import com.mcarplay.app.media.MediaSessionsState
 import com.mcarplay.app.net.AirPlayFeatures
 import com.mcarplay.app.net.CarPlayCtrlAdvertiser
 import com.mcarplay.app.net.CarPlayServiceBrowser
+import com.mcarplay.app.net.CheryHandoff
 import com.mcarplay.app.net.CtrlInviteGate
 import com.mcarplay.app.net.EndpointHosts
 import com.mcarplay.app.net.InviteRetryPolicy
@@ -811,7 +812,7 @@ object SessionController {
                 Iap2BluetoothServer(
                     context,
                     log = { line -> appendLog(line) },
-                    onEndpoint = { endpoint -> onCarPlayEndpoint(endpoint, "车机回连") },
+                    onEndpoint = { endpoint -> onBluetoothEndpoint(endpoint, "车机回连") },
                     onWifiCredentials = wifiCredentialHook,
                     onEndpointUpdate = { endpoint -> onLateEndpoint(endpoint, "车机回连") },
                     onLinkClosed = ::onSenderLinkClosed,
@@ -827,7 +828,7 @@ object SessionController {
                 Iap2BluetoothClient(
                     context,
                     log = { line -> appendLog(line) },
-                    onEndpoint = { endpoint -> onCarPlayEndpoint(endpoint, "主动连车机") },
+                    onEndpoint = { endpoint -> onBluetoothEndpoint(endpoint, "主动连车机") },
                     onWifiCredentials = wifiCredentialHook,
                     onEndpointUpdate = { endpoint -> onLateEndpoint(endpoint, "主动连车机") },
                     onLinkClosed = ::onSenderLinkClosed,
@@ -839,7 +840,8 @@ object SessionController {
                     targetProvider = targetProvider,
                     diagnostics = bluetoothDiagnostics,
                     onAdapterStateChanged = { state -> bluetoothServer?.onAdapterStateChanged(state) },
-                    canAwaitReturn = { !connectCancelled && bluetoothServer?.isRunning == true },
+                    // 上一轮配对断链会置 connectCancelled，但监听仍在接收新连接。用户停止则会关闭监听。
+                    canAwaitReturn = { !isDisconnecting() && bluetoothServer?.isRunning == true },
                     isStopping = ::isDisconnecting,
                     onAwaitingReceiverTap = { name ->
                         // 车机未自动回连时，保留手动选择 CarPlay 的提示。
@@ -1572,7 +1574,10 @@ object SessionController {
         lastCarWifiSsid = wifi.ssid
         ConnectionDiagnostics.milestoneCurrent(ConnectionMilestone.WIFI_CREDENTIALS, "source=0x5703")
         // 车机可能在收到 ctrl 邀请应答后才发 0x4301，不能等待端点才启动入网。
-        requestWifiJoin(epoch, wifi)
+        synchronized(this) {
+            if (sessionStarting.get() && pairingLinkId != wifi.btLinkId) return
+            requestWifiJoin(epoch, wifi)
+        }
     }
 
     /** 两条入口先登记再异步执行。端点到达时复用正在进行的入网及其用户选择。 */
@@ -1584,7 +1589,9 @@ object SessionController {
         val task =
             wifiJoins.prepare(epoch, wifi, onBound) {
                 val connector = wifiConnector ?: return@prepare false
-                if (boundCarSsid == wifi.ssid && connector.currentNetwork != null) {
+                val existing = connector.currentNetwork
+                if (boundCarSsid == wifi.ssid && existing != null) {
+                    networkHandle = existing.networkHandle
                     appendLog("WIFI: 车机热点已绑定，复用网络通道")
                     return@prepare true
                 }
@@ -1946,6 +1953,7 @@ object SessionController {
         val published =
             wifiJoins.publish(this) {
                 boundCarSsid = wifi.ssid
+                networkHandle = network.networkHandle
                 phaseHint = message
             }
         if (!published || cancelled) return false
@@ -3499,10 +3507,137 @@ object SessionController {
         return null
     }
 
+    /**
+     * 实际 0x4301 已证实选中车机的版本，无须等到 RECORD。手动车型或单独的广播不能写入学习结果。
+     * 提前断链的端点没有端口，只能旁听原来的入网结果，不能抢占正常回连。
+     */
+    private fun onBluetoothEndpoint(
+        endpoint: Iap2SenderSession.CarPlayEndpoint,
+        source: String,
+    ) {
+        val context = appContext ?: return
+        val observation = endpoint.observation
+        if (isDisconnecting() || !ReceiverDetectionRuntime.isCurrent(observation)) return
+        val target = TargetDevicePrefs.get(context)
+        if (observation != null &&
+            target != null &&
+            observation.binding == ReceiverDetectionRuntime.binding(target.address) &&
+            !ReceiverDetectionRuntime.collecting(observation)
+        ) {
+            if (endpoint.closedBeforeEndpoint) {
+                Bg.run("chery-handoff") { recoverCheryEndpoint(context, endpoint, target) }
+                return
+            }
+            if (CheryHandoff.canLearn(endpoint, target.address)) {
+                runCatching { TargetDevicePrefs.rememberChery450(context, observation.binding, true) }
+                    .onFailure { appendLog("BT-CHERY: 未能保存车机识别结果") }
+            }
+        }
+        if (!endpoint.closedBeforeEndpoint) onCarPlayEndpoint(endpoint, source)
+    }
+
+    private class VerifiedHandoff(
+        val client: AirPlayClient,
+        val keys: PairVerifyClient.ControlKeys,
+        val stillBound: () -> Boolean,
+    )
+
+    private fun recoverCheryEndpoint(
+        context: Context,
+        endpoint: Iap2SenderSession.CarPlayEndpoint,
+        target: TargetDevicePrefs.Target,
+    ) {
+        val id = endpoint.btLinkId ?: return
+        val observation = endpoint.observation ?: return
+
+        fun eligible(): Boolean =
+            !isDisconnecting() &&
+                isSessionRunning() &&
+                videoSender?.isRunning != true &&
+                ReceiverDetectionRuntime.isCurrent(observation) &&
+                !ReceiverDetectionRuntime.collecting(observation) &&
+                (VehiclePresetRuntime.current == VehiclePreset.AUTO || VehiclePresetRuntime.current == VehiclePreset.CHERY) &&
+                TargetDevicePrefs.matches(target, TargetDevicePrefs.get(context)?.address)
+
+        if (!eligible() || sessionStarting.get()) return
+        val binding = wifiJoins.awaitBinding(id, endpoint.ssid, ENDPOINT_RESOLVE_WAIT_MS) ?: return
+        val connector = wifiConnector ?: return
+        val network = connector.currentNetwork ?: return
+
+        // 用户停止会撤销绑定，上一轮的蓝牙中止只应拦截旧链路。新凭据必须取得新的绑定。
+        fun stillBound() =
+            eligible() && wifiConnector === connector && boundCarSsid == endpoint.ssid &&
+                wifiJoins.ownsBinding(binding, connector.currentNetwork?.networkHandle)
+
+        fun current() = !sessionStarting.get() && stillBound()
+
+        if (network.networkHandle != binding.networkHandle || !current()) return
+        appendLog("WIFI: 蓝牙端点提前断开，已绑定原热点，短时查找已配对车机")
+
+        // 每次观察独立发现，不读取上一轮缓存。只接收广播中标识、版本、加密能力和网段都一致的候选。
+        fun candidate(info: android.net.nsd.NsdServiceInfo): Iap2SenderSession.CarPlayEndpoint? {
+            if (android.os.Build.VERSION.SDK_INT >= 33 && info.network != null && info.network != network) return null
+            @Suppress("DEPRECATION")
+            val hosts = if (android.os.Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
+            val local = connector.localIpv4Address() ?: return null
+            return hosts.firstNotNullOfOrNull { address ->
+                CheryHandoff.discovered(
+                    endpoint,
+                    target.address,
+                    address.hostAddress ?: return@firstNotNullOfOrNull null,
+                    info.port,
+                    txtValue(info, "deviceid"),
+                    txtValue(info, "srcvers"),
+                    AirPlayFeatures.parse(txtValue(info, "features")),
+                    local,
+                )
+            }
+        }
+        val browser = CarPlayServiceBrowser(context, log = {}, accept = { candidate(it) != null })
+        val resolved =
+            try {
+                browser.start()
+                val deadline = SystemClock.uptimeMillis() + ENDPOINT_RESOLVE_WAIT_MS
+                while (current() && SystemClock.uptimeMillis() < deadline && browser.awaitEndpoint(100) == null) {
+                    if (Thread.currentThread().isInterrupted) return
+                }
+                browser.awaitEndpoint(0)?.let(::candidate)
+            } catch (error: RuntimeException) {
+                appendLog("WIFI: 车机服务发现失败（${error.javaClass.simpleName}），继续等待蓝牙回连")
+                return
+            } finally {
+                browser.stop()
+            }
+        if (!current()) return
+        if (resolved == null) {
+            appendLog("WIFI: 未发现匹配的车机服务，继续等待真实蓝牙回连")
+            return
+        }
+
+        fun canVerify() = current() && !BtSessionGate.outboundPaused
+        val client =
+            AirPlayClient(
+                resolved,
+                log = ::appendLog,
+                context = context.applicationContext,
+                linkGeneration = ReceiverProfile.linkGenerationOf(resolved.receiverSignals),
+                initialInfoRequest = ReceiverDetectionRuntime.infoRequest(observation),
+            )
+        try {
+            val keys = client.verifyRememberedReceiver(network, ::canVerify) ?: return
+            if (!canVerify()) return
+            // 验证成功后才竞争配对互斥。复用已加密的控制连接，整个过程不触发新入网、明文或网关重试。
+            onCarPlayEndpoint(resolved, "蓝牙提前断开后验证已有配对", VerifiedHandoff(client, keys, ::stillBound))
+        } finally {
+            if (currentClient !== client) client.close()
+        }
+    }
+
     /** BT 会话交接点：拿到 0x5703/0x4301 后两条路径流程一致——绑 WiFi → AirPlay 配对 → SETUP → 推流。 */
     private fun onCarPlayEndpoint(
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         source: String,
+        verified: VerifiedHandoff? = null,
     ) {
         val context = appContext ?: return
 
@@ -3524,11 +3659,12 @@ object SessionController {
         }
         synchronized(this) {
             if (!currentLink() || isDisconnecting() || (connectCancelled && !isSessionRunning())) return
+            if (verified != null && !verified.stillBound()) return
             if (wifiJoins.consumeDecline(endpoint.btLinkId, endpoint.ssid)) {
                 appendLog("WIFI: 用户已取消本次入网，忽略同一蓝牙链路迟到的热点信息")
                 return
             }
-            if (!sessionStarting.compareAndSet(false, true)) {
+            if (!CheryHandoff.tryClaim(endpoint, verified != null, sessionStarting)) {
                 appendLog(">>> [$source] 已有会话在处理中，忽略本次端点（等待上一轮结束）")
                 return
             }
@@ -3630,22 +3766,32 @@ object SessionController {
             ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.DISCOVERY)
             // 网络绑定完成：ctrl 广播重新注册（落到车机所在网络），同时开始后台 mDNS 发现。
             // 两者都发生在等邀请期间，不额外占用时间。
-            ctrlAdvertiser?.ensureForNetwork(endpoint.ssid, force = true, network = wifiConnector?.currentNetwork)
-            endpointBrowser?.restart()
+            if (verified == null) {
+                ctrlAdvertiser?.ensureForNetwork(endpoint.ssid, force = true, network = wifiConnector?.currentNetwork)
+                endpointBrowser?.restart()
+            }
             // 0x4301 自带完整地址+端口 = 接收端已明确告知「连这里」，无需等邀请
             // （DiPlay 测试台路径：本轮直接配对，省掉固定等待）。
             // IPv6 也算地址：奥迪 4xxx 的 0x4301 常只给 fe80::（旧判据只看 IPv4，
             // 会把这类端点当成「不完整」，白等 ctrl 邀请再退回网关兜底）。
             val endpointSelfContained =
                 endpoint.airPlayPort > 0 && EndpointHosts.hasUsable(endpoint.ipAddresses)
-            Bg.run("airplay-pairing") {
+
+            // 恢复线程已在后台，交接完成前由它负责回收未发布的连接。
+            fun dispatchPairing(task: () -> Unit) {
+                if (verified == null) Bg.run("airplay-pairing", task) else task()
+            }
+            dispatchPairing run@{
                 var abortStartup: (() -> Unit)? = null
                 try {
                     if (wasCancelled()) {
                         appendLog("AIRPLAY: 用户已取消——中止配对")
                         return@run
                     }
-                    if (endpointSelfContained) {
+                    if (verified != null) {
+                        if (!verified.stillBound()) return@run
+                        appendLog("AIRPLAY: 蓝牙提前断开，已通过车机身份验证，复用加密连接")
+                    } else if (endpointSelfContained) {
                         appendLog("AIRPLAY: 0x4301 端点完整（${endpoint.ipAddresses.firstOrNull()}:${endpoint.airPlayPort}）——直接配对，不等 ctrl 邀请")
                     } else {
                         // 等 ctrl 邀请（catplay CarPlayCtrlServer：邀请=车机已发现手机且
@@ -3656,12 +3802,12 @@ object SessionController {
                     // 端点解析放在邀请之后：车机的 `_airplay._tcp` 常在受邀后才上线，
                     // 且这一步最长 3s——必须在后台线程做，不能占住网络回调线程。
                     if (wasCancelled()) return@run
-                    var effectiveEndpoint = resolveEndpointHost(endpoint, source)
+                    var effectiveEndpoint = if (verified != null) endpoint else resolveEndpointHost(endpoint, source)
                     // 旧轮次不能在 mDNS 返回后拿走新连接的 0x4301。
                     val lateEndpoint =
                         synchronized(this) {
                             if (wasCancelled()) return@run
-                            pendingEndpointUpdate.also { pendingEndpointUpdate = null }
+                            if (verified != null) null else pendingEndpointUpdate.also { pendingEndpointUpdate = null }
                         }
                     lateEndpoint?.let { late ->
                         effectiveEndpoint = preferEndpoint(late, effectiveEndpoint)
@@ -3682,7 +3828,7 @@ object SessionController {
                         return@run
                     }
 
-                    fun newClient() =
+                    fun createClient() =
                         AirPlayClient(
                             effectiveEndpoint,
                             log = { line -> appendLog(line) },
@@ -3711,7 +3857,10 @@ object SessionController {
                                         (found?.let { "${it.host?.hostAddress}:${it.port}" } ?: "未发现"),
                                 )
                             },
-                        ).also { created ->
+                        )
+
+                    fun newClient() =
+                        (verified?.client ?: createClient()).also { created ->
                             created.onMilestone = { reached, detail ->
                                 ConnectionDiagnostics.timeline.milestone(diagnosticAttempt, reached, detail)
                             }
@@ -3732,7 +3881,7 @@ object SessionController {
 
                     fun publishClient(candidate: AirPlayClient): Boolean =
                         synchronized(this) {
-                            if (wasCancelled()) return false
+                            if (wasCancelled() || (verified != null && !verified.stillBound())) return false
                             // 与蓝牙断开互斥，不能让旧配对线程在断开后重新关闭出站探测。
                             BtSessionGate.sessionActive = true
                             currentClient = candidate
@@ -3748,7 +3897,7 @@ object SessionController {
                     }
                     phaseHint = t(R.string.sc_pairing)
                     ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.PAIRING)
-                    drainPendingEndpoint(client)
+                    if (verified == null) drainPendingEndpoint(client)
                     val compatibility = ReceiverCompatibility.describe(client.receiverCompatibility())
                     appendLog(compatibility)
                     ConnectionDiagnostics.timeline.note(diagnosticAttempt, compatibility)
@@ -3759,7 +3908,14 @@ object SessionController {
                     // 用户看到的就是「连不上」。
                     val noPairing = client.receiverCompatibility().pairingMode == ReceiverCompatibility.PairingMode.ADVERTISED_PLAIN
                     var keys: PairVerifyClient.ControlKeys? =
-                        if (noPairing) {
+                        if (verified != null) {
+                            ConnectionDiagnostics.timeline.milestone(
+                                diagnosticAttempt,
+                                ConnectionMilestone.PAIR_VERIFY,
+                                "savedTrust=true recovery=true",
+                            )
+                            verified.keys
+                        } else if (noPairing) {
                             client.skipPairing("TXT features 未声明 HK_PAIRING_AND_ENCRYPT")
                             client.reconnect()
                             null
@@ -3874,6 +4030,11 @@ object SessionController {
                             return@run
                         }
                         if (setup != null && client.controlChannelClosed) {
+                            if (verified != null) {
+                                appendLog("AIRPLAY: 车机在恢复 SETUP 后关闭了控制通道，等待蓝牙回连")
+                                runCatching { client.close() }
+                                return@run
+                            }
                             // 帕萨特 2025（VW4211）：没等到新鲜 ctrl 邀请就连入时，初始 SETUP 照回 200
                             // 但随即关控制通道；继续往下走只会得到假会话（/info、事件通道、屏幕流全失败）。
                             appendLog(
@@ -4516,7 +4677,13 @@ object SessionController {
                 endpoint.securityType,
                 endpoint.btLinkId,
             )
-        if (ownsConnection()) requestWifiJoin(wifiEpoch, wifiConfig, continueWithNetwork)
+        if (ownsConnection()) {
+            if (verified == null) {
+                requestWifiJoin(wifiEpoch, wifiConfig, continueWithNetwork)
+            } else {
+                continueWithNetwork(verified.stillBound())
+            }
+        }
     }
 
     /** 用户在 WLAN 页手动切换时只打开一次设置。无 Shizuku 时使用可读 SSID，并在绑定时再次核对。 */

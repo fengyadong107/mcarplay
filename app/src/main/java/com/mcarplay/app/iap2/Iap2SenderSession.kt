@@ -107,6 +107,8 @@ class Iap2SenderSession(
         val portIsFallback: Boolean = false,
         /** 仅在本机交接时填入，关联同一条 RFCOMM 链路的凭据、端点和关闭事件。 */
         val btLinkId: Long? = null,
+        /** 仅供本轮热点上重新发现端点。蓝牙已断，不能按正常 Phase 1 成功进入保活。 */
+        val closedBeforeEndpoint: Boolean = false,
     )
 
     private val parser = Iap2Csm.Parser()
@@ -291,20 +293,21 @@ class Iap2SenderSession(
         //  - 测试台 DiPlay（Carlinkit AuthV3 EC 身份）：**只接受精确 32B**，长度不符直接断链。
         // 全部无应答也不中止——我们不校验签名（0xAA05 自报），由 0x5702 是否应答判定放行。
         val pinnedLength = ReceiverCompatibility.resolve(receiverSignals).pinnedMfiChallengeLength
-        runMfiChallenge(
-            deadline,
-            prefer20First = legacyCar,
-            // 固定长度时不读也不写长度记忆：一次挂起或断链不能把唯一可用的长度判死
-            receiverKey =
-                if (rememberMfi &&
-                    pinnedLength == null
-                ) {
-                    ReceiverFingerprint.handshake(receiverBinding, receiverSignals)
-                } else {
-                    null
-                },
-            pinnedLength = pinnedLength,
-        )
+        val mfiResponded =
+            runMfiChallenge(
+                deadline,
+                prefer20First = legacyCar,
+                // 固定长度时不读也不写长度记忆：一次挂起或断链不能把唯一可用的长度判死
+                receiverKey =
+                    if (rememberMfi &&
+                        pinnedLength == null
+                    ) {
+                        ReceiverFingerprint.handshake(receiverBinding, receiverSignals)
+                    } else {
+                        null
+                    },
+                pinnedLength = pinnedLength,
+            )
         send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
         log("iap2 tx=0xaa05 authentication-succeeded（自报）")
         reached(ConnectionMilestone.IAP2_AUTHENTICATED)
@@ -457,10 +460,11 @@ class Iap2SenderSession(
         //    超时返回无端点的 CarPlayEndpoint，由主控 mDNS 合成。
         // 0x4300 同样发后不管：2026-10-11 12:52 轮实测车机曾对它停止 ACK
         // （事件通道 SYN 洪水把它打懵的时段），链路看门狗险些再次自杀。
-        sendFireAndForget(
-            Iap2MessageIds.CARPLAY_AVAILABILITY,
-            Iap2Csm.group(1, Iap2Csm.u8(0, 1), Iap2Csm.string(1, bluetoothMac)),
-        )
+        val availabilityQueuedWhileAlive =
+            sendFireAndForget(
+                Iap2MessageIds.CARPLAY_AVAILABILITY,
+                Iap2Csm.group(1, Iap2Csm.u8(0, 1), Iap2Csm.string(1, bluetoothMac)),
+            )
         // 车机声明里没有 0x4301 就直接跳过等待（Audi 实测每轮白等 10s）：
         // 真 iPhone 对这类车机也不等——AirPlay 端点经 mDNS/网关合成。
         val declaresStartSession = accessoryDeclaresSend(Iap2MessageIds.CARPLAY_START_SESSION)
@@ -488,7 +492,9 @@ class Iap2SenderSession(
                 // 2 分 35 秒（2026-10-18 日志）。措辞必须保留「稍后可能补发」的预期，
                 // 否则排查时会被这句话误导成「这条路对本车不通」。
                 log(
-                    if (declaresStartSession == true) {
+                    if (!channel.isAlive) {
+                        "iap2 0x4301 未到，链路已关闭"
+                    } else if (declaresStartSession == true) {
                         "iap2 0x4301 在 ${startSessionWindow / 1_000_000_000}s 窗口内未到" +
                             "（车机声明会发——可能稍后补发，保活期间收到会重新触发配对）——" +
                             "先用 mDNS/网关"
@@ -577,13 +583,32 @@ class Iap2SenderSession(
             )
         }
 
+        // 奇瑞回连在 0x4301 前关链。0x4300 只要求已入队且当时链路存活，无法据此确认写出，也不要求 ACK。
+        // 必须有本轮车机自报、挑战应答和 0x5703，不能用手选车型、自报 0xaa05、缓存热点或 ctrl 邀请代替。
+        val canRediscover =
+            startSession == null &&
+                availabilityQueuedWhileAlive &&
+                mfiResponded &&
+                receiverSignals.manufacturer?.trim().equals("CHERY", ignoreCase = true) &&
+                wifiFromExchange != null &&
+                wifiFromExchange.ssid.isNotBlank() &&
+                wifiFromExchange.ssid.encodeToByteArray().size <= 32 &&
+                wifiFromExchange.passphrase.isNotBlank()
         // 真机顺序：0x4301 之后回 0x4E0E（传输标识确认）。
         // Audi 实测：车机对该消息**接受但从不 ACK**（其余包毫秒级 ACK）——必须发后不管，
         // 否则重传看门狗在 +20s 把整条蓝牙链路杀掉（EA 会话/触摸载体随之丢失）。
         sendFireAndForget(
             Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
             Iap2Csm.string(0, bluetoothMac),
+            allowClosedLink = canRediscover,
         )
+        if (canRediscover && !channel.isAlive) {
+            if (hasQueuedStartSession() || Thread.currentThread().isInterrupted) {
+                throw IOException("iAP2 链路在发送 0x4e0e 时关闭")
+            }
+            log("iap2 CHERY 0x4300 入队时链路存活（写出和 ACK 未核实），随后断链且未收到 0x4301，交由主控核对本轮热点并重新发现")
+            return endpoint.copy(receiverSignals = receiverSignals, closedBeforeEndpoint = true)
+        }
         log("iap2 0x4e0d/0x4e0e/0x4300 —— Phase 1 完成：拿到热点凭据与（可能的）AirPlay 端点")
 
         // 后续（Phase 2）：加入热点 → mDNS 解析 _airplay._tcp → AirPlay 主会话。
@@ -721,6 +746,7 @@ class Iap2SenderSession(
      * 「真车都 20B 优先」每次连接都白等 6 秒。记忆命中后直接把上次成功的长度排第一。
      * 全部无应答时不抛异常直接返回——我们跳过签名校验，由后续 0x5702 是否获得应答
      * 判定对端是否放行（真车实测无应答后 0xaa05 仍可推进）。
+     * @return 是否实际收到 0xaa03，供断链后恢复判断。正常会话仍按原策略自报 0xaa05。
      */
     private fun runMfiChallenge(
         deadline: Long,
@@ -728,7 +754,7 @@ class Iap2SenderSession(
         receiverKey: String?,
         /** 接收端策略固定的挑战长度：只发这一档，等 [MfiLengthMemory.KNOWN_GOOD_WINDOW_MS]。 */
         pinnedLength: Int? = null,
-    ) {
+    ): Boolean {
         val baselineLengths =
             if (prefer20First) {
                 listOf(MFI_ATTEMPTS[1].first, MFI_ATTEMPTS[0].first, MFI_ATTEMPTS[2].first)
@@ -780,7 +806,7 @@ class Iap2SenderSession(
                         } else {
                             log("iap2 MFi 挑战期间链路断开（${size}B）——按链路故障处理，不计入被拒档位")
                         }
-                        return
+                        return false
                     }
                     continue
                 }
@@ -806,7 +832,7 @@ class Iap2SenderSession(
             if (gotResponse) {
                 // 多档共用连接时，迟到应答可能属于上一档；无可靠归属就不训练成功参数。
                 if (position == 0) receiverKey?.let { MfiLengthMemory.recordSuccess(context, it, size) }
-                return
+                return true
             }
             if (gotFailure) {
                 receiverKey?.let { MfiLengthMemory.recordRejected(context, it, size) }
@@ -819,6 +845,7 @@ class Iap2SenderSession(
                 log("iap2 MFi 挑战全部无应答——跳过校验直接发 0xaa05（由 0x5702 判定车机是否放行）")
             }
         }
+        return false
     }
 
     /** 设备状态问候只发一次；[force] = true 时再发一轮（0x5703 等待期间的补救）。 */
@@ -951,22 +978,39 @@ class Iap2SenderSession(
             }
         }
 
-    /** [send] 的发后不管变体：链路不因对端不 ACK 此消息而重传/死亡（见 0x4E0E）。 */
+    /**
+     * [send] 的发后不管变体。true 表示所有分片已入队且检查时链路存活。窗口满时分片仍可能排队，
+     * 无法据此确认实际写出或对端 ACK。只有最后一帧允许将已确认的断链交给调用方处理。
+     */
     private fun sendFireAndForget(
         messageId: Int,
         body: ByteArray,
-    ) {
+        allowClosedLink: Boolean = false,
+    ): Boolean {
         val frame = Iap2Csm.encode(messageId, body)
         val limit = channel.peerMaxControlPayload() ?: (frame.size - 1).coerceAtLeast(1)
         var offset = 0
         while (offset < frame.size) {
             val end = minOf(offset + limit, frame.size)
             if (!channel.sendControl(frame.copyOfRange(offset, end), awaitAck = false)) {
+                if (allowClosedLink && !channel.isAlive) return false
                 throw IOException("iAP2 链路在发送 0x${messageId.toString(16)} 时关闭")
             }
             offset = end
         }
-        log("iap2 tx=0x${messageId.toString(16).padStart(4, '0')}（发后不管）")
+        val alive = channel.isAlive
+        log("iap2 tx=0x${messageId.toString(16).padStart(4, '0')}（已入队，不等待 ACK）")
+        return alive
+    }
+
+    /** 仅在断链后检查已排队的帧，防止未声明或窗口边界到达的真实 0x4301 被当成缺席。 */
+    private fun hasQueuedStartSession(): Boolean {
+        val id = Iap2MessageIds.CARPLAY_START_SESSION
+        if (hasPendingMessage(id) || receivedFrames.any { it.messageId == id }) return true
+        while (true) {
+            val bytes = channel.recvControl(0) ?: return false
+            if (parser.offer(bytes).any { it.messageId == id }) return true
+        }
     }
 
     private fun expect(

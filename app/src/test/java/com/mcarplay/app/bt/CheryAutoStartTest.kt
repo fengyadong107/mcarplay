@@ -8,8 +8,40 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Proxy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
 
 class CheryAutoStartTest {
+    @Test
+    fun manualTapAndRepeatedAclWakeThePendingRetryWithoutStartingAnotherWorker() {
+        val logs = mutableListOf<String>()
+        val client = Iap2BluetoothClient(StartupContext(), log = logs::add)
+        val signal =
+            client.javaClass
+                .getDeclaredField("retrySignal")
+                .apply { isAccessible = true }
+                .get(client) as AtomicReference<*>
+        client.javaClass
+            .getDeclaredField("running")
+            .apply { isAccessible = true }
+            .setBoolean(client, true)
+        val plan = CheryReconnect("car") { 100L }
+        assertFalse(plan.finished("car", 490))
+        for (automatic in listOf(true, false)) {
+            plan.finished("car", 510, signal.get() as CountDownLatch)
+            assertTrue(plan.waiting("car"))
+            assertTrue(client.start(automatic))
+            assertFalse(plan.waiting("car"))
+        }
+        assertTrue(logs.isEmpty())
+        val pending = signal.get() as CountDownLatch
+        plan.finished("car", 510, pending)
+        assertEquals(30_000L, plan.remainingMillis("car"))
+        client.stop()
+        assertFalse(client.isRunning)
+        assertEquals(0L, pending.count)
+    }
+
     @Test
     fun repeatedAclRearmsProbesWithoutConsumingTheManualSession() {
         val context = StartupContext()

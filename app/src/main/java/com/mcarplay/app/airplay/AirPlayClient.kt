@@ -1,6 +1,7 @@
 package com.mcarplay.app.airplay
 
 import android.content.Context
+import android.net.Network
 import android.os.SystemClock
 import com.mcarplay.app.audio.AudioCodec
 import com.mcarplay.app.audio.AudioProfile
@@ -90,6 +91,10 @@ class AirPlayClient(
     @Volatile
     private var endpoint: Iap2SenderSession.CarPlayEndpoint = initialEndpoint
 
+    /** 早断链恢复客户端终身只允许在绑定的网络上验证一次；close 后也不能改走普通连接。 */
+    private val verifyOnly = initialEndpoint.closedBeforeEndpoint
+    private var verificationStarted = false
+
     /** 端点代数：ensureConnected 用它检测「连接途中端点被换掉」，避免把新端点的请求发到旧地址。 */
     @Volatile
     private var endpointGeneration = 0
@@ -123,6 +128,7 @@ class AirPlayClient(
     private val timingServer = TimingServer(log)
 
     /** pair-verify 之后启用：所有后续 RTSP 报文整体加密封装。 */
+    @Volatile
     private var cipher: ControlCipher? = null
 
     /** 握手阶段缓存的 /info（音频协商用：audioType/格式/延迟按车机声明选）。 */
@@ -186,6 +192,7 @@ class AirPlayClient(
      * SETUP 被拒后由调用方回退（不会比旧行为更差）。
      */
     fun skipPairing(reason: String) {
+        if (verifyOnly) return
         pairingUnsupported = true
         log("AIRPLAY: 跳过 HomeKit 配对（$reason）——使用 et=NONE 明文会话 + AES-CTR 屏幕流")
     }
@@ -199,6 +206,7 @@ class AirPlayClient(
      * 就补做一次 pair-setup/pair-verify 再 SETUP。TXT features 判断错误时不至于直接失败。
      */
     fun retryWithPairing(windowMillis: Long = 30_000): PairVerifyClient.ControlKeys? {
+        if (verifyOnly) return null
         pairingUnsupported = false
         close()
         log("AIRPLAY: 明文 SETUP 未通过——尝试加密升级（补做 HomeKit 配对）")
@@ -286,7 +294,11 @@ class AirPlayClient(
         private set
 
     /** 会话已激活且控制通道仍在：只有这时 [stopLikeIphone] 的 TEARDOWN 才有对象。 */
-    val sessionActive: Boolean get() = recordAccepted && socket?.isClosed == false
+    val sessionActive: Boolean get() = recordAccepted && controlSocketOpen
+
+    // 对端 EOF 时本地 Socket.isClosed 仍可能为 false。恢复连接不能在原通道失效后继续启动。
+    private val controlSocketOpen: Boolean get() = socket?.isClosed == false && (!verifyOnly || !controlChannelClosed)
+    private val verifiedControlReady: Boolean get() = controlEncrypted && !cancelled && isSessionAlive(connectionEpoch)
 
     fun receiverCompatibility(): ReceiverCompatibility.Policy {
         val current = endpoint
@@ -323,6 +335,7 @@ class AirPlayClient(
         newEndpoint: Iap2SenderSession.CarPlayEndpoint,
         reason: String,
     ): Boolean {
+        if (verifyOnly) return false
         val old = endpoint
         val next =
             newEndpoint.copy(
@@ -355,7 +368,80 @@ class AirPlayClient(
         return true
     }
 
+    /** 早断链恢复只在新客户端上验证一次旧信任。失败由调用方关闭，成功保留原连接供加密 SETUP。 */
+    internal fun verifyRememberedReceiver(
+        network: Network,
+        isCurrent: () -> Boolean,
+    ): PairVerifyClient.ControlKeys? = verifyRememberedReceiver(bindSocket = network::bindSocket, isCurrent = isCurrent)
+
+    internal fun verifyRememberedReceiver(
+        bindSocket: (Socket) -> Unit,
+        isCurrent: () -> Boolean,
+    ): PairVerifyClient.ControlKeys? {
+        synchronized(this) {
+            if (!verifyOnly || verificationStarted) return null
+            verificationStarted = true
+        }
+        val target = endpoint
+        val epoch = connectionEpoch
+        val host = target.ipAddresses.singleOrNull() ?: return null
+        if (target.portIsFallback || target.airPlayPort !in 1..65535 || socket != null) return null
+        // 只接受发现的 IP 字面量，不解析主机名，也不猜测链路本地 IPv6 的接口。
+        if (':' !in host) {
+            val parts = host.split('.')
+            if (parts.size != 4 || parts.any { it.toIntOrNull() !in 0..255 || it.any { c -> c !in '0'..'9' } }) return null
+        }
+
+        fun current() = !cancelled && !sessionStopping && connectionEpoch == epoch && endpoint === target && isCurrent()
+
+        if (!current()) return null
+        try {
+            val identity = loadIdentity() ?: return null
+            if (identity.pairingId.isBlank() || identity.privateKey.size != 32) return null
+            val remembered = ReceiverPairingStore(context).load(target, identity.pairingId) ?: return null
+            val address = InetAddress.getByName(host)
+            if (address.isAnyLocalAddress || address.isMulticastAddress) return null
+            if (address is Inet6Address && address.isLinkLocalAddress && address.scopeId == 0) return null
+            if (!current()) return null
+            val client = Socket()
+            try {
+                bindSocket(client)
+                if (!current()) return null
+                client.connect(InetSocketAddress(address, target.airPlayPort), VERIFY_TIMEOUT_MILLIS)
+                TcpLiveness.configure(client, "控制通道", log)
+                if (!current()) return null
+                synchronized(this) {
+                    if (cancelled || sessionStopping || connectionEpoch != epoch || socket != null) return null
+                    socket = client
+                    activeAddress = address
+                    activeHost = addressLiteral(address)
+                }
+            } finally {
+                if (socket !== client) runCatching { client.close() }
+            }
+            milestone(ConnectionMilestone.AIRPLAY_CONNECTED, "port=advertised")
+            val transport =
+                TlvTransport { path, body ->
+                    if (!current()) throw IOException("验证已取消")
+                    postPairing(path, body, timeoutMillis = VERIFY_TIMEOUT_MILLIS, expectedEpoch = epoch)
+                }
+            // 普通 PairingHandshake 会在拒绝时注销旧信任并重新注册，此处必须直接做双向验证。
+            val keys = PairVerifyClient(identity, transport, log).run(remembered.publicKey, remembered.pairingId)
+            if (!current()) return null
+            synchronized(this) {
+                if (cancelled || !isSessionAlive(epoch) || controlChannelClosed || socket !== client) return null
+                cipher = ControlCipher(keys.phoneReadKey, keys.phoneWriteKey)
+            }
+            milestone(ConnectionMilestone.PAIR_VERIFY, "savedTrust=true")
+            return keys
+        } catch (error: Exception) {
+            log("AIRPLAY: 已保存配对验证失败（${error.javaClass.simpleName}）")
+            return null
+        }
+    }
+
     fun runPairing(windowMillis: Long = PAIRING_WINDOW_MILLIS): PairVerifyClient.ControlKeys? {
+        if (verifyOnly) return null
         pairingInProgress = true
         try {
             return runPairingLoop(windowMillis)
@@ -650,7 +736,7 @@ class AirPlayClient(
     }
 
     /** 心跳绑定启动时的连接代次；旧线程不能跟随同一客户端的新 socket。 */
-    private fun isSessionAlive(epoch: Long): Boolean = !sessionStopping && connectionEpoch == epoch && socket?.isClosed == false
+    private fun isSessionAlive(epoch: Long): Boolean = !sessionStopping && connectionEpoch == epoch && controlSocketOpen
 
     internal val connectionGeneration: Long get() = connectionEpoch
 
@@ -1047,6 +1133,7 @@ class AirPlayClient(
      * 清单对照 catplay（真车验证的发送端，含 viewAreas/uiContext 等视频必需项）。
      */
     fun runSetup(): SetupInfo? {
+        if (verifyOnly && !verifiedControlReady) return null
         val deviceId = setupDeviceId()
         val policy = receiverCompatibility()
         log(ReceiverCompatibility.describe(policy))
@@ -1133,6 +1220,7 @@ class AirPlayClient(
         // `hidDevices uuids=[]` / `displayUuid=null` 两个结果，看不到原因。
         var infoRoot: Map<*, *>? = null
         val infoMap = loadInfoWithDiagnostics()
+        if (verifyOnly && !verifiedControlReady) return null
         log(ReceiverCompatibility.describe(receiverCompatibility()))
         infoRoot = infoMap
         val display = (infoMap?.get("displays") as? List<*>)?.firstOrNull() as? Map<*, *>
@@ -1247,7 +1335,8 @@ class AirPlayClient(
      * 会话内被拒时再补一次**独立短连接**探测：接收端的 AirPlay 服务通常允许未绑定
      * 会话的 `/info`（能力查询），而活跃会话内的 `/info` 反而常被按 455/403 拒掉。
      */
-    internal fun loadInfoWithDiagnostics(): Map<*, *>? {
+    internal fun loadInfoWithDiagnostics(sideProbeDelayMillis: Long = 25_000): Map<*, *>? {
+        if (verifyOnly && !verifiedControlReady) return null
         var statusLine = "未请求"
         var body = ByteArray(0)
         try {
@@ -1263,6 +1352,7 @@ class AirPlayClient(
                 body = alternative.second
             }
             if (!statusLine.contains("200") || body.isEmpty()) {
+                if (verifyOnly) return null
                 log("AIRPLAY: /info 首次 [$statusLine] body=${body.size}B → 800ms 后重试一次")
                 Thread.sleep(800)
                 ensureConnected(2_000)
@@ -1277,7 +1367,7 @@ class AirPlayClient(
             log("AIRPLAY: /info 请求异常 - ${error.javaClass.simpleName}: ${error.message}")
         }
         parseInfoBody(statusLine, body)?.let { return it }
-        if (!detecting) scheduleSideProbe()
+        if (!detecting && !verifyOnly) scheduleSideProbe(sideProbeDelayMillis)
         return null
     }
 
@@ -1291,7 +1381,7 @@ class AirPlayClient(
      * 探到 HID 设备就立刻补发 `hidSetInputMode`——触摸可能当场生效（显示屏几何本轮已定，
      * 改不了，但输入通路可以不重建会话就补上）。
      */
-    private fun scheduleSideProbe(delayMillis: Long = 25_000) {
+    private fun scheduleSideProbe(delayMillis: Long) {
         Thread(
             {
                 runCatching { Thread.sleep(delayMillis) }
@@ -1348,7 +1438,7 @@ class AirPlayClient(
      */
     private fun probeInfoOnSideConnection(timeoutMillis: Int = 4_000): Map<*, *>? {
         val target = endpoint
-        if (target.airPlayPort <= 0) return null
+        if (verifyOnly || target.airPlayPort <= 0) return null
         val host =
             activeHost ?: EndpointHosts.candidates(target.ipAddresses).firstOrNull() ?: return null
         var probe: Socket? = null
@@ -2103,6 +2193,9 @@ class AirPlayClient(
         /** 等车机打开 AirPlay 窗口的总时长（用户在车机上点手机图标的等待窗口）。 */
         private const val PAIRING_WINDOW_MILLIS = 120_000L
 
+        /** 早断链恢复的 TCP 连接及每次 pair-verify 应答分别限时。 */
+        private const val VERIFY_TIMEOUT_MILLIS = 2_000
+
         /** 配对重试期间调用 [retryTick] 的间隔（次）：每轮回 2s，10 次 ≈ 每 20s 重新公告一次。 */
         private const val RETRY_TICK_ATTEMPTS = 10
 
@@ -2695,7 +2788,7 @@ class AirPlayClient(
         val attempt: java.util.concurrent.CompletableFuture<Boolean>?
         val owner: Boolean
         synchronized(this) {
-            if (sessionStopping || socket?.isClosed != false) return false
+            if (sessionStopping || !controlSocketOpen) return false
             epoch = connectionEpoch
             screen = activeScreen
             val single = singleRecordMode ?: receiverCompatibility().singleRecordPerSession.also { singleRecordMode = it }
@@ -2981,6 +3074,7 @@ class AirPlayClient(
     // ---- RTSP 请求 ----
 
     private fun ensureConnected(timeoutMillis: Int = 5_000): Boolean {
+        if (verifyOnly) return verifiedControlReady
         if (socket?.isConnected == true && socket?.isClosed == false) return true
         val connectEpoch = synchronized(this) { if (closingConnections != 0) return false else connectionEpoch }
         // 快照端点与代数：连接期间主控可能换端点（0x4301 晚到），
@@ -3120,6 +3214,8 @@ class AirPlayClient(
     private fun postPairing(
         path: String,
         body: ByteArray,
+        timeoutMillis: Int = 10_000,
+        expectedEpoch: Long? = null,
     ): ByteArray {
         val extra =
             buildList {
@@ -3131,8 +3227,10 @@ class AirPlayClient(
                 "POST",
                 path,
                 body,
+                timeoutMillis = timeoutMillis,
                 contentType = "application/pairing+tlv8",
                 extraHeaders = extra,
+                expectedEpoch = expectedEpoch,
             )
         // 诊断（真车 403 排查）：请求长度 + 应答状态行/长度/头部字节
         val headHex = responseBody.take(16).joinToString(" ") { "%02x".format(it) }
@@ -3175,6 +3273,7 @@ class AirPlayClient(
                 throw IOException("控制连接已更替（$method $path）")
             }
             if (sessionStopping && !allowDuringStop) throw IOException("会话正在结束（$method $path）")
+            if (verifyOnly && controlChannelClosed) throw IOException("恢复控制通道已关闭")
             startReader(client)
             cseq = ++cSeq
             // 先登记再写：响应可能在 write 返回前就到达
@@ -3191,6 +3290,7 @@ class AirPlayClient(
                         "\r\n"
                 val plaintext = head.toByteArray(Charsets.US_ASCII) + body
                 val encryption = cipher
+                if (verifyOnly && encryption == null && path != "/pair-verify") throw IOException("恢复控制通道尚未验证")
                 val wire =
                     if (encryption != null) {
                         synchronized(encryption) { encryption.encrypt(plaintext) }
@@ -3344,6 +3444,7 @@ class AirPlayClient(
                     "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n" +
                         (message.cseq?.let { "CSeq: $it\r\n" } ?: "") + "\r\n"
                 val encryption = cipher
+                if (verifyOnly && encryption == null) return@runCatching
                 synchronized(rtspWriteLock) {
                     val out = socket?.getOutputStream() ?: return@runCatching
                     out.write(
@@ -3469,8 +3570,10 @@ class AirPlayClient(
 
     // ---- 身份持久化 ----
 
-    private fun loadOrCreateIdentity(): ControllerIdentity {
-        val preferences = context?.getSharedPreferences("airplay_identity", Context.MODE_PRIVATE)
+    private val identityPreferences get() = context?.getSharedPreferences("airplay_identity", Context.MODE_PRIVATE)
+
+    private fun loadIdentity(): ControllerIdentity? {
+        val preferences = identityPreferences
         val storedId = preferences?.getString("pairingId", null)
         val storedPrivate = preferences?.getString("privateKey", null)
         if (storedId != null && storedPrivate != null) {
@@ -3478,9 +3581,14 @@ class AirPlayClient(
             val publicKey = AirPlayCrypto.ed25519PublicKey(privateKey)
             return ControllerIdentity(storedId, privateKey, publicKey)
         }
+        return null
+    }
+
+    private fun loadOrCreateIdentity(): ControllerIdentity {
+        loadIdentity()?.let { return it }
         val keyPair = AirPlayCrypto.ed25519Generate()
         val pairingId = UUID.randomUUID().toString()
-        preferences
+        identityPreferences
             ?.edit()
             ?.putString("pairingId", pairingId)
             ?.putString("privateKey", Base64.getEncoder().encodeToString(keyPair.privateKey))
