@@ -53,6 +53,7 @@ object SupportReport {
                 "RECEIVER_DETECTION " + ReceiverDetectionRuntime.reportSummary(),
                 "BLUETOOTH_DIAGNOSTICS " + SessionController.bluetoothDiagnosticSummary(),
                 "CARWITH_NOTIFICATION_PROBE " + CarWithNotificationProbe.diagnosticSummary(),
+                SessionController.formalCarLifeSummary()?.let { "CARLIFE_SESSION_DIAGNOSTICS $it" },
                 "CARLIFE_SELF_TEST_DIAGNOSTICS " + CarLifeDiagnostics.reportSummary(),
             ).joinToString("\n\n").ifEmpty { "本进程尚无连接尝试；请复现问题后再导出" }
         return render(

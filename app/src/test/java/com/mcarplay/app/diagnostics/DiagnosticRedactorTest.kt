@@ -8,6 +8,16 @@ import org.junit.Test
 
 class DiagnosticRedactorTest {
     @Test
+    fun handoffAndTouchCountersSurviveRedactionWithoutReceiverIdentifiers() {
+        val handoff = "HANDOFF: link=42 result=discovery_identity elapsedMs=80"
+        val touch = "CARLIFE_SESSION_DIAGNOSTICS touch=[reports=3 contacts=6 mapped=3 downOk=1 moveOk=2 upOk=1 failed=0 maxWriteMs=26]"
+        val safe = DiagnosticRedactor().redact("$handoff\n$touch deviceID=11:22:33:44:55:66")
+        assertTrue(safe.contains(handoff))
+        assertTrue(safe.contains(touch))
+        assertFalse(safe.contains("11:22:33:44:55:66"))
+    }
+
+    @Test
     fun performanceCountersRemainNumericAndMissingCountersStayAbsent() {
         val record = JSONObject()
         addGcStats(record) {

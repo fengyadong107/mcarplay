@@ -113,6 +113,18 @@ still-redacted recent runtime history.
   `CARLIFE-DIAG` lines carry a source-run ID and record entry, source environment,
   all-listeners-connected, stop and failure snapshots. No extra TCP probes are
   made: a second connection can reset CarLife's session.
+- `CARLIFE_SESSION_DIAGNOSTICS` captures the live projection session at export.
+  Its `touch` counters also appear in stop and failure snapshots. `reports` counts
+  HID touch callbacks, `contacts` counts their input points, and `mapped` counts
+  points mapped into the video. `downOk`, `moveOk` and `upOk` count successful
+  local writes, including releases generated during cleanup. `notReady`,
+  `noSocket` and `failed` distinguish rejected and failed writes. `maxWriteMs`
+  measures the slowest write attempt. These counters contain no coordinates.
+  A successful write does not confirm that the application acted on the touch.
+- `HANDOFF` links an early Bluetooth disconnect to the Wi-Fi binding, receiver
+  discovery and verification steps. `link` is a process-local number.
+  `verified` means the saved pairing was verified. Check SETUP and the first
+  video write separately before concluding that projection started.
 - `CARWITH_NOTIFICATION_PROBE` is a process-wide, read-only presence probe that
   reuses the existing notification-access grant. It records only whether a
   notification from `com.miui.carlink` was observed, whether

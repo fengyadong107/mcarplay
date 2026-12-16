@@ -66,6 +66,7 @@ class CarLifeSession(
     private val unparsedAudio = java.util.concurrent.ConcurrentHashMap<CarLifeChannel, Long>()
     private val touchState = CarLifeTouchState()
     private val multiTouchState = CarLifeMultiTouchState()
+    private val touchDelivery = TouchDeliveryStats()
     private var multiTouchWireLogCount = 0
 
     @Volatile
@@ -159,7 +160,8 @@ class CarLifeSession(
             "entry=$entryResult route=$entryRoute background=$entryLaunchedInBackground " +
             "entryBlockedSuspected=$entryBlockedSuspected code=${endDiagnosticCode?.name ?: "NONE"} " +
             "commandFrames=$commandFramesReceived carwithNotification=[${notificationProbeSummary()}] " +
-            "listeners=[${connector?.diagnosticSummary() ?: lastChannelSummary}] video=${videoInfo()} ${stats.snapshot().summary()}"
+            "listeners=[${connector?.diagnosticSummary() ?: lastChannelSummary}] video=${videoInfo()} ${stats.snapshot().summary()} " +
+            "touch=[${touchDelivery.summary()}]"
     }
 
     fun start(): Boolean {
@@ -227,7 +229,12 @@ class CarLifeSession(
     }
 
     /** HID 多槽触点（已映射到视频坐标）→ 单点或 0x68001 复合动作。 */
-    fun sendHidContacts(contacts: List<CarLifeMultiTouchState.Contact>): Boolean {
+    fun sendHidContacts(
+        contacts: List<CarLifeMultiTouchState.Contact>,
+        received: Int = contacts.size,
+    ): Boolean {
+        touchDelivery.report(received, contacts.size)
+        if (contacts.isEmpty()) return false
         val commands = multiTouchState.onFrame(contacts, videoWidth, videoHeight)
         if (commands.isEmpty()) return false
         var any = false
@@ -240,7 +247,7 @@ class CarLifeSession(
                         "#$multiTouchWireLogCount",
                 )
             }
-            if (writeWireTouch(command)) any = true
+            if (writeWireTouch(command, touchDelivery)) any = true
         }
         return any
     }
@@ -701,35 +708,47 @@ class CarLifeSession(
         return writeWireTouch(CarLifeWireTouch(kind, x, y))
     }
 
-    private fun writeWireTouch(command: CarLifeWireTouch): Boolean {
-        if (stateMachine.state != CarLifeStateMachine.State.VIDEO_RUNNING) return false
-        val socket = connector?.socket(CarLifeChannel.TOUCH) ?: return false
-        return runCatching {
-            val cipher = stateMachine.payloadCipher
-            val payload =
-                if (command.serviceType == CarLifeProtocol.TOUCH_ACTION) {
-                    CarLifeProtocol.touchActionPayload(
-                        command.action,
-                        command.x,
-                        command.y,
-                        command.pointerX,
-                        command.pointerY,
-                    )
-                } else {
-                    CarLifeProtocol.touchPayload(command.x, command.y)
-                }
-            val body = if (cipher != null) cipher.encrypt(payload) else payload
-            synchronized(socket) {
-                socket.getOutputStream().apply {
-                    write(CarLifeProtocol.encodeCommand(command.serviceType, body))
-                    flush()
-                }
-            }
-            true
-        }.getOrElse {
-            connectionClosed(CarLifeChannel.TOUCH)
-            false
+    private fun writeWireTouch(
+        command: CarLifeWireTouch,
+        delivery: TouchDeliveryStats? = null,
+    ): Boolean {
+        if (stateMachine.state != CarLifeStateMachine.State.VIDEO_RUNNING) {
+            delivery?.notReady()
+            return false
         }
+        val socket = connector?.socket(CarLifeChannel.TOUCH)
+        if (socket == null) {
+            delivery?.noSocket()
+            return false
+        }
+        val started = System.nanoTime()
+        val result =
+            runCatching {
+                val cipher = stateMachine.payloadCipher
+                val payload =
+                    if (command.serviceType == CarLifeProtocol.TOUCH_ACTION) {
+                        CarLifeProtocol.touchActionPayload(
+                            command.action,
+                            command.x,
+                            command.y,
+                            command.pointerX,
+                            command.pointerY,
+                        )
+                    } else {
+                        CarLifeProtocol.touchPayload(command.x, command.y)
+                    }
+                val body = if (cipher != null) cipher.encrypt(payload) else payload
+                synchronized(socket) {
+                    socket.getOutputStream().apply {
+                        write(CarLifeProtocol.encodeCommand(command.serviceType, body))
+                        flush()
+                    }
+                }
+                true
+            }
+        delivery?.wrote(command, result.isSuccess, System.nanoTime() - started)
+        if (result.isFailure) connectionClosed(CarLifeChannel.TOUCH)
+        return result.isSuccess
     }
 
     /** 车机硬按键 → CarWith（0x68008）；未进入视频阶段或发送失败返回 false。 */
@@ -754,7 +773,7 @@ class CarLifeSession(
 
     private fun releaseActiveTouch() {
         for (command in multiTouchState.releaseAll()) {
-            writeWireTouch(command)
+            writeWireTouch(command, touchDelivery)
         }
         val (x, y) = touchState.releasePoint() ?: return
         sendTouchAction(CarLifeTouchAction.UP, x, y)
