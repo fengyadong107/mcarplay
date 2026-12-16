@@ -17,6 +17,35 @@ class WifiJoinCoordinatorTest {
     private val completions = mutableListOf<Boolean>()
 
     @Test
+    fun onlyFailedDiscoveryOnThisCarsCurrentBindingCanEnableAutomaticRecovery() {
+        fun join(link: Long): WifiJoinCoordinator.Binding {
+            val task =
+                joins.prepare(joins.epoch, wifi.copy(btLinkId = link)) {
+                    networkHandle = 42L
+                    true
+                }!!
+            assertTrue(task())
+            return requireNotNull(joins.awaitBinding(link, wifi.ssid, 0))
+        }
+
+        val first = join(1)
+        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, 42L))
+        joins.recordFailedHandoff(first, "CAR")
+        assertTrue(joins.hasFailedHandoff("car", wifi.ssid, 42L))
+        assertFalse(joins.hasFailedHandoff("other", wifi.ssid, 42L))
+        assertFalse(joins.hasFailedHandoff("car", "other", 42L))
+        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, null))
+        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, 43L))
+        val second = join(2)
+        joins.recordFailedHandoff(first, "CAR")
+        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, 42L))
+        joins.recordFailedHandoff(second, "CAR")
+        assertTrue(joins.hasFailedHandoff("car", wifi.ssid, 42L))
+        joins.cancel()
+        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, 42L))
+    }
+
+    @Test
     fun earlyCloseObservesOriginalNetworkWithoutASecondJoinOrEndpointLock() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)

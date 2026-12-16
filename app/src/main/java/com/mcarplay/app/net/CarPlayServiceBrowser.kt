@@ -3,6 +3,7 @@ package com.mcarplay.app.net
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.SystemClock
 
 /**
  * mDNS 服务发现：找到接收端（车机/xcertplay）广播的 _airplay._tcp，
@@ -13,8 +14,8 @@ import android.net.nsd.NsdServiceInfo
 class CarPlayServiceBrowser(
     context: Context,
     private val log: (String) -> Unit,
-    /** 结果验收：只缓存/上报真正的车机端点（手机双归属时 mDNS 会混入其它 AirPlay 设备）。 */
-    private val accept: (NsdServiceInfo) -> Boolean = { true },
+    /** 验收通过返回 null，拒绝时仅返回固定原因。验收期间可能停止扫描，回调不要直接发布结果。 */
+    private val rejection: (NsdServiceInfo) -> String? = { null },
     private val onEndpoint: (NsdServiceInfo) -> Unit = {},
 ) {
     companion object {
@@ -24,7 +25,15 @@ class CarPlayServiceBrowser(
     }
 
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
-    private var discovering = false
+    private var discoveryStats: DiscoveryStats? = null
+
+    /** 当前轮次的脱敏摘要，stop 后保留至下次 start。 */
+    @Synchronized
+    fun discoverySummary(): String = discoveryStats?.summary() ?: "nsd=idle"
+
+    /** 本轮最后一次已完成的拒绝，尚未提交的验收不计入。 */
+    @Synchronized
+    fun lastRejection(): String? = discoveryStats?.lastRejection()
 
     /**
      * 已解析到的 `_airplay._tcp`（本网段）。在加入车机热点的瞬间就开始后台发现，
@@ -44,8 +53,8 @@ class CarPlayServiceBrowser(
      * 调用方通常在等待期间继续做别的事（绑定网络、握手），不是纯粹的阻塞 sleep。
      */
     fun awaitEndpoint(timeoutMillis: Long): NsdServiceInfo? {
-        val deadline = android.os.SystemClock.uptimeMillis() + timeoutMillis
-        while (android.os.SystemClock.uptimeMillis() < deadline) {
+        val deadline = SystemClock.uptimeMillis() + timeoutMillis
+        while (SystemClock.uptimeMillis() < deadline) {
             resolved?.let { return it }
             try {
                 Thread.sleep(100)
@@ -58,15 +67,22 @@ class CarPlayServiceBrowser(
 
     @Synchronized
     fun start(serviceType: String = AIRPLAY_TYPE) {
-        if (discovering) {
+        if (discoveryListener != null) {
             log("$TAG: 已在扫描中")
             return
         }
         log("$TAG: 开始发现 $serviceType")
-        val listener = newDiscoveryListener()
+        val stats = DiscoveryStats(SystemClock::uptimeMillis)
+        discoveryStats = stats
+        val listener = newDiscoveryListener(stats)
         discoveryListener = listener
-        nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
-        discovering = true
+        try {
+            nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (error: RuntimeException) {
+            stats.startFailed(null)
+            discoveryListener = null
+            throw error
+        }
     }
 
     /**
@@ -77,7 +93,7 @@ class CarPlayServiceBrowser(
     @Synchronized
     fun restart(serviceType: String = AIRPLAY_TYPE) {
         resetCache()
-        if (discovering) {
+        if (discoveryListener != null) {
             stop()
             log("$TAG: 已清缓存，重新发现以重报现有服务")
         }
@@ -86,25 +102,26 @@ class CarPlayServiceBrowser(
 
     @Synchronized
     fun stop() {
-        if (!discovering) return
-        discoveryListener?.let { listener -> runCatching { nsdManager.stopServiceDiscovery(listener) } }
+        val listener = discoveryListener ?: return
+        discoveryStats?.stop()
         discoveryListener = null
-        discovering = false
+        runCatching { nsdManager.stopServiceDiscovery(listener) }
         log("$TAG: 停止发现")
     }
 
     // 每轮发现一个新监听器：stopServiceDiscovery 是异步的，旧监听器未注销前复用会抛「listener already in use」
     private var discoveryListener: NsdManager.DiscoveryListener? = null
 
-    private fun newDiscoveryListener() =
+    private fun newDiscoveryListener(stats: DiscoveryStats) =
         object : NsdManager.DiscoveryListener {
             override fun onStartDiscoveryFailed(
                 serviceType: String,
                 errorCode: Int,
             ) {
-                if (discoveryListener === this) {
+                synchronized(this@CarPlayServiceBrowser) {
+                    if (discoveryListener !== this) return
+                    stats.startFailed(errorCode)
                     discoveryListener = null
-                    discovering = false
                 }
                 log("$TAG: 发现启动失败 code=$errorCode")
             }
@@ -116,13 +133,14 @@ class CarPlayServiceBrowser(
                 log("$TAG: 停止失败 code=$errorCode")
             }
 
-            override fun onDiscoveryStarted(serviceType: String) = Unit
+            override fun onDiscoveryStarted(serviceType: String) = stats.started()
 
             override fun onDiscoveryStopped(serviceType: String) = Unit
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (!stats.found()) return
                 log("$TAG: 发现服务 ${serviceInfo.serviceName} (${serviceInfo.serviceType})，解析中…")
-                resolveWithRetry(serviceInfo, attempts = 3)
+                resolveWithRetry(serviceInfo, stats, attempts = 3)
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
@@ -132,18 +150,22 @@ class CarPlayServiceBrowser(
 
     private fun resolveWithRetry(
         serviceInfo: NsdServiceInfo,
+        stats: DiscoveryStats,
         attempts: Int,
     ) {
+        if (!stats.beginResolve()) return
         val listener =
             object : NsdManager.ResolveListener {
                 override fun onResolveFailed(
                     info: NsdServiceInfo,
                     errorCode: Int,
                 ) {
-                    if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE && attempts > 1) {
+                    val retrying = errorCode == NsdManager.FAILURE_ALREADY_ACTIVE && attempts > 1
+                    if (!stats.resolveFailed(errorCode, retrying)) return
+                    if (retrying) {
                         Thread {
                             Thread.sleep(200)
-                            resolveWithRetry(info, attempts - 1)
+                            resolveWithRetry(info, stats, attempts - 1)
                         }.start()
                     } else {
                         log("$TAG: 解析失败 ${info.serviceName} code=$errorCode")
@@ -151,6 +173,7 @@ class CarPlayServiceBrowser(
                 }
 
                 override fun onServiceResolved(info: NsdServiceInfo) {
+                    if (!stats.resolved()) return
                     val host = info.host?.hostAddress ?: "no-host"
                     val txt =
                         info.attributes.entries.joinToString(", ") { (key, value) ->
@@ -162,13 +185,22 @@ class CarPlayServiceBrowser(
                             "$key=$text"
                         }
                     // 验收放在缓存之前：非车机端点（如同一 WiFi 上的 Mac）不得污染 awaitEndpoint
-                    val accepted = accept(info)
+                    val reason = rejection(info)
+                    val accepted = reason == null
+                    synchronized(this@CarPlayServiceBrowser) {
+                        // 验收期间可能已重启。缓存写入与 restart 清缓存互斥。
+                        if (!stats.validated(reason)) return
+                        if (accepted) resolved = info
+                    }
                     log("$TAG: OK ${info.serviceName} -> $host:${info.port}${if (accepted) "" else "（非车机，忽略）"}")
                     if (txt.isNotEmpty()) log("$TAG: TXT $txt")
-                    if (accepted) resolved = info
-                    onEndpoint(info)
+                    if (accepted) onEndpoint(info)
                 }
             }
-        nsdManager.resolveService(serviceInfo, listener)
+        try {
+            nsdManager.resolveService(serviceInfo, listener)
+        } catch (_: RuntimeException) {
+            if (stats.resolveFailed(null, retrying = false)) log("$TAG: 解析请求异常")
+        }
     }
 }

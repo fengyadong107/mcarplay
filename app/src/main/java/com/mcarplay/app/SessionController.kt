@@ -88,7 +88,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
@@ -867,19 +866,24 @@ object SessionController {
                 CarPlayServiceBrowser(
                     context,
                     log = { line -> appendLog(line) },
-                    accept = { info ->
+                    rejection = { info ->
                         // 手机双归属（连车机热点 + 自己开热点共享给电脑）时 mDNS 会跨网
                         // 发现电脑的 AirPlay 接收器（macOS 自带）——2026-10-11 实测把
                         // MacBook 当成车机连了 120s。非本网段一律不算车机。
                         // 地址判定统一走 EndpointHosts：IPv4 按 /24 前缀，链路本地 IPv6
                         // 天然只在本链路，全局 IPv6 按 /64 比对。旧实现只认 IPv4，会把
                         // 只广播 fe80:: 的奥迪 4xxx 直接丢掉（2026-10-19）。
-                        val ip = info.host?.hostAddress ?: return@CarPlayServiceBrowser false
-                        EndpointHosts.isSameNetwork(
-                            ip,
-                            wifiConnector?.localIpv4Address(),
-                            wifiConnector?.localIpv6Addresses().orEmpty(),
-                        )
+                        val ip = info.host?.hostAddress ?: return@CarPlayServiceBrowser "no_address"
+                        if (EndpointHosts.isSameNetwork(
+                                ip,
+                                wifiConnector?.localIpv4Address(),
+                                wifiConnector?.localIpv6Addresses().orEmpty(),
+                            )
+                        ) {
+                            null
+                        } else {
+                            "subnet"
+                        }
                     },
                 )
         }
@@ -2896,6 +2900,9 @@ object SessionController {
         // 网段过滤（防误连同网 macOS 接收器）由 browser 的 accept 统一做。
         val info =
             endpointBrowser?.awaitEndpoint(ENDPOINT_RESOLVE_WAIT_MS) ?: run {
+                endpointBrowser?.let { browser ->
+                    appendLog(">>> [$source] NSD ${browser.discoverySummary()} lastRejection=${browser.lastRejection() ?: "none"}")
+                }
                 // 兜底：热点场景车机 IP = 网关（Audi 实测 .1，但取网关更通用）。
                 // mDNS 在部分网络/机型上不稳定（2026-10-11 实测车机 mDNS 时有时无）；
                 // 网关地址 + 默认端口 7000 直接连，AirPlay 端口是固定约定。
@@ -3622,18 +3629,19 @@ object SessionController {
 
         if (network.networkHandle != binding.networkHandle || !current()) return note("binding_changed")
         note("bound")
-        val rejection = AtomicReference("no_service")
 
         // 每次观察独立发现，不读取上一轮缓存。只接收广播中标识、版本、加密能力和网段都一致的候选。
-        fun candidate(info: android.net.nsd.NsdServiceInfo): Iap2SenderSession.CarPlayEndpoint? {
+        fun candidate(
+            info: android.net.nsd.NsdServiceInfo,
+            rejected: (String) -> Unit = {},
+        ): Iap2SenderSession.CarPlayEndpoint? {
             if (android.os.Build.VERSION.SDK_INT >= 33 && info.network != null && info.network != network) {
-                rejection.set("other_network")
+                rejected("other_network")
                 return null
             }
             @Suppress("DEPRECATION")
             val hosts = if (android.os.Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
             val local = connector.localIpv4Address()
-            rejection.set("no_address")
             return hosts.firstNotNullOfOrNull { address ->
                 CheryHandoff.discovered(
                     endpoint,
@@ -3644,27 +3652,51 @@ object SessionController {
                     txtValue(info, "srcvers"),
                     AirPlayFeatures.parse(txtValue(info, "features")),
                     local,
-                    rejection::set,
+                    rejected,
                 )
             }
         }
-        val browser = CarPlayServiceBrowser(context, log = {}, accept = { candidate(it) != null })
+        val browser =
+            CarPlayServiceBrowser(
+                context,
+                log = {},
+                rejection = { info ->
+                    var reason = "no_address"
+                    if (candidate(info) { reason = it } == null) reason else null
+                },
+            )
+        try {
+            browser.start()
+            val deadline = SystemClock.uptimeMillis() + ENDPOINT_RESOLVE_WAIT_MS
+            while (current() && SystemClock.uptimeMillis() < deadline && browser.awaitEndpoint(100) == null) {
+                if (Thread.currentThread().isInterrupted) return
+            }
+        } catch (error: RuntimeException) {
+            appendLog("WIFI: 车机服务发现失败（${error.javaClass.simpleName}），继续等待蓝牙回连")
+        } finally {
+            // 与解析成功写入互斥，冻结本轮后再读最终结果，避免截止瞬间漏接。
+            browser.stop()
+            appendLog("HANDOFF: link=$id ${browser.discoverySummary()}")
+        }
+        if (!current()) return note("superseded")
+        val matched = browser.awaitEndpoint(0)
+        if (matched == null) {
+            wifiJoins.recordFailedHandoff(binding, target.address)
+            val reason =
+                if (browser.discoverySummary().startsWith("nsd=accept_pending")) {
+                    "accept_pending"
+                } else {
+                    browser.lastRejection() ?: "unresolved"
+                }
+            return note("discovery_$reason")
+        }
+        // 验收后本机地址仍可能改变。复核失败不授权主动断开媒体蓝牙。
         val resolved =
             try {
-                browser.start()
-                val deadline = SystemClock.uptimeMillis() + ENDPOINT_RESOLVE_WAIT_MS
-                while (current() && SystemClock.uptimeMillis() < deadline && browser.awaitEndpoint(100) == null) {
-                    if (Thread.currentThread().isInterrupted) return
-                }
-                browser.awaitEndpoint(0)?.let(::candidate)
-            } catch (error: RuntimeException) {
-                appendLog("WIFI: 车机服务发现失败（${error.javaClass.simpleName}），继续等待蓝牙回连")
-                return
-            } finally {
-                browser.stop()
-            }
-        if (!current()) return note("superseded")
-        if (resolved == null) return note("discovery_${rejection.get()}")
+                candidate(matched)
+            } catch (_: RuntimeException) {
+                null
+            } ?: return note("revalidation_failed")
         note("matched")
 
         fun canVerify() = current() && !BtSessionGate.outboundPaused

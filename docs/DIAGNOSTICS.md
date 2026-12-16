@@ -125,6 +125,14 @@ still-redacted recent runtime history.
   discovery and verification steps. `link` is a process-local number.
   `verified` means the saved pairing was verified. Check SETUP and the first
   video write separately before concluding that projection started.
+  The `nsd` summary freezes when this discovery attempt stops. Distinguish
+  `start_pending`, `start_failed` and `start_exception` from `no_service`,
+  which requires a successful scan start. Check `found`, `attempts`, `failed`
+  and `pending` for resolution delays or retries. `resolved`, `accepted` and
+  `rejected` distinguish address resolution from receiver validation.
+  `accept_pending` means validation was still in progress at the cutoff.
+  Timing fields are milliseconds from the discovery request, with -1 for
+  events that did not occur. The summary omits names, addresses and TXT data.
 - `CARWITH_NOTIFICATION_PROBE` is a process-wide, read-only presence probe that
   reuses the existing notification-access grant. It records only whether a
   notification from `com.miui.carlink` was observed, whether

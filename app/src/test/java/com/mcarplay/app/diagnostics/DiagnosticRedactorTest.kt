@@ -18,6 +18,20 @@ class DiagnosticRedactorTest {
     }
 
     @Test
+    fun bluetoothRetryAndDiscoveryDiagnosticsKeepOnlyFixedStatesAndCounters() {
+        val summary =
+            "BT-RECOVERY trigger=AUTO phase=start\n" +
+                "BT-RECOVERY trigger=AUTO result=REQUESTED elapsedMs=120\n" +
+                "BT-RECOVERY phase=stall earlyCloseMs=490\n" +
+                "BT-RECOVERY state=WAITING wifiBound=true\n" +
+                "HANDOFF: link=1 result=discovery_unresolved elapsedMs=3000\n" +
+                "HANDOFF: link=1 result=revalidation_failed elapsedMs=3100\n" +
+                "HANDOFF: link=1 nsd=resolve_failed nsdMs=3000 startedMs=11 firstFoundMs=31 firstResolvedMs=-1 " +
+                "found=1 attempts=2 failed=2 exceptions=0 resolved=0 accepted=0 rejected=0 pending=0 startCode=none resolveCode=3"
+        assertEquals(summary, DiagnosticRedactor.scrubAtSource(summary))
+    }
+
+    @Test
     fun performanceCountersRemainNumericAndMissingCountersStayAbsent() {
         val record = JSONObject()
         addGcStats(record) {

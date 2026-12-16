@@ -19,7 +19,10 @@ internal class WifiJoinCoordinator {
         val linkId: Long,
         val ssid: String,
         val networkHandle: Long,
-    )
+    ) {
+        // 仅在协调器锁内访问。替换凭据或取消本轮时，随 lastBinding 一起失效。
+        internal var failedHandoffPeer: String? = null
+    }
 
     @Volatile
     var epoch = 0L
@@ -60,6 +63,24 @@ internal class WifiJoinCoordinator {
         binding: Binding,
         networkHandle: Long?,
     ): Boolean = lastBinding === binding && binding.networkHandle == networkHandle
+
+    @Synchronized
+    fun recordFailedHandoff(
+        binding: Binding,
+        peer: String,
+    ) {
+        if (lastBinding === binding) binding.failedHandoffPeer = peer
+    }
+
+    @Synchronized
+    fun hasFailedHandoff(
+        peer: String,
+        ssid: String?,
+        networkHandle: Long?,
+    ): Boolean {
+        val binding = lastBinding ?: return false
+        return binding.ssid == ssid && binding.networkHandle == networkHandle && binding.failedHandoffPeer.equals(peer, true)
+    }
 
     /** 在回答弹窗时记录，不能等工作线程退出，此时另一条链路可能已开始加入。 */
     @Synchronized
