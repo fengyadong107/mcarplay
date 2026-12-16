@@ -301,6 +301,7 @@ class Iap2BluetoothServer(
             }
             channel.runSenderSession(
                 context,
+                inbound.handoff,
                 SESSION_TIMEOUT_MILLIS,
                 log,
                 // 手动退役时 EA01 可能异步结束，迟到的断链回调不能取消新轮配对。

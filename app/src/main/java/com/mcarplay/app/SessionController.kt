@@ -88,6 +88,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
@@ -528,6 +529,8 @@ object SessionController {
 
     internal fun isFormalCarLifeActive(): Boolean = currentCarLifeSession?.isRunning == true
 
+    internal fun formalCarLifeSummary(): String? = currentCarLifeSession?.takeIf { it.isRunning }?.diagnosticSummary()
+
     val runningDiagnosticCarLifeSession: CarLifeSession?
         get() = diagnosticCarLifeSession?.takeIf { it.isRunning }
 
@@ -608,6 +611,9 @@ object SessionController {
     @Volatile
     private var pendingEndpointUpdate: Iap2SenderSession.CarPlayEndpoint? = null
 
+    // 仅在提前断链恢复的 SETUP 期间使用。与 pairingLinkId 由主控锁一并切换。
+    private var returnDuringSetup: CheryHandoff.ReturnDuringSetup? = null
+
     /** 主界面最近一次被盖住的时刻（uptimeMillis）；null = 主界面在前台或尚未显示。 */
     @Volatile
     private var uiPausedAtMs: Long? = null
@@ -672,6 +678,7 @@ object SessionController {
      */
     @Synchronized
     fun onSenderLinkClosed(linkId: Long? = null) {
+        returnDuringSetup?.closed(linkId)
         if (linkId != null) wifiJoins.forgetDecline(linkId)
         if (linkId != pairingLinkId) return
         when (bluetoothDisconnectAction()) {
@@ -1215,6 +1222,8 @@ object SessionController {
         val completed = java.util.concurrent.CountDownLatch(1)
         disconnectCompletion = completed
         pairingLinkId = null
+        returnDuringSetup = null
+        BtSessionGate.cancelHandoffs()
         wifiJoins.cancel()
         val retiringClient = currentClient
         val retiringWifi = wifiConnector
@@ -1310,16 +1319,28 @@ object SessionController {
      *
      * 失败只记日志：ROM 没给 shell 权限或取不到 display token 时，最坏退回暗幕。
      */
-    private fun enterPhoneScreenOff() {
+    private fun enterPhoneScreenOff(
+        sender: VideoSender? = videoSender,
+        attempt: String? = null,
+    ) {
         val ctx = appContext ?: return
-        // 没有在推流就不必关屏（设置面板无会话时切换也会走到这里）
-        if (videoSender?.isRunning != true) return
+        if (sender == null || !sender.isRunning) return
+
+        fun wanted() =
+            videoSender === sender && sender.isRunning && !connectCancelled &&
+                (attempt == null || sender.hasCurrentScreenOutput()) && DisplayPrefs.screenOffOnConnect(ctx)
+
+        fun claim() = wanted() && (attempt == null || ScreenDimmer.claimScreenOff(attempt))
+
         Bg.run("screen-power-off") {
             synchronized(screenPowerLock) {
-                if (phoneScreenOff) return@synchronized
+                if (phoneScreenOff || !DisplayPrefs.screenOffOnConnect(ctx)) {
+                    if (attempt != null) ScreenDimmer.claimScreenOff(attempt)
+                    return@synchronized
+                }
                 // Bg 任务可能晚于会话结束才被执行：会话没了就绝不能再关屏
-                if (videoSender?.isRunning != true) {
-                    appendLog("SCREEN: 会话已结束——跳过物理息屏")
+                if (!wanted()) {
+                    appendLog("SCREEN: 会话或设置已变更，跳过物理息屏")
                     return@synchronized
                 }
                 // 手机若正在休眠：先唤醒让框架把物理屏置 ON；否则我们设 OFF 之后，框架的
@@ -1332,16 +1353,21 @@ object SessionController {
                     appendLog("SCREEN: 手机处于休眠——先唤醒再物理息屏（避免框架把面板重新点亮）")
                     Shell.exec("input keyevent KEYCODE_WAKEUP", 4_000L)
                     Thread.sleep(400)
+                    if (!wanted()) return@synchronized
                     // 无密码 / SmartLock 场景顺手划开锁屏；安全锁会失败，忽略即可
                     Shell.exec("wm dismiss-keyguard", 3_000L)
                 }
                 // 断电由暗幕承载（2026-10-24 用户实测定谳：面板断电后触摸 IC 仍工作，
                 // 点击暗幕即唤醒；暗幕同时是口袋误触盾——没有它，兜里触摸会点到前台应用）。
                 // enterDimNow = 上暗幕 + 断面板电 + 记账（panelOffByUs），与手动假息屏同路。
+                if (!wanted()) return@synchronized
                 if (ScreenDimmer.isAttached()) {
-                    ScreenDimmer.enterDimNow()
-                    phoneScreenOff = true
-                    appendLog("SCREEN: 真息屏已进入（暗幕承载触摸检测——点暗幕唤醒，无需按电源键）")
+                    ScreenDimmer.enterDimNow {
+                        if (!claim()) return@enterDimNow false
+                        phoneScreenOff = true
+                        true
+                    }
+                    appendLog("SCREEN: 已请求暗幕和面板息屏，实际断电取决于系统权限")
                 } else {
                     // 暗幕不可用降级裸断电：无触摸唤醒手段，只能按电源键。
                     // 先说明不可用的真实原因，别把「缺悬浮窗权限」笼统算到 ROM 头上。
@@ -1351,6 +1377,7 @@ object SessionController {
                         } else {
                             "暗幕未附着"
                         }
+                    if (!claim()) return@synchronized
                     val ok = CarInputClient.setPhysicalScreenPower(false)
                     phoneScreenOff = ok
                     appendLog(
@@ -1396,8 +1423,8 @@ object SessionController {
                 phoneScreenOff = false
                 if (sleepIfCarSide) {
                     // 保持 SurfaceFlinger 的 OFF 状态，让框架正常休眠；下次唤醒时框架会把面板置 ON
-                    Shell.exec("input keyevent KEYCODE_SLEEP", 4_000L)
-                    appendLog("SCREEN: 车机侧断开——已让手机休眠（面板保持黑）")
+                    val slept = Shell.exec("input keyevent KEYCODE_SLEEP", 4_000L).ok
+                    appendLog("SCREEN: 车机侧断开，休眠命令成功=$slept")
                 } else {
                     // 暗幕承载的断电态在这里收口：撤暗幕 + 恢复面板电（幂等）
                     ScreenDimmer.exitPanelOff()
@@ -2954,7 +2981,16 @@ object SessionController {
             appendLog(">>> [$source] 0x4301 晚到（推流中）——忽略冗余端点")
             return
         }
-        val client = currentClient
+        val client =
+            synchronized(this) {
+                if (sessionStarting.get() && pairingLinkId != endpoint.btLinkId) {
+                    if (!connectCancelled && returnDuringSetup?.offer(endpoint) == true) {
+                        appendLog("HANDOFF: 已暂存真实回连晚到的 0x4301")
+                    }
+                    return
+                }
+                currentClient
+            }
         if (sessionStarting.get()) {
             if (pairingLinkId != endpoint.btLinkId) return
             if (client != null && client.pairingInProgress) {
@@ -3525,7 +3561,10 @@ object SessionController {
             !ReceiverDetectionRuntime.collecting(observation)
         ) {
             if (endpoint.closedBeforeEndpoint) {
-                Bg.run("chery-handoff") { recoverCheryEndpoint(context, endpoint, target) }
+                val handoff = BtSessionGate.takeHandoff(endpoint.btLinkId, target.address) ?: return
+                Bg.run("chery-handoff") {
+                    handoff.use { recoverCheryEndpoint(context, endpoint, target, it) }
+                }
                 return
             }
             if (CheryHandoff.canLearn(endpoint, target.address)) {
@@ -3540,15 +3579,23 @@ object SessionController {
         val client: AirPlayClient,
         val keys: PairVerifyClient.ControlKeys,
         val stillBound: () -> Boolean,
+        val handoff: BtSessionGate.Handoff,
+        val waiting: CheryHandoff.ReturnDuringSetup,
     )
 
     private fun recoverCheryEndpoint(
         context: Context,
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         target: TargetDevicePrefs.Target,
+        handoff: BtSessionGate.Handoff,
     ) {
         val id = endpoint.btLinkId ?: return
         val observation = endpoint.observation ?: return
+        val started = SystemClock.elapsedRealtime()
+
+        fun note(result: String) {
+            appendLog("HANDOFF: link=$id result=$result elapsedMs=${SystemClock.elapsedRealtime() - started}")
+        }
 
         fun eligible(): Boolean =
             !isDisconnecting() &&
@@ -3559,27 +3606,34 @@ object SessionController {
                 (VehiclePresetRuntime.current == VehiclePreset.AUTO || VehiclePresetRuntime.current == VehiclePreset.CHERY) &&
                 TargetDevicePrefs.matches(target, TargetDevicePrefs.get(context)?.address)
 
-        if (!eligible() || sessionStarting.get()) return
-        val binding = wifiJoins.awaitBinding(id, endpoint.ssid, ENDPOINT_RESOLVE_WAIT_MS) ?: return
-        val connector = wifiConnector ?: return
-        val network = connector.currentNetwork ?: return
+        if (!handoff.isCurrent || !eligible() || sessionStarting.get()) return note("superseded")
+        val binding = wifiJoins.awaitBinding(id, endpoint.ssid, ENDPOINT_RESOLVE_WAIT_MS) ?: return note("not_bound")
+        val connector = wifiConnector ?: return note("no_connector")
+        val network = connector.currentNetwork ?: return note("network_lost")
 
         // 用户停止会撤销绑定，上一轮的蓝牙中止只应拦截旧链路。新凭据必须取得新的绑定。
         fun stillBound() =
-            eligible() && wifiConnector === connector && boundCarSsid == endpoint.ssid &&
+            eligible() &&
+                wifiConnector === connector &&
+                boundCarSsid == endpoint.ssid &&
                 wifiJoins.ownsBinding(binding, connector.currentNetwork?.networkHandle)
 
-        fun current() = !sessionStarting.get() && stillBound()
+        fun current() = handoff.isCurrent && !sessionStarting.get() && stillBound()
 
-        if (network.networkHandle != binding.networkHandle || !current()) return
-        appendLog("WIFI: 蓝牙端点提前断开，已绑定原热点，短时查找已配对车机")
+        if (network.networkHandle != binding.networkHandle || !current()) return note("binding_changed")
+        note("bound")
+        val rejection = AtomicReference("no_service")
 
         // 每次观察独立发现，不读取上一轮缓存。只接收广播中标识、版本、加密能力和网段都一致的候选。
         fun candidate(info: android.net.nsd.NsdServiceInfo): Iap2SenderSession.CarPlayEndpoint? {
-            if (android.os.Build.VERSION.SDK_INT >= 33 && info.network != null && info.network != network) return null
+            if (android.os.Build.VERSION.SDK_INT >= 33 && info.network != null && info.network != network) {
+                rejection.set("other_network")
+                return null
+            }
             @Suppress("DEPRECATION")
             val hosts = if (android.os.Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
-            val local = connector.localIpv4Address() ?: return null
+            val local = connector.localIpv4Address()
+            rejection.set("no_address")
             return hosts.firstNotNullOfOrNull { address ->
                 CheryHandoff.discovered(
                     endpoint,
@@ -3590,6 +3644,7 @@ object SessionController {
                     txtValue(info, "srcvers"),
                     AirPlayFeatures.parse(txtValue(info, "features")),
                     local,
+                    rejection::set,
                 )
             }
         }
@@ -3608,11 +3663,9 @@ object SessionController {
             } finally {
                 browser.stop()
             }
-        if (!current()) return
-        if (resolved == null) {
-            appendLog("WIFI: 未发现匹配的车机服务，继续等待真实蓝牙回连")
-            return
-        }
+        if (!current()) return note("superseded")
+        if (resolved == null) return note("discovery_${rejection.get()}")
+        note("matched")
 
         fun canVerify() = current() && !BtSessionGate.outboundPaused
         val client =
@@ -3623,13 +3676,30 @@ object SessionController {
                 linkGeneration = ReceiverProfile.linkGenerationOf(resolved.receiverSignals),
                 initialInfoRequest = ReceiverDetectionRuntime.infoRequest(observation),
             )
+        val waiting = CheryHandoff.ReturnDuringSetup(resolved)
         try {
-            val keys = client.verifyRememberedReceiver(network, ::canVerify) ?: return
-            if (!canVerify()) return
+            val keys =
+                client.verifyRememberedReceiver(network, ::canVerify, ::stillBound)
+                    ?: return note(if (canVerify()) "verify_failed" else "superseded")
+            if (!canVerify()) return note("superseded")
+            note("verified")
             // 验证成功后才竞争配对互斥。复用已加密的控制连接，整个过程不触发新入网、明文或网关重试。
-            onCarPlayEndpoint(resolved, "蓝牙提前断开后验证已有配对", VerifiedHandoff(client, keys, ::stillBound))
+            onCarPlayEndpoint(resolved, "蓝牙提前断开后验证已有配对", VerifiedHandoff(client, keys, ::stillBound, handoff, waiting))
         } finally {
             if (currentClient !== client) client.close()
+            // 已验证分支在本线程执行。原通道失败才使用这期间真正回连的端点，不能重投合成端点。
+            val pending =
+                synchronized(this) {
+                    if (returnDuringSetup !== waiting || videoSender?.isRunning == true || sessionStarting.get() || connectCancelled) {
+                        null
+                    } else {
+                        waiting.pending
+                    }
+                }
+            if (pending != null) onCarPlayEndpoint(pending, "恢复期间车机回连", deferred = waiting)
+            synchronized(this) {
+                if (returnDuringSetup === waiting) returnDuringSetup = null
+            }
         }
     }
 
@@ -3638,6 +3708,7 @@ object SessionController {
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         source: String,
         verified: VerifiedHandoff? = null,
+        deferred: CheryHandoff.ReturnDuringSetup? = null,
     ) {
         val context = appContext ?: return
 
@@ -3660,14 +3731,21 @@ object SessionController {
         synchronized(this) {
             if (!currentLink() || isDisconnecting() || (connectCancelled && !isSessionRunning())) return
             if (verified != null && !verified.stillBound()) return
+            if (deferred != null && (returnDuringSetup !== deferred || deferred.pending !== endpoint || connectCancelled)) return
             if (wifiJoins.consumeDecline(endpoint.btLinkId, endpoint.ssid)) {
                 appendLog("WIFI: 用户已取消本次入网，忽略同一蓝牙链路迟到的热点信息")
                 return
             }
-            if (!CheryHandoff.tryClaim(endpoint, verified != null, sessionStarting)) {
+            val claimed = CheryHandoff.tryClaim(endpoint, verified != null, sessionStarting) { verified?.handoff?.isCurrent == true }
+            if (!claimed) {
+                if (verified == null && sessionStarting.get() && returnDuringSetup?.offer(endpoint) == true) {
+                    appendLog("HANDOFF: 已暂存真实回连端点，恢复未成功时接手")
+                    return
+                }
                 appendLog(">>> [$source] 已有会话在处理中，忽略本次端点（等待上一轮结束）")
                 return
             }
+            returnDuringSetup = verified?.waiting
             pairingLinkId = endpoint.btLinkId
             // 仅新端点清除上轮 BT 断开的取消标志。旧 Wi-Fi 任务仍持有已取消的令牌。
             connectCancelled = false
@@ -3883,8 +3961,12 @@ object SessionController {
                         synchronized(this) {
                             if (wasCancelled() || (verified != null && !verified.stillBound())) return false
                             // 与蓝牙断开互斥，不能让旧配对线程在断开后重新关闭出站探测。
-                            BtSessionGate.sessionActive = true
-                            currentClient = candidate
+                            synchronized(BtSessionGate) {
+                                if (verified != null && !verified.handoff.isCurrent) return false
+                                BtSessionGate.sessionActive = true
+                                verified?.handoff?.close()
+                                currentClient = candidate
+                            }
                             true
                         }
 
@@ -3909,6 +3991,11 @@ object SessionController {
                     val noPairing = client.receiverCompatibility().pairingMode == ReceiverCompatibility.PairingMode.ADVERTISED_PLAIN
                     var keys: PairVerifyClient.ControlKeys? =
                         if (verified != null) {
+                            ConnectionDiagnostics.timeline.milestone(
+                                diagnosticAttempt,
+                                ConnectionMilestone.AIRPLAY_CONNECTED,
+                                "port=advertised recovery=true",
+                            )
                             ConnectionDiagnostics.timeline.milestone(
                                 diagnosticAttempt,
                                 ConnectionMilestone.PAIR_VERIFY,
@@ -4006,11 +4093,7 @@ object SessionController {
                         ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.SETUP)
                         phaseHint = if (pairedKeys != null) t(R.string.sc_paired_setup) else t(R.string.sc_plain_session)
                         if (pairedKeys != null) {
-                            appendLog(
-                                "AIRPLAY: ✓ 配对完成 writeKey=" +
-                                    pairedKeys.phoneWriteKey.joinToString("") { "%02x".format(it) }.take(16) + "… " +
-                                    "readKey=" + pairedKeys.phoneReadKey.joinToString("") { "%02x".format(it) }.take(16) + "…",
-                            )
+                            appendLog("AIRPLAY: ✓ 配对完成，已建立加密控制通道")
                         }
                         // 已配对 → 共享密钥；明文会话 → null（流加密降级为 AES-CTR 零密钥）
                         var sessionKey = pairedKeys?.sharedSecret
@@ -4161,7 +4244,7 @@ object SessionController {
                                                             down = contact.down,
                                                         )
                                                     }
-                                                if (mapped.isNotEmpty() && carLife.sendHidContacts(mapped)) {
+                                                if (carLife.sendHidContacts(mapped, contacts.size)) {
                                                     ReceiverDetectionRuntime.touch(client.currentEndpoint.observation)
                                                 }
                                             }
@@ -4381,9 +4464,15 @@ object SessionController {
                                                 // 车机拿走主屏（原车界面、倒车影像等）时暂停屏幕视频，归还后从新的 IDR 恢复
                                                 phoneOwnsScreen = { client.modes.phoneOwnsScreen },
                                                 screenOwnershipEvents = true,
-                                                onScreenOutputSuspended = { suspended ->
+                                                onScreenOutputSuspended = screenState@{ suspended ->
+                                                    if (videoSender !== sender || currentClient !== client || wasCancelled()) {
+                                                        return@screenState
+                                                    }
                                                     ConnectionDiagnostics.timeline.screenOutput(diagnosticAttempt, suspended)
                                                     armScreenWithheldHint(client, suspended)
+                                                    if (!suspended && ScreenDimmer.onFirstVideoFrame(diagnosticAttempt)) {
+                                                        enterPhoneScreenOff(sender, diagnosticAttempt)
+                                                    }
                                                 },
                                                 onExternalFrameSent = { bytes ->
                                                     ConnectionDiagnostics.timeline.media(diagnosticAttempt, true, bytes)
@@ -4496,7 +4585,7 @@ object SessionController {
                                                 carLifeOutput = CarLifeOutput(diagnosticAttempt, replacement)
                                             }
                                             client.modes.onScreenStreamRestored()
-                                            replacement.requestKeyFrame(fromReceiver = false)
+                                            // 由 enqueueModesAssert 在重建返回后统一请求一次，避免连续重置源编码器。
                                             restored = true
                                             appendLog("SCREEN: 主屏流已重新 SETUP/RECORD，等待新的 IDR 与触控")
                                             ScreenRecoveryResult.RESTORED
@@ -4581,8 +4670,7 @@ object SessionController {
                                 }
                                 // 入网已完成，此时才拿低延迟锁（持锁会让入网所需的 Wi‑Fi 扫描失败）
                                 StreamingWifiLock.acquire(context)
-                                ScreenDimmer.setSessionActive(true)
-                                if (DisplayPrefs.screenOffOnConnect(context)) enterPhoneScreenOff()
+                                ScreenDimmer.setSessionActive(true, diagnosticAttempt)
                                 streamingDiagnosticAttempt = diagnosticAttempt
                                 // 锁屏/息屏/Doze 迁移写进日志与时间线（锁屏退出的定位依据，只读不改状态）
                                 ScreenLockMonitor.start(
@@ -4603,7 +4691,7 @@ object SessionController {
                                         "${videoW}x$videoH（等待 CarLife 首帧，不代表已完成握手）",
                                 )
                                 if (carLifeStarted) {
-                                    appendLog("SCREEN: CarWith 尚未收到首帧，保持手机可见以完成原厂连接")
+                                    appendLog("SCREEN: 自动息屏将在首个视频关键帧发送成功后生效")
                                 } else {
                                     stopAutoPlayWatch()
                                     ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.CARWITH_FAILED, true)

@@ -9,8 +9,107 @@ import org.junit.Test
 import java.io.IOException
 import java.net.ConnectException
 import java.net.Socket
+import java.net.SocketTimeoutException
 
 class CarLifeChannelConnectorTest {
+    @Test
+    fun commandRefusalsRetryEarlyThenConnectAllChannelsInOrder() {
+        var now = 0L
+        val attempts = mutableListOf<Pair<Long, Int>>()
+        val failures = mutableListOf<Int>()
+        val connector =
+            CarLifeChannelConnector(
+                connect = { port ->
+                    attempts += now to port
+                    if (now <= 408L) throw ConnectException("ECONNREFUSED")
+                    Socket()
+                },
+                sleep = { now += it },
+                nowMs = { now },
+            )
+        connector.use {
+            it.onAttemptFailed = { attempt, _ -> failures += attempt }
+            assertEquals(7, it.connectAll(timeoutMs = 567).size)
+            assertEquals(
+                listOf(0L to 7240, 100L to 7240, 300L to 7240) + CarLifeChannel.entries.map { channel -> 500L to channel.port },
+                attempts,
+            )
+            assertEquals(listOf(1, 2, 3), failures)
+            assertEquals(4, it.progressSnapshot().attempts)
+        }
+    }
+
+    @Test
+    fun startupRetriesAreBoundedByAttemptCountAndRemainingBudget() {
+        assertEquals(listOf(100L, 200L, 200L, 400L, 400L, 50L), retrySleeps())
+        assertEquals(listOf(100L, 50L), retrySleeps(timeoutMs = 150))
+        assertEquals(listOf(400L, 400L, 400L, 150L), retrySleeps(retryDelayMs = 400))
+        assertEquals(listOf(75L, 75L, 25L), retrySleeps(timeoutMs = 175, retryDelayMs = 75))
+    }
+
+    @Test
+    fun cancellationOnSecondRefusalStopsBeforeAnotherSleepOrConnect() {
+        var now = 0L
+        val connector =
+            CarLifeChannelConnector(
+                connect = { throw ConnectException("connection refused") },
+                sleep = { now += it },
+                nowMs = { now },
+            )
+        connector.onAttemptFailed = { attempt, _ -> if (attempt == 2) connector.close() }
+        assertThrows(IOException::class.java) { connector.connectAll(timeoutMs = 1_000) }
+        assertEquals(100L, now)
+        assertEquals(2, connector.progressSnapshot().attempts)
+        assertFalse(connector.progressSnapshot().timedOut)
+    }
+
+    @Test
+    fun nonRefusalOrOpenedCommandPermanentlyEndsEarlyRetries() {
+        for (error in listOf(SocketTimeoutException(), SecurityException(), IOException("connection reset"))) {
+            var attempts = 0
+            val delays =
+                retrySleeps {
+                    if (++attempts == 1) throw error
+                    throw ConnectException("connection refused")
+                }
+            assertEquals(listOf(400L, 400L, 400L, 150L), delays)
+        }
+        var attempts = 0
+        val command = Socket()
+        val delays =
+            retrySleeps { port ->
+                if (port == 7240 && ++attempts == 2) command else throw ConnectException("connection refused")
+            }
+        assertTrue(command.isClosed)
+        assertEquals(listOf(100L, 400L, 400L, 400L, 50L), delays)
+    }
+
+    private fun retrySleeps(
+        timeoutMs: Long = 1_350L,
+        retryDelayMs: Long? = null,
+        connect: (Int) -> Socket = { throw ConnectException("connection refused") },
+    ): List<Long> {
+        var now = 0L
+        val delays = mutableListOf<Long>()
+        val connector =
+            CarLifeChannelConnector(
+                connect = connect,
+                sleep = { delay ->
+                    delays += delay
+                    now += delay
+                },
+                nowMs = { now },
+            )
+        connector.use {
+            assertThrows(CarLifeListenerTimeoutException::class.java) {
+                connector.connectAll(timeoutMs, retryDelayMs)
+            }
+            assertEquals(timeoutMs, now)
+            assertEquals(delays.size, it.progressSnapshot().attempts)
+        }
+        return delays
+    }
+
     @Test
     fun reportsFirstMissingPortWithoutAddingExtraProbesOrLeakingErrorText() {
         var now = 0L

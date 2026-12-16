@@ -63,12 +63,13 @@ class CarLifeChannelConnector(
 
     fun connectAll(
         timeoutMs: Long,
-        retryDelayMs: Long = 400L,
+        retryDelayMs: Long? = null,
     ): Map<CarLifeChannel, Socket> {
         val startedAt = nowMs()
         startedAtMs = startedAt
         val deadline = startedAt + timeoutMs
         var attempt = 0
+        var startup = retryDelayMs == null
         var lastError = "listeners not ready"
         while (!closed.get() && nowMs() < deadline) {
             attempt++
@@ -113,7 +114,12 @@ class CarLifeChannelConnector(
                 }
                 log("CARLIFE: 连接尝试 $attempt 未完成 port=${connecting?.port ?: 0} opened=${candidate.size} reason=$failure")
                 val remaining = deadline - nowMs()
-                if (!closed.get() && remaining > 0) sleep(minOf(retryDelayMs, remaining))
+                if (!closed.get() && remaining > 0) {
+                    // 只在启动时 7240 连续拒绝连接的短窗口加快重试。一旦连上过首口，不再加速重建七路。
+                    if (failure != Failure.REFUSED || connecting != CarLifeChannel.COMMAND || candidate.isNotEmpty()) startup = false
+                    val delay = if (startup) STARTUP_RETRY_MS.getOrNull(attempt - 1) else retryDelayMs
+                    sleep(minOf(delay ?: DEFAULT_RETRY_MS, remaining))
+                }
             }
         }
         if (closed.get()) throw IOException("CarLife connection cancelled")
@@ -134,6 +140,11 @@ class CarLifeChannelConnector(
             sockets.values.forEach { runCatching { it.close() } }
             sockets.clear()
         }
+    }
+
+    private companion object {
+        const val DEFAULT_RETRY_MS = 400L
+        val STARTUP_RETRY_MS = longArrayOf(100L, 200L, 200L)
     }
 }
 

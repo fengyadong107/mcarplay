@@ -38,7 +38,40 @@ class CheryHandoffTest {
         id: String? = target.uppercase(),
         features: Long? = AirPlayFeatures.parse("0x4040280,0x61"),
         local: String? = "192.168.2.30",
-    ) = CheryHandoff.discovered(original, target, host, port, id, version, features, local)
+        rejected: (String) -> Unit = {},
+    ) = CheryHandoff.discovered(original, target, host, port, id, version, features, local, rejected)
+
+    @Test
+    fun discoveryOnlyReportsReasonsAndRevokedRecoveryCannotClaim() {
+        val reasons = mutableListOf<String>()
+        assertNull(discover(id = null, rejected = { reasons.add(it) }))
+        assertNull(discover(host = "10.0.0.1", rejected = { reasons.add(it) }))
+        val candidate = requireNotNull(discover(rejected = { reasons.add(it) }))
+        assertEquals(listOf("identity", "subnet"), reasons)
+        val starting = AtomicBoolean(false)
+        assertFalse(CheryHandoff.tryClaim(candidate, true, starting) { false })
+        assertFalse(starting.get())
+    }
+
+    @Test
+    fun returningLinkCanDeliverAndRefreshItsPortLateButCannotReturnAfterClose() {
+        val candidate = requireNotNull(discover())
+        val waiting = CheryHandoff.ReturnDuringSetup(candidate)
+        val real =
+            candidate.copy(
+                closedBeforeEndpoint = false,
+                btLinkId = 4,
+                observation = requireNotNull(candidate.observation).copy(session = 4),
+            )
+        assertFalse(waiting.offer(real.copy(airPlayPort = 0)))
+        assertTrue(waiting.offer(real))
+        assertFalse(waiting.offer(real.copy(btLinkId = 5)))
+        assertTrue(waiting.offer(real.copy(airPlayPort = 7012)))
+        assertEquals(7012, waiting.pending?.airPlayPort)
+        waiting.closed(4)
+        assertFalse(waiting.offer(real))
+        assertNull(waiting.pending)
+    }
 
     @Test
     fun onlyTheSelectedReceiverOnTheCarNetworkCanBeVerified() {
@@ -99,6 +132,27 @@ class CheryHandoffTest {
             assertTrue(current.isCurrent)
             assertFalse(CheryHandoff.tryClaim(requireNotNull(discover()), verified = true, AtomicBoolean(false)))
         }
+    }
+
+    @Test
+    fun onlyTheLatestLiveReturnMayTakeOverAfterEncryptedSetupFails() {
+        val observed = requireNotNull(lost.observation)
+        val recovery = requireNotNull(discover())
+        val waiting = CheryHandoff.ReturnDuringSetup(recovery)
+        val real = recovery.copy(closedBeforeEndpoint = false, btLinkId = 4, observation = observed.copy(session = 4))
+        assertFalse(waiting.offer(recovery))
+        assertFalse(waiting.offer(real.copy(observation = observed)))
+        assertFalse(waiting.offer(real.copy(observation = observed.copy(binding = "other", session = 4))))
+        assertFalse(waiting.offer(real.copy(observation = observed.copy(epoch = 2, session = 4))))
+        assertFalse(waiting.offer(real.copy(portIsFallback = true)))
+        assertTrue(waiting.offer(real))
+        val newer = real.copy(btLinkId = 5, observation = observed.copy(session = 5))
+        assertTrue(waiting.offer(newer))
+        assertFalse(waiting.offer(real))
+        waiting.closed(4)
+        assertTrue(waiting.pending === newer)
+        waiting.closed(5)
+        assertNull(waiting.pending)
     }
 
     @Test

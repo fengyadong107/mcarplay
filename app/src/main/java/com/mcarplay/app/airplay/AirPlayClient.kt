@@ -95,6 +95,10 @@ class AirPlayClient(
     private val verifyOnly = initialEndpoint.closedBeforeEndpoint
     private var verificationStarted = false
 
+    /** 接管后不再使用配对互斥条件。仅保留原网络绑定检查，初始 SETUP 结束即释放。 */
+    @Volatile
+    private var recoveryBindingCurrent: (() -> Boolean)? = null
+
     /** 端点代数：ensureConnected 用它检测「连接途中端点被换掉」，避免把新端点的请求发到旧地址。 */
     @Volatile
     private var endpointGeneration = 0
@@ -372,11 +376,18 @@ class AirPlayClient(
     internal fun verifyRememberedReceiver(
         network: Network,
         isCurrent: () -> Boolean,
-    ): PairVerifyClient.ControlKeys? = verifyRememberedReceiver(bindSocket = network::bindSocket, isCurrent = isCurrent)
+        isBindingCurrent: () -> Boolean,
+    ): PairVerifyClient.ControlKeys? = verifyRememberedReceiver(bindSocket = network::bindSocket, isCurrent, isBindingCurrent)
 
     internal fun verifyRememberedReceiver(
         bindSocket: (Socket) -> Unit,
         isCurrent: () -> Boolean,
+    ): PairVerifyClient.ControlKeys? = verifyRememberedReceiver(bindSocket, isCurrent, isCurrent)
+
+    internal fun verifyRememberedReceiver(
+        bindSocket: (Socket) -> Unit,
+        isCurrent: () -> Boolean,
+        isBindingCurrent: () -> Boolean,
     ): PairVerifyClient.ControlKeys? {
         synchronized(this) {
             if (!verifyOnly || verificationStarted) return null
@@ -392,26 +403,40 @@ class AirPlayClient(
             if (parts.size != 4 || parts.any { it.toIntOrNull() !in 0..255 || it.any { c -> c !in '0'..'9' } }) return null
         }
 
-        fun current() = !cancelled && !sessionStopping && connectionEpoch == epoch && endpoint === target && isCurrent()
+        fun current() =
+            !cancelled && !sessionStopping && connectionEpoch == epoch && endpoint === target && !Thread.currentThread().isInterrupted &&
+                isCurrent()
 
-        if (!current()) return null
+        fun failed(reason: String): Nothing? {
+            log("AIRPLAY: 已保存配对验证$reason")
+            return null
+        }
+
+        if (!current()) return failed("已取消")
         try {
-            val identity = loadIdentity() ?: return null
-            if (identity.pairingId.isBlank() || identity.privateKey.size != 32) return null
-            val remembered = ReceiverPairingStore(context).load(target, identity.pairingId) ?: return null
+            val identity =
+                try {
+                    loadIdentity()
+                } catch (_: RuntimeException) {
+                    null
+                }
+            if (identity == null || identity.pairingId.isBlank() || identity.privateKey.size != 32) {
+                return failed("跳过（本地身份缺失或无效）")
+            }
+            val remembered = ReceiverPairingStore(context).load(target, identity.pairingId) ?: return failed("跳过（未找到已保存配对）")
             val address = InetAddress.getByName(host)
             if (address.isAnyLocalAddress || address.isMulticastAddress) return null
             if (address is Inet6Address && address.isLinkLocalAddress && address.scopeId == 0) return null
-            if (!current()) return null
+            if (!current()) return failed("已取消")
             val client = Socket()
             try {
                 bindSocket(client)
-                if (!current()) return null
+                if (!current()) return failed("已取消")
                 client.connect(InetSocketAddress(address, target.airPlayPort), VERIFY_TIMEOUT_MILLIS)
                 TcpLiveness.configure(client, "控制通道", log)
-                if (!current()) return null
+                if (!current()) return failed("已取消")
                 synchronized(this) {
-                    if (cancelled || sessionStopping || connectionEpoch != epoch || socket != null) return null
+                    if (cancelled || sessionStopping || connectionEpoch != epoch || socket != null) return failed("已取消")
                     socket = client
                     activeAddress = address
                     activeHost = addressLiteral(address)
@@ -427,16 +452,16 @@ class AirPlayClient(
                 }
             // 普通 PairingHandshake 会在拒绝时注销旧信任并重新注册，此处必须直接做双向验证。
             val keys = PairVerifyClient(identity, transport, log).run(remembered.publicKey, remembered.pairingId)
-            if (!current()) return null
+            if (!current()) return failed("已取消")
             synchronized(this) {
-                if (cancelled || !isSessionAlive(epoch) || controlChannelClosed || socket !== client) return null
+                if (cancelled || !isSessionAlive(epoch) || socket !== client) return failed("已取消（控制连接已失效）")
+                recoveryBindingCurrent = isBindingCurrent
                 cipher = ControlCipher(keys.phoneReadKey, keys.phoneWriteKey)
             }
             milestone(ConnectionMilestone.PAIR_VERIFY, "savedTrust=true")
             return keys
         } catch (error: Exception) {
-            log("AIRPLAY: 已保存配对验证失败（${error.javaClass.simpleName}）")
-            return null
+            return if (current()) failed("失败（${error.javaClass.simpleName}）") else failed("已取消")
         }
     }
 
@@ -762,6 +787,7 @@ class AirPlayClient(
             synchronized(this) {
                 closingConnections++
                 connectionEpoch++
+                recoveryBindingCurrent = null
                 activeScreen?.startup?.countDown()
                 activeScreen = null
                 sessionStopping = true
@@ -1133,7 +1159,18 @@ class AirPlayClient(
      * 清单对照 catplay（真车验证的发送端，含 viewAreas/uiContext 等视频必需项）。
      */
     fun runSetup(): SetupInfo? {
-        if (verifyOnly && !verifiedControlReady) return null
+        if (!verifyOnly) return setupOnControlChannel()
+        return try {
+            if (recoveryActive()) setupOnControlChannel() else null
+        } finally {
+            recoveryBindingCurrent = null
+        }
+    }
+
+    private fun recoveryActive(): Boolean =
+        verifiedControlReady && !Thread.currentThread().isInterrupted && recoveryBindingCurrent?.invoke() == true
+
+    private fun setupOnControlChannel(): SetupInfo? {
         val deviceId = setupDeviceId()
         val policy = receiverCompatibility()
         log(ReceiverCompatibility.describe(policy))
@@ -1165,9 +1202,10 @@ class AirPlayClient(
                 encrypted = cipher != null,
                 macAddress = wifiMac?.mac ?: PLACEHOLDER_WIFI_MAC,
             )
+        val reportedDevice = if (verifyOnly) "已隐藏" else deviceId
         log(
             "AIRPLAY: 初始 SETUP body=${body.size}B timingPort=${timingServer.port} " +
-                "deviceID=$deviceId 加密=${if (cipher != null) "是" else "否（et=NONE）"}",
+                "deviceID=$reportedDevice 加密=${if (cipher != null) "是" else "否（et=NONE）"}",
         )
         val (statusLine, responseBody) =
             try {
@@ -1183,6 +1221,10 @@ class AirPlayClient(
                 log("AIRPLAY: SETUP 失败 - ${error.message}")
                 return null
             }
+        if (verifyOnly && responseCode(statusLine) != 200) {
+            log("AIRPLAY: 恢复 SETUP 失败 status=${responseCode(statusLine)}")
+            return null
+        }
         if (!statusLine.contains("200")) {
             log("AIRPLAY: SETUP 应答 [$statusLine]（自报 deviceID=$deviceId）")
             if (statusLine.contains("403")) {
@@ -1218,17 +1260,12 @@ class AirPlayClient(
         // 这一路**不能静默失败**：/info 挂掉意味着显示屏几何、HID 设备（触摸）、音频能力
         // 全部退回写死值。2026-10-20 宝马 iD9 就是在这里静默失败，日志只剩
         // `hidDevices uuids=[]` / `displayUuid=null` 两个结果，看不到原因。
-        var infoRoot: Map<*, *>? = null
         val infoMap = loadInfoWithDiagnostics()
-        if (verifyOnly && !verifiedControlReady) return null
+        if (verifyOnly && !recoveryActive()) return null
         log(ReceiverCompatibility.describe(receiverCompatibility()))
-        infoRoot = infoMap
         val display = (infoMap?.get("displays") as? List<*>)?.firstOrNull() as? Map<*, *>
         if (display == null) {
-            log(
-                "AIRPLAY: 未取得 /info displays → 显示屏参数退回手机分辨率兜底" +
-                    "（车机侧可能是小画面/黑边）；HID 设备为空 → 车机不会发 hidSendReport（触摸不可用）",
-            )
+            log("AIRPLAY: 未取得 /info displays → 显示屏参数使用默认值（车机侧可能是小画面/黑边）")
         }
         // /info 全量转储：找奥迪私有的数据流 UUID（type-130 的 clientTypeUUID 候选）、
         // HID 设备描述（触摸）、以及任何我们没实现的能力声明
@@ -1236,20 +1273,21 @@ class AirPlayClient(
         val parsedHidUuids = ArrayList<String>()
         // uuid → HID 描述符（媒体键记录需按下标取 Usage，触摸记录不需要但一并留存）
         val parsedHidDescriptors = HashMap<String, ByteArray>()
-        infoRoot?.let { root ->
-            val skipped = setOf("displays")
-            val summary =
-                root.entries.joinToString("; ") { (key, value) ->
-                    if (key in skipped) "$key=[${(value as? List<*>)?.size ?: "?"}项]" else "$key=${value.toString().take(200)}"
-                }
-            log("AIRPLAY: /info 字段: $summary")
-            // modes 决定车机如何仲裁主屏/主音频（requestUI 后能否切到 CarPlay），上一行被截断，单独完整记录
-            root["modes"]?.let { log("AIRPLAY: /info modes=$it") }
+        infoMap?.let { root ->
+            if (!verifyOnly) {
+                val summary =
+                    root.entries.joinToString("; ") { (key, value) ->
+                        if (key == "displays") "$key=[${(value as? List<*>)?.size ?: "?"}项]" else "$key=${value.toString().take(200)}"
+                    }
+                log("AIRPLAY: /info 字段: $summary")
+                // modes 决定车机如何仲裁主屏/主音频（requestUI 后能否切到 CarPlay），上一行被截断，单独完整记录
+                root["modes"]?.let { log("AIRPLAY: /info modes=$it") }
+            }
             log("AIRPLAY: 资源仲裁初始 → ${modes.applyInitial(root["modes"] as? Map<*, *>)}")
             // displays 已在 logInfoSummary 里逐条打印（含键值明细），此处不再重复
             // 音频能力逐条打印（整行 /info 被 take(200) 截断，audioFormats 恰好断在中间）：
             // 决定 audioType 只能靠这里——奥迪 type=100 到底声明了 compatibility 还是 media
-            (root["audioFormats"] as? List<*>)?.forEachIndexed { index, entry ->
+            (root["audioFormats"] as? List<*>)?.takeUnless { verifyOnly }?.forEachIndexed { index, entry ->
                 val format = entry as? Map<*, *> ?: return@forEachIndexed
                 val output = (format["audioOutputFormats"] as? Number)?.toLong() ?: 0L
                 val input = (format["audioInputFormats"] as? Number)?.toLong() ?: 0L
@@ -1262,7 +1300,7 @@ class AirPlayClient(
                         "AAC-LC 44.1k=${if ((output and (1L shl 22)) != 0L) "✓" else "✗"}）",
                 )
             }
-            (root["audioLatencies"] as? List<*>)?.forEachIndexed { index, entry ->
+            (root["audioLatencies"] as? List<*>)?.takeUnless { verifyOnly }?.forEachIndexed { index, entry ->
                 val latency = entry as? Map<*, *> ?: return@forEachIndexed
                 log(
                     "AIRPLAY: audioLatency[$index] type=${latency["type"]} audioType=${latency["audioType"]} " +
@@ -1271,7 +1309,7 @@ class AirPlayClient(
             }
             for (hidKey in listOf("hidDevices", "hids", "hid")) {
                 (root[hidKey] as? List<*>)?.forEachIndexed { index, h ->
-                    log("AIRPLAY: /info $hidKey[$index]=$h")
+                    if (!verifyOnly) log("AIRPLAY: /info $hidKey[$index]=$h")
                     if (h is Map<*, *>) {
                         // 奥迪实测：uuid 是字符串 "0"/"1"（13:38 诊断 uuidClass=String）；
                         // DiPlay 是整数。统一转字符串，hidSetInputMode/hidSendReport 原样回传
@@ -1283,10 +1321,12 @@ class AirPlayClient(
                             }
                         if (uuid != null) parsedHidUuids += uuid
                         (h["hidDescriptor"] as? ByteArray)?.let { descriptor ->
-                            log(
-                                "AIRPLAY: hidDescriptor[$index] ${descriptor.size}B hex=" +
-                                    descriptor.take(96).joinToString(" ") { "%02x".format(it) },
-                            )
+                            if (!verifyOnly) {
+                                log(
+                                    "AIRPLAY: hidDescriptor[$index] ${descriptor.size}B hex=" +
+                                        descriptor.take(96).joinToString(" ") { "%02x".format(it) },
+                                )
+                            }
                             // 媒体键（Consumer Control）的 Usage 数组顺序只能从描述符得到：
                             // Array 报告的字节是「下标」而非 Usage ID（见 ConsumerKeys 注释）
                             if (uuid != null) parsedHidDescriptors[uuid] = descriptor
@@ -1295,7 +1335,8 @@ class AirPlayClient(
                 }
             }
         }
-        log("AIRPLAY: hidDevices 解析结果 uuids=$parsedHidUuids")
+        if (!verifyOnly) log("AIRPLAY: hidDevices 解析结果 uuids=$parsedHidUuids")
+        if (parsedHidUuids.isEmpty()) log("AIRPLAY: /info 未取得可用 HID 设备标识，无法声明触摸输入模式")
         val info =
             SetupInfo(
                 eventPort = portOf(root["eventPort"]),
@@ -1316,19 +1357,66 @@ class AirPlayClient(
                 hidDeviceUuids = parsedHidUuids,
                 hidDescriptors = parsedHidDescriptors,
                 // 奥迪 MMI 3315 声明 true：屏幕流 keepAlive 用 opcode=5 带 bplist 统计体
-                keepAliveSendStatsAsBody = (infoRoot?.get("keepAliveSendStatsAsBody") as? Boolean) == true,
+                keepAliveSendStatsAsBody = (infoMap?.get("keepAliveSendStatsAsBody") as? Boolean) == true,
             )
         log(
             "AIRPLAY: ✓ SETUP 完成 eventPort=${info.eventPort} timingPort=${info.timingPort} " +
-                "keepAlive=${info.keepAlivePort ?: "无"} features=${info.enabledFeatures} " +
+                "keepAlive=${info.keepAlivePort ?: "无"} features=${if (verifyOnly) info.enabledFeatures.size else info.enabledFeatures} " +
                 "display=${info.displayWidth}x${info.displayHeight}@${info.maxFps} " +
-                "displayUuid=${info.displayUuid}",
+                if (verifyOnly) "hasDisplayUuid=${info.displayUuid != null}" else "displayUuid=${info.displayUuid}",
         )
         return info
     }
 
     /**
-     * 拉 `/info` 并做完整取证（状态行 / body 长度 / 解析异常 / 原始 hex）。
+     * 验证已有配对后只在原加密连接上请求。必须收到完整回复才可重取，切换方法也占用唯一的重取机会。
+     * 绑定在会话接管后仍可能失效，等待前后及接收结果时均复核，过期结果不进入能力缓存。
+     */
+    private fun loadRecoveryInfo(): Map<*, *>? {
+        val epoch = connectionEpoch
+
+        fun active() = epoch == connectionEpoch && recoveryActive()
+
+        fun unavailable(reason: String): Nothing? {
+            log("AIRPLAY: 恢复 /info 未取得能力（$reason）")
+            return null
+        }
+
+        for (attempt in 1..2) {
+            if (!active()) return unavailable("已取消或连接失效")
+            val (status, body) =
+                try {
+                    requestInfo(if (attempt == 1) 5_000 else RECOVERY_INFO_TIMEOUT_MILLIS, expectedEpoch = epoch)
+                } catch (_: java.net.SocketTimeoutException) {
+                    return unavailable("应答超时")
+                } catch (error: IOException) {
+                    return unavailable(if (active()) error.javaClass.simpleName else "已取消或连接失效")
+                }
+            if (!active()) return unavailable("已取消或连接失效")
+            val code = responseCode(status) ?: return unavailable("状态行无效")
+            log("AIRPLAY: 恢复 /info 第${attempt}次 status=$code body=${body.size}B")
+            if (code == 200 && body.isNotEmpty()) {
+                parseInfoBody(status, body)?.let { return it }
+            }
+            if (code in RECOVERY_INFO_NO_RETRY) return unavailable("拒绝或超时 status=$code")
+            if (attempt == 2) return unavailable("重取后仍无有效应答")
+            val alternative = ReceiverProbePlan.alternativeInfo(negotiatedInfoRequest, status, detecting)
+            if ((code == 405 || code == 501) && alternative == null) return unavailable("方法不支持 status=$code")
+            log("AIRPLAY: 恢复 /info 在原加密通道重取一次")
+            try {
+                Thread.sleep(RECOVERY_INFO_DELAY_MILLIS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return unavailable("已取消")
+            }
+            if (!active()) return unavailable("已取消或连接失效")
+            if (alternative != null) negotiatedInfoRequest = alternative
+        }
+        return null
+    }
+
+    /**
+     * 普通连接拉 `/info` 并做完整取证（状态行 / body 长度 / 解析异常 / 原始 hex）。
      *
      * 此前的写法是 `catch (_: Exception) { null }`——车机一拒绝就彻底静默（2026-10-20
      * 宝马 iD9：`/info 字段` 那行日志根本没出现，只有 `uuids=[]` 和 `displayUuid=null`）。
@@ -1336,7 +1424,7 @@ class AirPlayClient(
      * 会话的 `/info`（能力查询），而活跃会话内的 `/info` 反而常被按 455/403 拒掉。
      */
     internal fun loadInfoWithDiagnostics(sideProbeDelayMillis: Long = 25_000): Map<*, *>? {
-        if (verifyOnly && !verifiedControlReady) return null
+        if (verifyOnly) return loadRecoveryInfo()
         var statusLine = "未请求"
         var body = ByteArray(0)
         try {
@@ -1352,7 +1440,6 @@ class AirPlayClient(
                 body = alternative.second
             }
             if (!statusLine.contains("200") || body.isEmpty()) {
-                if (verifyOnly) return null
                 log("AIRPLAY: /info 首次 [$statusLine] body=${body.size}B → 800ms 后重试一次")
                 Thread.sleep(800)
                 ensureConnected(2_000)
@@ -1367,7 +1454,7 @@ class AirPlayClient(
             log("AIRPLAY: /info 请求异常 - ${error.javaClass.simpleName}: ${error.message}")
         }
         parseInfoBody(statusLine, body)?.let { return it }
-        if (!detecting && !verifyOnly) scheduleSideProbe(sideProbeDelayMillis)
+        if (!detecting) scheduleSideProbe(sideProbeDelayMillis)
         return null
     }
 
@@ -1411,7 +1498,7 @@ class AirPlayClient(
         statusLine: String,
         body: ByteArray,
     ): Map<*, *>? {
-        log("AIRPLAY: /info 应答 [$statusLine] body=${body.size}B")
+        if (!verifyOnly) log("AIRPLAY: /info 应答 [$statusLine] body=${body.size}B")
         if (body.isEmpty()) return null
         val info =
             try {
@@ -1419,11 +1506,17 @@ class AirPlayClient(
                 result.note?.let { log("AIRPLAY: /info $it") }
                 result.value as? Map<*, *>
             } catch (error: IllegalArgumentException) {
-                log("AIRPLAY: /info plist 解析失败 - ${error.message}")
-                log("AIRPLAY: /info 原始体（${body.size}B）hex=" + hexDump(body, 320))
+                if (!verifyOnly) {
+                    log("AIRPLAY: /info plist 解析失败 - ${error.message}")
+                    log("AIRPLAY: /info 原始体（${body.size}B）hex=" + hexDump(body, 320))
+                }
                 null
             }
-        if (info == null) return null
+        if (info == null) {
+            if (verifyOnly) log("AIRPLAY: 恢复 /info 无法解析为能力字典")
+            return null
+        }
+        if (verifyOnly && !recoveryActive()) return null
         logInfoSummary(info)
         negotiatedInfo = info
         capabilityDigest?.let { ReceiverDetectionRuntime.capabilities(endpoint.observation, it, negotiatedInfoRequest) }
@@ -2195,6 +2288,10 @@ class AirPlayClient(
 
         /** 早断链恢复的 TCP 连接及每次 pair-verify 应答分别限时。 */
         private const val VERIFY_TIMEOUT_MILLIS = 2_000
+
+        private const val RECOVERY_INFO_DELAY_MILLIS = 250L
+        private const val RECOVERY_INFO_TIMEOUT_MILLIS = 1_500
+        private val RECOVERY_INFO_NO_RETRY = setOf(401, 403, 407, 408, 429, 470, 471, 504, 511)
 
         /** 配对重试期间调用 [retryTick] 的间隔（次）：每轮回 2s，10 次 ≈ 每 20s 重新公告一次。 */
         private const val RETRY_TICK_ATTEMPTS = 10
@@ -3062,13 +3159,17 @@ class AirPlayClient(
      * `application/x-apple-binary-plist`。老固件（210.81 时代）对无 body/错
      * Content-Type 的 /info 会回 400/455，后续 SETUP 直接失败。
      */
-    private fun requestInfo(timeoutMillis: Int = 10_000): Pair<String, ByteArray> =
+    private fun requestInfo(
+        timeoutMillis: Int = 10_000,
+        expectedEpoch: Long? = null,
+    ): Pair<String, ByteArray> =
         request(
             if (negotiatedInfoRequest == InfoRequest.GET_EMPTY_PLIST) "GET" else "POST",
             "/info",
             BinaryPlist.encode(linkedMapOf<String, Any?>()),
             timeoutMillis,
             contentType = "application/x-apple-binary-plist",
+            expectedEpoch = expectedEpoch,
         )
 
     // ---- RTSP 请求 ----
@@ -3202,6 +3303,14 @@ class AirPlayClient(
         return responseBody
     }
 
+    private fun responseCode(statusLine: String): Int? =
+        statusLine
+            .substringAfter(' ', "")
+            .trimStart()
+            .substringBefore(' ')
+            .toIntOrNull()
+            ?.takeIf { it in 100..599 }
+
     /**
      * 配对请求（pair-setup / pair-verify）：Apple 客户端与 catplay PairingHelperTx 同款头。
      * carplay 真车实测（catplay TX 方向工作于真实车机）：
@@ -3232,6 +3341,12 @@ class AirPlayClient(
                 extraHeaders = extra,
                 expectedEpoch = expectedEpoch,
             )
+        if (verifyOnly) {
+            val code = responseCode(statusLine)
+            log("AIRPLAY: 恢复 /pair-verify status=$code resp=${responseBody.size}B")
+            if (code != 200) throw IOException("pair-verify 应答无效")
+            return responseBody
+        }
         // 诊断（真车 403 排查）：请求长度 + 应答状态行/长度/头部字节
         val headHex = responseBody.take(16).joinToString(" ") { "%02x".format(it) }
         log(
@@ -3274,6 +3389,7 @@ class AirPlayClient(
             }
             if (sessionStopping && !allowDuringStop) throw IOException("会话正在结束（$method $path）")
             if (verifyOnly && controlChannelClosed) throw IOException("恢复控制通道已关闭")
+            if (verifyOnly && path == "/info" && (cancelled || Thread.currentThread().isInterrupted)) throw IOException("恢复已取消")
             startReader(client)
             cseq = ++cSeq
             // 先登记再写：响应可能在 write 返回前就到达
@@ -3308,7 +3424,7 @@ class AirPlayClient(
         val response =
             try {
                 queue.poll(timeoutMillis.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
-                    ?: throw IOException("RTSP 超时（${timeoutMillis}ms，CSeq=$cseq $method $path）")
+                    ?: throw java.net.SocketTimeoutException("RTSP 超时（${timeoutMillis}ms，CSeq=$cseq $method $path）")
             } catch (error: InterruptedException) {
                 Thread.currentThread().interrupt()
                 throw IOException("RTSP 被中断（CSeq=$cseq $method $path）")
@@ -3422,8 +3538,14 @@ class AirPlayClient(
         head: String,
     ) {
         val message = RtspMessage(statusLine, body, head)
-        message.cseq?.let { responseHeads[it] = head }
-        val queue = message.cseq?.let { pendingResponses[it] }
+        val cseq = message.cseq
+        val queue = cseq?.let { pendingResponses[it] }
+        if (queue != null && (statusLine.startsWith("RTSP/") || statusLine.startsWith("HTTP/"))) {
+            // 1xx 临时应答不能占用同一 CSeq 唯一的队列位置。101 切换协议仍交给调用方。
+            val code = responseCode(statusLine)
+            if (code in 100..199 && code != 101) return
+        }
+        cseq?.let { responseHeads[it] = head }
         if (queue != null) {
             queue.offer(message.statusLine to message.body)
             return
@@ -3703,6 +3825,13 @@ class AirPlayClient(
         }
 
     private fun logInfoSummary(root: Map<*, *>) {
+        if (verifyOnly) {
+            fun count(key: String) = (root[key] as? List<*>)?.size ?: 0
+
+            val hid = count("hidDevices") + count("hids") + count("hid")
+            log("AIRPLAY: 恢复 /info 能力 displays=${count("displays")} HID=$hid audioFormats=${count("audioFormats")}")
+            return
+        }
         // 顶层字段全量清单（键: 类型）——车机把能力藏在哪个键下一目了然，避免只认得
         // Apple 官方那几个键（宝马 iD9 的 HID 声明可能就在我们没解析的键上）
         log(

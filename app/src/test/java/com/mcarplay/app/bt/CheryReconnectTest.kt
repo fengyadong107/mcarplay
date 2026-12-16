@@ -278,6 +278,33 @@ class CheryReconnectTest {
     }
 
     @Test
+    fun handoffCoversAnImmediateRedialButNeverRearmsTheProbeOrDefersParking() {
+        val probes = OutboundProbePolicy()
+        probes.arm(now, 1_000)
+        val link = checkNotNull(BtSessionGate.beginOutboundHandshake(car))
+        link.offer(1, now = { now }) {
+            checkNotNull(BtSessionGate.takeHandoff(1, car)).use { held ->
+                now += 398
+                assertTrue(probes.shouldProbe(null, now))
+                assertTrue(BtSessionGate.handoffPending(car.lowercase()))
+                assertFalse(BtSessionGate.handoffPending(other))
+                BtAclTracker.record(car, false, now)
+                val guard = AclLossGuard(car)
+                now += 4_000
+                assertTrue(guard.shouldEndSession())
+                assertFalse(probes.shouldProbe(null, now))
+                now += 12_000 - 4_398 - 1
+                assertTrue(held.isCurrent)
+                now++
+                assertFalse(held.isCurrent)
+                assertFalse(BtSessionGate.handoffPending(car))
+                assertFalse(BtSessionGate.shouldYieldBeforeHandshake(car))
+                assertFalse(probes.shouldProbe(null, now))
+            }
+        }
+    }
+
+    @Test
     fun reportedLossAt10884msIsPrecededByARealRetryButMissingThatRetryNeverOverridesAclPolicy() {
         val probes = OutboundProbePolicy()
         val start = now

@@ -561,9 +561,9 @@ class Iap2BluetoothClient(
 
         fun current(): Boolean =
             isCurrent(myGeneration) &&
-                !BtSessionGate.outboundPaused &&
-                canAwaitReturn() &&
                 selected != null &&
+                !BtSessionGate.dialBlocked(selected.address) &&
+                canAwaitReturn() &&
                 TargetDevicePrefs.matches(selected, targetProvider()?.address) &&
                 preset == VehiclePresetRuntime.current &&
                 ReceiverDetectionRuntime.ready &&
@@ -629,7 +629,7 @@ class Iap2BluetoothClient(
             var connected: BluetoothSocket? = null
             for (device in candidates) {
                 if (!isCurrent(myGeneration)) return
-                if (BtSessionGate.outboundPaused) break
+                if (BtSessionGate.dialBlocked(device.address)) continue
                 val name =
                     try {
                         device.name
@@ -683,7 +683,7 @@ class Iap2BluetoothClient(
                 // SDP 等待期间用户可能已停止或重启；旧轮不能再创建一个无法被 stop() 关闭的新 socket。
                 if (!isCurrent(myGeneration)) return
                 // 等 SDP 时可能已回连，此时也不能再断 HFP/A2DP 做对照。
-                if (BtSessionGate.outboundPaused) break
+                if (BtSessionGate.dialBlocked(device.address)) continue
                 // 已确认只接受车机回连：不再每 3 秒连一次（也不做下面的断开配置文件对照），只按间隔探测
                 if (inboundWait.skipOutbound(device.address)) continue
                 // 未知设备先保留 HFP/A2DP；只有已保存的本地策略或用户发起的一次对照才断开。
@@ -712,7 +712,7 @@ class Iap2BluetoothClient(
                     }
                 }
                 if (!isCurrent(myGeneration)) return
-                if (BtSessionGate.outboundPaused) break
+                if (BtSessionGate.dialBlocked(device.address)) continue
                 // 出站 RFCOMM 尝试本身可能拉起又拆掉 ACL：同样标记为自己引起（connect() 可阻塞数十秒）
                 val socket = selfLinkChange { tryConnect(device, name, myGeneration, diagnosticEpoch) }
                 if (socket != null) {
@@ -722,7 +722,7 @@ class Iap2BluetoothClient(
                     break
                 } else {
                     chery?.reset()
-                    if (BtSessionGate.outboundPaused) break
+                    if (BtSessionGate.dialBlocked(device.address)) continue
                     val now = android.os.SystemClock.uptimeMillis()
                     if (!inboundWait.isWaiting(device.address) && now - lastFailureLogAt > FAILURE_LOG_THROTTLE_MILLIS) {
                         lastFailureLogAt = now
@@ -847,7 +847,7 @@ class Iap2BluetoothClient(
         // 连接前就登记：connect() 是阻塞调用（SDP 查询 + 建链最长可达数十秒），
         // stop() 只有能拿到 socket 引用才能 close() 打断它，否则线程会滞留。
         // 创建 socket 期间可能已重启或收到回连。旧轮不能覆盖新轮登记的 socket。
-        if (!currentSocket.compareAndSet(null, socket) || !isCurrent(myGeneration) || BtSessionGate.outboundPaused) {
+        if (!currentSocket.compareAndSet(null, socket) || !isCurrent(myGeneration) || BtSessionGate.dialBlocked(device.address)) {
             currentSocket.compareAndSet(socket, null)
             runCatching { socket.close() }
             diagnostics.connectFinished(trace, cancelled = true)
@@ -900,8 +900,13 @@ class Iap2BluetoothClient(
                 runCatching { socket.close() }
             }
         // Iap2LinkChannel 构造即启动握手。只在此之前让出本次拨号，握手开始后沿用原兼容策略。
-        if (BtSessionGate.shouldYieldBeforeHandshake(peerAddress)) {
-            log("BT-C: 同一车机已回连，跳过重复的出站 iAP2 握手")
+        val handoff =
+            synchronized(BtSessionGate) {
+                if (currentSocket.get() !== socket) return null
+                BtSessionGate.beginOutboundHandshake(peerAddress)
+            }
+        if (handoff == null) {
+            log("BT-C: 已有会话、回连或同车早断恢复，跳过重复的出站 iAP2 握手")
             return null
         }
         val channel = Iap2LinkChannel(stream, name = "iap2-bt-car") { line -> log(line) }
@@ -909,6 +914,7 @@ class Iap2BluetoothClient(
         try {
             channel.runSenderSession(
                 context,
+                handoff,
                 SESSION_TIMEOUT_MILLIS,
                 log,
                 onEndpoint,
@@ -928,6 +934,7 @@ class Iap2BluetoothClient(
                 activeChannel.get() === channel && currentSocket.get() === socket
             }
         } finally {
+            handoff.releaseIfIdle()
             activeChannel.compareAndSet(channel, null)
             activeSession.get()?.takeIf { it.first === channel }?.let { activeSession.compareAndSet(it, null) }
             channel.close()

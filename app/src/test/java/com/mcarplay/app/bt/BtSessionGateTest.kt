@@ -93,15 +93,30 @@ class BtSessionGateTest {
             }
         val worker = Executors.newSingleThreadExecutor()
         try {
-            val closed = worker.submit { old.close() }
+            val closed =
+                worker.submit {
+                    old.handoff.offer(1) {
+                        old.close()
+                        assertNull(BtSessionGate.takeHandoff(1, ADDRESS))
+                    }
+                }
             assertTrue(closing.await(2, TimeUnit.SECONDS))
+            assertTrue(BtSessionGate.handoffPending(ADDRESS))
             val replacement = BtSessionGate.Inbounds()
             requireNotNull(replacement.accept(replacement.generation, ADDRESS) {}).use { current ->
                 assertTrue(inbounds.detach().isEmpty())
-                release.countDown()
-                closed.get(2, TimeUnit.SECONDS)
                 assertTrue(current.isCurrent)
                 assertTrue(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+                current.handoff.offer(2) {
+                    assertTrue(current.finish())
+                    checkNotNull(BtSessionGate.takeHandoff(2, ADDRESS)).use {
+                        release.countDown()
+                        closed.get(2, TimeUnit.SECONDS)
+                        assertTrue(it.isCurrent)
+                        assertTrue(replacement.detach().isEmpty())
+                        assertFalse(it.isCurrent)
+                    }
+                }
             }
         } finally {
             release.countDown()
@@ -168,6 +183,108 @@ class BtSessionGateTest {
             BtSessionGate.sessionActive = false
         }
         assertFalse(BtSessionGate.outboundPaused)
+    }
+
+    @Test
+    fun earlyCloseProtectsOnlyThatCarBeforeSocketRetirementAndDoesNotPauseVerification() {
+        val other = "11:22:33:44:55:66"
+        val inbound =
+            accept(ADDRESS.lowercase()) {
+                // 入站已移除，控制器甚至还未收到早断回调，此时也不能拨号。
+                assertFalse(BtSessionGate.outboundPaused)
+                assertTrue(BtSessionGate.handoffPending(ADDRESS))
+                assertNull(BtSessionGate.beginOutboundHandshake(ADDRESS))
+            }
+        lateinit var held: BtSessionGate.Handoff
+        inbound.use {
+            it.handoff.offer(11) {
+                assertTrue(inbound.finish())
+                assertNull(BtSessionGate.takeHandoff(null, ADDRESS))
+                assertNull(BtSessionGate.takeHandoff(12, ADDRESS))
+                assertNull(BtSessionGate.takeHandoff(11, other))
+                held = checkNotNull(BtSessionGate.takeHandoff(11, ADDRESS))
+                assertNull(BtSessionGate.takeHandoff(11, ADDRESS))
+            }
+        }
+        held.use {
+            assertTrue(it.isCurrent)
+            assertFalse(BtSessionGate.outboundPaused)
+            assertTrue(BtSessionGate.dialBlocked(ADDRESS))
+            assertFalse(BtSessionGate.dialBlocked(other))
+            assertTrue(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+            assertFalse(BtSessionGate.handoffPending(null))
+            assertFalse(BtSessionGate.handoffPending(other))
+            checkNotNull(BtSessionGate.beginOutboundHandshake(other)).close()
+        }
+        assertFalse(BtSessionGate.dialBlocked(ADDRESS))
+        assertFalse(BtSessionGate.handoffPending(ADDRESS))
+        assertFalse(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+    }
+
+    @Test
+    fun realReturnInvalidatesRecoveryEvenIfItsOwnHandshakeEndsBeforeTheOldWorkerResumes() {
+        val old = checkNotNull(BtSessionGate.beginOutboundHandshake(ADDRESS))
+        old.offer(1) {
+            checkNotNull(BtSessionGate.takeHandoff(1, ADDRESS)).use { held ->
+                accept(ADDRESS.lowercase()).use {
+                    assertTrue(it.isCurrent)
+                    assertFalse(held.isCurrent)
+                    assertTrue(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+                }
+                assertFalse(held.isCurrent)
+            }
+        }
+        assertFalse(BtSessionGate.shouldYieldBeforeHandshake(ADDRESS))
+    }
+
+    @Test
+    fun lateOfferAndCloseCannotReplaceOrReleaseTheNewerHandoff() {
+        val first = accept(ADDRESS)
+        val late = accept(ADDRESS)
+        first.handoff.offer(1) { error("superseded before its callback") }
+        first.close()
+        lateinit var old: BtSessionGate.Handoff
+        late.handoff.offer(2) {
+            assertTrue(late.finish())
+            old = checkNotNull(BtSessionGate.takeHandoff(2, ADDRESS))
+        }
+        val fresh = accept(ADDRESS)
+        assertFalse(old.isCurrent)
+        fresh.handoff.offer(3) {
+            assertTrue(fresh.finish())
+            checkNotNull(BtSessionGate.takeHandoff(3, ADDRESS)).use {
+                old.close()
+                late.close()
+                assertTrue(it.isCurrent)
+                assertTrue(BtSessionGate.handoffPending(ADDRESS))
+            }
+        }
+    }
+
+    @Test
+    fun declineDispatchFailureAndCancellationDoNotLeaveAQuietPeriod() {
+        val ignored = checkNotNull(BtSessionGate.beginOutboundHandshake(ADDRESS))
+        ignored.offer(1) {}
+        assertFalse(BtSessionGate.handoffPending(ADDRESS))
+        val failed = checkNotNull(BtSessionGate.beginOutboundHandshake(ADDRESS))
+        assertThrows(IOException::class.java) {
+            failed.offer(2) {
+                checkNotNull(BtSessionGate.takeHandoff(2, ADDRESS))
+                throw IOException("dispatch failed")
+            }
+        }
+        assertFalse(BtSessionGate.handoffPending(ADDRESS))
+        val active = checkNotNull(BtSessionGate.beginOutboundHandshake(ADDRESS))
+        active.offer(3) {
+            checkNotNull(BtSessionGate.takeHandoff(3, ADDRESS)).use {
+                BtSessionGate.cancelHandoffs()
+                assertFalse(it.isCurrent)
+                assertFalse(BtSessionGate.handoffPending(ADDRESS))
+            }
+        }
+        val cancelled = checkNotNull(BtSessionGate.beginOutboundHandshake(ADDRESS))
+        BtSessionGate.cancelHandoffs()
+        cancelled.offer(4) { error("late callback after cancellation") }
     }
 
     @Test

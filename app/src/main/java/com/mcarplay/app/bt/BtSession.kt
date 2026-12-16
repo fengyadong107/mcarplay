@@ -21,6 +21,7 @@ private val nextLinkId = AtomicLong()
  */
 internal fun Iap2LinkChannel.runSenderSession(
     context: Context,
+    handoff: BtSessionGate.Handoff,
     timeoutMillis: Long,
     log: (String) -> Unit,
     onEndpoint: (Iap2SenderSession.CarPlayEndpoint) -> Unit,
@@ -66,7 +67,7 @@ internal fun Iap2LinkChannel.runSenderSession(
     if (endpoint.closedBeforeEndpoint) {
         // 只交付本轮凭据的观察资格。没有存活的蓝牙通道，不能发布正常握手成功或再执行断链回调。
         if (observation != null && ReceiverDetectionRuntime.isCurrent(observation)) {
-            onEndpoint(endpoint.copy(observation = observation, btLinkId = linkId))
+            handoff.offer(linkId) { onEndpoint(endpoint.copy(observation = observation, btLinkId = linkId)) }
         }
         return
     }
