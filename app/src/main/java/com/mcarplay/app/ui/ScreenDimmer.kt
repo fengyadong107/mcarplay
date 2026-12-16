@@ -77,11 +77,23 @@ object ScreenDimmer {
     @Volatile
     private var sessionActive = false
 
+    @Volatile
+    private var waitingForVideo: String? = null
+
+    // 首帧写出与主线程真正执行息屏之间可能重建 sender。未执行的请求允许新 sender 接手。
+    private var pendingScreenOff: String? = null
+
     private val showRunnable = Runnable { showDim() }
 
     /** 会话开始/结束（由 SessionController 在推流起停时调用）。 */
-    fun setSessionActive(active: Boolean) {
+    @Synchronized
+    fun setSessionActive(
+        active: Boolean,
+        attempt: String? = null,
+    ) {
         if (sessionActive == active) return
+        waitingForVideo = if (active) attempt else null
+        pendingScreenOff = waitingForVideo
         sessionActive = active
         val ctx = appContext ?: return
         val h = handler
@@ -89,7 +101,7 @@ object ScreenDimmer {
             if (!enabled) return
             enableStayAwake(ctx)
             h?.post { schedule() }
-            Log.i("CarPlaySender", "DIMMER: 会话开始——常亮/自动暗幕生效（${IDLE_TIMEOUT_MS / 1000}s 无操作后变暗）")
+            Log.i("CarPlaySender", "DIMMER: 会话开始，首帧前只保持常亮")
         } else {
             h?.removeCallbacks(showRunnable)
             // 会话结束时如果暗幕正盖着（车机自己断开），立即撤掉，让用户看到手机正常界面
@@ -98,6 +110,24 @@ object ScreenDimmer {
             restoreTimeout(ctx)
             Log.i("CarPlaySender", "DIMMER: 会话结束——自动暗幕已停、屏幕超时已恢复")
         }
+    }
+
+    /** 同一连接只启动一次自动计时，真息屏则在实际执行前认领。 */
+    @Synchronized
+    internal fun onFirstVideoFrame(attempt: String): Boolean {
+        if (!sessionActive || pendingScreenOff != attempt) return false
+        if (waitingForVideo == attempt) {
+            waitingForVideo = null
+            if (enabled) handler?.post { schedule() }
+        }
+        return true
+    }
+
+    @Synchronized
+    internal fun claimScreenOff(attempt: String): Boolean {
+        if (!sessionActive || pendingScreenOff != attempt || waitingForVideo != null) return false
+        pendingScreenOff = null
+        return true
     }
 
     fun attach(context: Context) {
@@ -150,14 +180,15 @@ object ScreenDimmer {
     /**
      * 自动暗幕是否应当生效（纯函数，见 [shouldAutoDim]）。
      *
-     * 拆出来是为了单测：这三者任一为假都必须**不**弹暗幕。用户实测的 bug 正是
+     * 自动暗幕必须等首帧成功送出。用户实测的 bug 正是
      * 「会话已结束（sessionActive=false）但定时器还在」——手机屏无故变黑。
      */
     fun shouldAutoDim(
         enabled: Boolean,
         sessionActive: Boolean,
         attached: Boolean,
-    ): Boolean = enabled && sessionActive && attached
+        videoReady: Boolean = true,
+    ): Boolean = enabled && sessionActive && attached && videoReady
 
     fun detach() {
         val h = handler
@@ -165,6 +196,8 @@ object ScreenDimmer {
         // 会话标记必须一并清零：否则下次 attach（未连接时启动 App）会沿用上一轮的
         // true 而立即排程，又变回「没会话也自动变暗」的老问题。
         sessionActive = false
+        waitingForVideo = null
+        pendingScreenOff = null
         restorePanelIfNeeded()
         appContext?.let { unregisterScreenOffReceiver(it) }
         h?.removeCallbacksAndMessages(null)
@@ -189,7 +222,7 @@ object ScreenDimmer {
     fun isAttached(): Boolean = handler != null && windowManager != null
 
     /** 手动进入假息屏（主页面按钮触发；点击暗幕或手机屏幕任意处恢复）。 */
-    fun enterDimNow() {
+    fun enterDimNow(stillWanted: () -> Boolean = { true }) {
         val h = handler ?: return
         // attach 时缺权限、之后才授予的：此处补建窗口管理器与触摸探针
         if (windowManager == null) {
@@ -200,7 +233,7 @@ object ScreenDimmer {
         }
         // 手动假息屏要有意义，屏幕必须保持常亮（否则真睡下去就没法「点击恢复」）
         appContext?.let { if (enabled) enableStayAwake(it) }
-        h.post { showDim(force = true) }
+        h.post { if (stillWanted()) showDim(force = true) }
     }
 
     /** 物理触摸（任意 app/界面）或暗幕点击时调用：重置自动暗幕计时。 */
@@ -215,14 +248,14 @@ object ScreenDimmer {
     }
 
     private fun schedule() {
-        if (!sessionActive) return
+        if (!sessionActive || waitingForVideo != null) return
         handler?.removeCallbacks(showRunnable)
         handler?.postDelayed(showRunnable, IDLE_TIMEOUT_MS)
     }
 
     private fun showDim(force: Boolean = false) {
         // 自动路径必须有活跃会话：会话已结束（尤其车机侧断开）时绝不弹暗幕
-        if (!force && !shouldAutoDim(enabled, sessionActive, isAttached())) return
+        if (!force && !shouldAutoDim(enabled, sessionActive, isAttached(), waitingForVideo == null)) return
         // remote 调试变体：自动假息屏/暗幕一律不排程（排障要看屏幕），手动路径不受限
         if (!force && !autoDimAllowed) return
         val ctx = appContext

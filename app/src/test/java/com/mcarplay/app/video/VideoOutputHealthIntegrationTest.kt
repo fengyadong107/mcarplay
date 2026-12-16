@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.DataInputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
@@ -94,6 +95,11 @@ class VideoOutputHealthIntegrationTest {
                 try {
                     // 大帧让 drain 卡在 write 里
                     assertTrue(sender.submitExternalFrame(hugeFrame(4 * 1024 * 1024)))
+                    // 配置和视频都经过 trackedWrite。先读过短小的 VideoConfig 与头部，
+                    // 确认大帧的写前快照已经取得，再模拟写入中到达的源输入。
+                    accepted.soTimeout = 5_000
+                    DataInputStream(accepted.getInputStream()).readFully(ByteArray(4096))
+                    accepted.soTimeout = 0
                     assertTrue(
                         "the drain must be blocked in write",
                         awaitCondition { sender.isHealthWriteInFlightForTest() },

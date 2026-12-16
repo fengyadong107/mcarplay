@@ -125,7 +125,9 @@ class VideoSender(
     // 均由 screenOutputGate 保护。命令通道可能阻塞，同一时间最多一个后台任务、一个最新请求。
     private var pendingScreenRequest: ScreenOutputGate.Decision? = null
     private var screenRequestWorkerRunning = false
-    private val screenSuspendedReported = AtomicBoolean(false)
+
+    // 受 screenOutputGate 保护。新建屏幕流时仍需等首个实际写出的 IDR。
+    private var screenSuspendedReported: Boolean? = null
     private val screenOwnershipErrorLogged = AtomicBoolean(false)
     private var lastStreamStatsLogAt = 0L
 
@@ -659,7 +661,6 @@ class VideoSender(
                 overflowKeyFrameRecovery.start()
                 synchronized(screenOutputGate) {
                     if (screenOwnershipEvents) onScreenOwnershipChanged()
-                    if (!screenOutputGate.isHoldingOutput) reportScreenSuspended(false, force = true)
                 }
                 Thread({ drainExternalVideo() }, "video-external-drain").apply {
                     isDaemon = true
@@ -933,10 +934,10 @@ class VideoSender(
     /** changeModes 归还后立即补要 IDR。requestUI 已安排在确认资源后补要，传 false 只更新门控。 */
     internal fun onScreenOwnershipChanged(requestKeyFrame: Boolean = true) {
         synchronized(screenOutputGate) {
-            if (!isExternalPassthrough || !running.get() || stopped.get() || quiescing.get()) return
+            if (externalVideoSource == null || !running.get() || stopped.get() || quiescing.get()) return
             val decision = screenOutputGate.onOwnershipChanged(ownsMainScreen(), uptimeMs()) ?: return
             screenEpoch++
-            handleScreenDecision(decision, passthrough = true, requestKeyFrame = requestKeyFrame)
+            handleScreenDecision(decision, passthrough = isExternalPassthrough, requestKeyFrame = requestKeyFrame)
         }
     }
 
@@ -988,8 +989,7 @@ class VideoSender(
 
             ScreenOutputGate.Transition.RESUMED -> {
                 pendingScreenRequest = null
-                reportScreenSuspended(false)
-                log("VIDEO: 主屏输出恢复——首个 IDR 已放行（本次暂停共跳过 ${decision.skippedThisPause} 帧）")
+                log("VIDEO: 主屏归还后已放行 IDR，等待写入（本次暂停共跳过 ${decision.skippedThisPause} 帧）")
                 prepareScreenResume(passthrough)
             }
 
@@ -1032,13 +1032,28 @@ class VideoSender(
         }
     }
 
-    private fun reportScreenSuspended(
-        suspended: Boolean,
-        force: Boolean = false,
-    ) {
-        if (!force && screenSuspendedReported.getAndSet(suspended) == suspended) return
-        screenSuspendedReported.set(suspended)
+    private fun reportScreenSuspended(suspended: Boolean) {
+        if (screenSuspendedReported == suspended) return
+        screenSuspendedReported = suspended
         runCatching { onScreenOutputSuspended(suspended) }
+    }
+
+    /** 息屏任务异步执行，再次让屏或新一轮 IDR 还未写出时暂缓。 */
+    internal fun hasCurrentScreenOutput(): Boolean =
+        ownsMainScreen() &&
+            synchronized(screenOutputGate) {
+                screenSuspendedReported == false && !screenOutputGate.isHoldingOutput && !quiescing.get() && running.get()
+            }
+
+    /** 只在帧成功写出后调用。写入期间可能再次让屏，旧帧不能提前报告下一轮恢复。 */
+    internal fun onIdrSent(epoch: Long) {
+        // 轮询路径每帧在放行前已读归属。事件路径补查尚未送达的变更，不能持锁调用外部读取阻塞看门狗。
+        if (screenOwnershipEvents && !ownsMainScreen()) return
+        synchronized(screenOutputGate) {
+            if (epoch != screenEpoch || screenOutputGate.isHoldingOutput || quiescing.get() || !running.get()) return
+            if (screenSuspendedReported == true) log("VIDEO: 主屏输出恢复——首个 IDR 已发送")
+            reportScreenSuspended(false)
+        }
     }
 
     /** 暂停可能持续到车机拆掉解码器，恢复时重新声明参数集。 */
@@ -1308,6 +1323,7 @@ class VideoSender(
                     }
                 val writeStart = uptimeMs()
                 if (!sendPlainFrame(packed, output, writeStart, entry.screenEpoch)) continue
+                if (frame.keyFrame) onIdrSent(entry.screenEpoch)
                 val now = uptimeMs()
                 val sent = framesSent
                 streamStats.onFrameSent(
@@ -1462,8 +1478,9 @@ class VideoSender(
                             val keyFrame = flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                             // 编码器确实有产出：即使随后被主屏门控丢弃，也不是「编码器无输出」
                             markEncoderOutput()
+                            val epoch = screenEpoch
                             val sent =
-                                if (admitScreenFrame(keyFrame, passthrough = false)) {
+                                if (admitScreenFrame(keyFrame, passthrough = false, queuedEpoch = epoch)) {
                                     if (keyFrame && encoderReprimePending.compareAndSet(true, false)) {
                                         cachedVideoConfig?.let { resendVideoConfig(it) }
                                     }
@@ -1473,6 +1490,7 @@ class VideoSender(
                                 }
                             // 转码输出顶替了 CarWith 透传：诊断时间线的帧数 / 字节 / 时间戳照常更新，
                             // 否则 5 s 后会误报视频停滞（2026-11-01 审查）
+                            if (sent > 0 && keyFrame) onIdrSent(epoch)
                             if (sent > 0 && externalVideoSource != null) {
                                 runCatching { onExternalFrameSent?.invoke(sent) }
                                 val now = android.os.SystemClock.uptimeMillis()

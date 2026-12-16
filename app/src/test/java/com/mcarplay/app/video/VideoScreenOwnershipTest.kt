@@ -16,6 +16,62 @@ import java.util.concurrent.atomic.AtomicLong
 
 class VideoScreenOwnershipTest {
     @Test
+    fun startingOrAdmittingANewIdrDoesNotYetProveItWasWritten() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
+            val owner = AtomicBoolean(true)
+            val states = CopyOnWriteArrayList<Boolean>()
+            val sentAtNotification = CopyOnWriteArrayList<Long>()
+            lateinit var sender: VideoSender
+            sender =
+                VideoSender(
+                    "127.0.0.1",
+                    receiver.localPort,
+                    StreamFrameCipher.ChaCha(ByteArray(32)),
+                    640,
+                    480,
+                    log = {},
+                    externalVideoSource =
+                        object : ExternalVideoSource {
+                            override fun requestKeyFrame() = true
+                        },
+                    phoneOwnsScreen = { owner.get() },
+                    screenOwnershipEvents = true,
+                    onScreenOutputSuspended = { suspended ->
+                        if (!suspended) sentAtNotification.add(sender.framesSentTotal)
+                        states.add(suspended)
+                    },
+                )
+            try {
+                assertTrue(sender.start {})
+                receiver.accept().use {
+                    assertTrue(states.isEmpty())
+                    assertFalse(sender.hasCurrentScreenOutput())
+                    assertTrue(sender.submitExternalFrame(keyFrame(1)))
+                    awaitCondition { states == listOf(false) }
+                    assertTrue(sender.hasCurrentScreenOutput())
+                    // 编码输出写入期间车机取走再归还主屏，原来的 IDR 完成不能解除下一轮暂停。
+                    assertTrue(sender.admitScreenFrame(keyFrame = true, passthrough = false))
+                    owner.set(false)
+                    assertFalse(sender.hasCurrentScreenOutput())
+                    sender.onScreenOwnershipChanged()
+                    owner.set(true)
+                    sender.onScreenOwnershipChanged(requestKeyFrame = false)
+                    assertTrue(sender.admitScreenFrame(keyFrame = true, passthrough = false))
+                    sender.onIdrSent(epoch = 0L)
+                    assertEquals(listOf(false, true), states)
+                    assertFalse(sender.hasCurrentScreenOutput())
+                    assertTrue(sender.submitExternalFrame(keyFrame(2)))
+                    awaitCondition { states == listOf(false, true, false) }
+                    assertTrue(sender.hasCurrentScreenOutput())
+                    assertEquals(listOf(1L, 2L), sentAtNotification)
+                }
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
     fun requestUiWaitsForNotificationAndRetriesOnlyAfterTheModesRequestWindow() {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { receiver ->
             val owner = AtomicBoolean(false)

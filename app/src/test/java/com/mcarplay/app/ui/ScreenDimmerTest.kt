@@ -16,6 +16,34 @@ import org.junit.Test
  */
 class ScreenDimmerTest {
     @Test
+    fun staleFirstFrameAndStreamRebuildCannotArmAutomaticScreenOffAgain() {
+        ScreenDimmer.setSessionActive(true, "previous")
+        ScreenDimmer.setSessionActive(false)
+        ScreenDimmer.setSessionActive(true, "current")
+        try {
+            assertFalse(ScreenDimmer.onFirstVideoFrame("previous"))
+            assertTrue(ScreenDimmer.onFirstVideoFrame("current"))
+            // 已写出第一帧，但旧 sender 的异步息屏尚未执行。新 sender 可接手，仅能应用一次。
+            assertTrue(ScreenDimmer.onFirstVideoFrame("current"))
+            assertFalse(ScreenDimmer.claimScreenOff("previous"))
+            assertTrue(ScreenDimmer.claimScreenOff("current"))
+            assertFalse(ScreenDimmer.claimScreenOff("current"))
+            assertFalse(ScreenDimmer.onFirstVideoFrame("current"))
+        } finally {
+            ScreenDimmer.setSessionActive(false)
+        }
+        assertFalse(ScreenDimmer.onFirstVideoFrame("current"))
+        assertFalse(ScreenDimmer.claimScreenOff("current"))
+    }
+
+    @Test
+    fun connectedWithoutFirstVideoMustKeepThePhoneVisible() {
+        assertFalse(ScreenDimmer.shouldAutoDim(true, true, true, videoReady = false))
+        assertTrue(ScreenDimmer.shouldAutoDim(true, true, true, videoReady = true))
+        assertFalse(ScreenDimmer.shouldAutoDim(true, false, true, videoReady = true))
+    }
+
+    @Test
     fun autoDimRequiresActiveSession() {
         assertFalse(
             "会话结束后绝不能再弹暗幕（本次 bug）",
