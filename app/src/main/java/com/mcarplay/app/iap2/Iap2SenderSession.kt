@@ -784,29 +784,37 @@ class Iap2SenderSession(
                     MfiLengthMemory.challengeWindow(size, memory, baseWindow, MFI_SILENT_RETRY_WINDOW_MS)
                 }
             val challenge = ByteArray(size).also(random::nextBytes)
-            send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
+            val challengeWritten = sendAwaitWritten(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
             log("iap2 tx=0xaa02 challenge=${size}B（第 ${position + 1} 次，窗口 ${windowMillis}ms）")
             val window = minOf(System.nanoTime() + windowMillis * 1_000_000L, deadline)
             var gotResponse = false
             var gotFailure = false
             while (true) {
                 val remaining = (window - System.nanoTime()) / 1_000_000L
-                if (remaining <= 0) break
-                val frame = recvFrame(remaining)
+                if (remaining <= 0 && channel.isAlive) break
+                var frame = recvFrame(remaining.coerceAtLeast(0L))
+                if (frame == null && !channel.isAlive) frame = recvClosedFrames()
                 if (frame == null) {
                     if (!channel.isAlive) {
                         // 链路断开 ≠ 这个长度被拒：真拒绝会走 0xAA04（gotFailure 分支）。
                         // 2026-11-11 真机日志里写的是「对端不接受该长度」并记入被拒档位，可两行
                         // 之后就是 `bt socket closed`，同一分钟前该车机还接受过两次 32B——
                         // 把链路故障记成「长度被拒」，会让后续会话无端避开该档位。
-                        // 只有对端主动断链（读端 EOF/失败）且断的正是**记忆里那个「曾成功」的长度**
-                        // 才算强证据：那种情况记忆本身就是错的（迟到应答被记到当前档头上），必须
-                        // 推翻，否则永久锁死（2026-10-24 DiPlay 实测：32B 迟到应答记成 20B 成功，
-                        // 之后每轮 20B 断链）。本机取消、写失败或引擎判死同样会让 !isAlive，
-                        // 都按链路故障处理，不清成功记忆。
-                        if (channel.closedByPeer && memory.succeeded == size) {
-                            log("iap2 MFi 挑战期间链路断开（${size}B，记忆里该长度曾成功）——推翻该记忆")
-                            receiverKey?.let { MfiLengthMemory.recordHardRejected(context, it, size) }
+                        // 只有挑战确已写出、对端 EOF 断开且长度命中记忆里的成功档位才算强证据；
+                        // 单次断链只记一次失败，连续两次才推翻（避免偶发断链永久降级成功档位）。
+                        if (challengeWritten && channel.closedByPeer && receiverKey != null) {
+                            val wasSucceeded = memory.succeeded == size
+                            val confirmed = MfiLengthMemory.recordHardRejected(context, receiverKey, size)
+                            when {
+                                confirmed && wasSucceeded ->
+                                    log("iap2 MFi 挑战期间对端断链（${size}B，记忆里该长度曾成功）——推翻该记忆")
+
+                                confirmed ->
+                                    log("iap2 MFi 挑战期间对端断链（${size}B）——记为被拒档位")
+
+                                else ->
+                                    log("iap2 MFi 挑战期间对端断链（${size}B）——首次断链，暂保留成功记忆")
+                            }
                         } else {
                             log("iap2 MFi 挑战期间链路断开（${size}B）——按链路故障处理，不计入被拒档位")
                         }
@@ -913,6 +921,33 @@ class Iap2SenderSession(
             offset = end
         }
         log("iap2 tx=0x${messageId.toString(16).padStart(4, '0')}")
+    }
+
+    /** 与 [send] 相同，但返回载荷是否实际写入底层流；未写出不能作为「对端拒绝该长度」证据。 */
+    private fun sendAwaitWritten(
+        messageId: Int,
+        vararg body: ByteArray,
+    ): Boolean {
+        val joined =
+            when (body.size) {
+                0 -> ByteArray(0)
+                1 -> body[0]
+                else -> body.reduce { acc, bytes -> acc + bytes }
+            }
+        val frame = Iap2Csm.encode(messageId, joined)
+        val limit = channel.peerMaxControlPayload() ?: (frame.size - 1).coerceAtLeast(1)
+        var offset = 0
+        var written = true
+        while (offset < frame.size) {
+            val end = minOf(offset + limit, frame.size)
+            if (!channel.sendControlWritten(frame.copyOfRange(offset, end))) {
+                written = false
+                if (!channel.isAlive) break
+            }
+            offset = end
+        }
+        if (written) log("iap2 tx=0x${messageId.toString(16).padStart(4, '0')}")
+        return written
     }
 
     /**
@@ -1118,6 +1153,9 @@ class Iap2SenderSession(
         frames.forEachIndexed { index, frame -> if (index > 0) receivedFrames += frame }
         return frames.first()
     }
+
+    /** 链路已断开时排空已入队的控制载荷：完整应答可能已分片入队，不能当成断链前无应答。 */
+    private fun recvClosedFrames(): Iap2Csm.Frame? = drainClosedChannelFrames(channel::recvControl, parser, receivedFrames)
 
     // ---- 解析 ----
 
@@ -1484,4 +1522,23 @@ internal fun credentiallessEndpoint(cachedSsid: String?): Iap2SenderSession.CarP
         sourceVersion = null,
         ipAddresses = emptyList(),
     )
+}
+
+internal fun drainClosedChannelFrames(
+    recvControl: (Long) -> ByteArray?,
+    parser: Iap2Csm.Parser,
+    receivedFrames: ArrayDeque<Iap2Csm.Frame>,
+): Iap2Csm.Frame? {
+    while (true) {
+        receivedFrames.firstOrNull()?.let {
+            receivedFrames.removeFirst()
+            return it
+        }
+        val bytes = recvControl(0) ?: return null
+        val frames = parser.offer(bytes)
+        if (frames.isNotEmpty()) {
+            frames.forEachIndexed { index, frame -> if (index > 0) receivedFrames += frame }
+            return frames.first()
+        }
+    }
 }

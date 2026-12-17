@@ -414,12 +414,17 @@ class VirtualIap2Link(
                 is Iap2LinkEngine.Event.Dead -> {
                     val pendingLength = mfiCurrentLength
                     if (!mfiFinished && pendingLength > 0 && pinnedMfiLength == null) {
-                        mfiIdentity?.let {
-                            MfiLengthMemory.recordHardRejected(mfiContext, it, pendingLength)
-                        }
+                        val key = mfiIdentity
+                        val wasSucceeded = key != null && MfiLengthMemory.load(mfiContext, key).succeeded == pendingLength
+                        val confirmed = key?.let { MfiLengthMemory.recordHardRejected(mfiContext, it, pendingLength) } ?: false
                         log(
                             "IAPLINK: 隧道 MFi ${pendingLength}B 等待应答时链路断开" +
-                                "——记入硬拒绝，后续不再优先此档",
+                                when {
+                                    confirmed && wasSucceeded -> "——推翻该记忆，后续不再优先此档"
+                                    confirmed -> "——记入硬拒绝，后续不再优先此档"
+                                    key != null -> "——首次断链，暂保留成功记忆"
+                                    else -> "——未确认身份，不记硬拒绝"
+                                },
                         )
                         mfiCurrentLength = 0
                     }

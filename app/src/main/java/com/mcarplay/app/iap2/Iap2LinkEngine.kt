@@ -281,6 +281,9 @@ class Iap2LinkEngine(
         return bytes
     }
 
+    /** 是否仍有未写入输出缓冲的控制载荷（窗口满/未协商完成时积压）。 */
+    fun hasPendingControlSends(): Boolean = sendBacklog.isNotEmpty()
+
     fun pollEvent(): Event? = if (pendingEvents.isEmpty()) null else pendingEvents.removeFirst()
 
     fun nextDeadlineMillis(): Long? = listOfNotNull(markerDeadline, syncDeadline, retransmitDeadline).minOrNull()

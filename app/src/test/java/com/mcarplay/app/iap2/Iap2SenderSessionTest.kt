@@ -197,12 +197,15 @@ class Iap2SenderSessionTest {
         }
     }
 
-    @Test(timeout = 10_000)
+    @Test(timeout = 15_000)
     fun mfiChallengeDisconnectOverturnsMemoryOnlyForPreviouslySucceededLength() {
         val binding = "test-mfi-hard-reject"
         val logs = java.util.Collections.synchronizedList(ArrayList<String>())
 
-        fun runOnce(closeAt: CloseAt?): Pair<Iap2SenderSession.CarPlayEndpoint?, Throwable?> {
+        fun runOnce(
+            closeAt: CloseAt?,
+            expectedChallenges: List<Int>,
+        ): Pair<Iap2SenderSession.CarPlayEndpoint?, Throwable?> {
             val pair = InMemoryStreamPair()
             val phone = Iap2LinkChannel(pair.sideA, name = "phone")
             val accessory = Iap2LinkChannel(pair.sideB, name = "accessory")
@@ -226,7 +229,7 @@ class Iap2SenderSessionTest {
                 worker.join(2_000)
                 assertFalse("mock 配件端未结束", worker.isAlive)
                 failure.get()?.let { throw AssertionError("mock 配件端失败", it) }
-                assertEquals(listOf(32), mock.mfiChallengeSizes)
+                assertEquals(expectedChallenges, mock.mfiChallengeSizes)
                 return result.getOrNull() to result.exceptionOrNull()
             } finally {
                 phone.close()
@@ -235,18 +238,115 @@ class Iap2SenderSessionTest {
             }
         }
 
-        val (first, firstError) = runOnce(null)
+        val (first, firstError) = runOnce(null, listOf(32))
         assertNull(firstError)
         val key = ReceiverFingerprint.handshake(binding, first!!.receiverSignals)!!
         assertEquals(32, MfiLengthMemory.load(null, key).succeeded)
 
-        val (second, secondError) = runOnce(CloseAt.MFI_CHALLENGE)
+        val (second, secondError) = runOnce(CloseAt.MFI_CHALLENGE, listOf(32))
         assertNull(second)
         assertTrue("链路断开应终止会话", secondError is IOException)
+        assertTrue(logs.any { it.contains("首次断链，暂保留成功记忆") })
+        assertFalse(logs.any { it.contains("推翻该记忆") })
+        val once = MfiLengthMemory.load(null, key)
+        assertEquals("单次断链不能清掉曾成功档位", 32, once.succeeded)
+        assertTrue(once.rejected.isEmpty())
+        assertEquals(1, once.disconnectStrikes[32])
+
+        val (third, thirdError) = runOnce(CloseAt.MFI_CHALLENGE, listOf(32))
+        assertNull(third)
+        assertTrue("链路断开应终止会话", thirdError is IOException)
         assertTrue(logs.any { it.contains("推翻该记忆") })
+        val twice = MfiLengthMemory.load(null, key)
+        assertNull("连续两次断链才清掉成功记忆", twice.succeeded)
+        assertTrue("并记为被拒档位", 32 in twice.rejected)
+        assertEquals(32, twice.lastDisconnect)
+
+        val (r20, e20) = runOnce(CloseAt.MFI_CHALLENGE, listOf(20))
+        assertNull(r20)
+        assertTrue(e20 is IOException)
+        assertTrue(20 in MfiLengthMemory.load(null, key).rejected)
+
+        val (r16, e16) = runOnce(CloseAt.MFI_CHALLENGE, listOf(16))
+        assertNull(r16)
+        assertTrue(e16 is IOException)
+        assertTrue(16 in MfiLengthMemory.load(null, key).rejected)
+
+        val (healed, healedError) = runOnce(null, listOf(32))
+        assertNotNull(healed)
+        assertNull(healedError)
         val after = MfiLengthMemory.load(null, key)
-        assertNull("曾成功档位断链后必须清掉成功记忆", after.succeeded)
-        assertTrue("并记为被拒档位", 32 in after.rejected)
+        assertEquals("轮换后重新尝试 32B 并恢复成功记忆", 32, after.succeeded)
+        assertFalse(32 in after.rejected)
+    }
+
+    @Test(timeout = 15_000)
+    fun androidRfcommEofDrivesMfiRotationBackToAcceptedLength() {
+        val binding = "test-mfi-rfcomm-eof-rotation"
+        val key = seedMfiSucceeded(binding)
+        MfiLengthMemory.recordSuccess(null, key, 20)
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+
+        fun runOnce(expectedChallenges: List<Int>): Throwable? {
+            val pair = InMemoryStreamPair()
+            val stream =
+                object : DuplexStream by pair.sideA {
+                    override fun read(buffer: ByteArray): Int {
+                        val count = pair.sideA.read(buffer)
+                        if (count < 0) throw IOException("bt socket closed, read return: -1")
+                        return count
+                    }
+                }
+            val phone = Iap2LinkChannel(stream, name = "phone")
+            val accessory = Iap2LinkChannel(pair.sideB, name = "accessory")
+            val mock =
+                MockAccessory(
+                    accessory,
+                    shape = MockAccessory.Shape.TEST_BENCH,
+                    acceptedChallengeSizes = setOf(32),
+                )
+            val failure = AtomicReference<Throwable?>()
+            val worker =
+                Thread({ runCatching { mock.run() }.onFailure { failure.set(it) } }, "mock-accessory").apply {
+                    isDaemon = true
+                    start()
+                }
+            try {
+                val error =
+                    runCatching {
+                        Iap2SenderSession(
+                            phone,
+                            log = { logs += it },
+                            bluetoothMac = "02:00:00:00:00:01",
+                            receiverBinding = binding,
+                        ).run(timeoutMillis = 5_000)
+                    }.exceptionOrNull()
+                worker.join(2_000)
+                assertFalse("mock 配件端未结束", worker.isAlive)
+                failure.get()?.let { throw AssertionError("mock 配件端失败", it) }
+                assertEquals(expectedChallenges, mock.mfiChallengeSizes)
+                return error
+            } finally {
+                phone.close()
+                accessory.close()
+                worker.join(2_000)
+            }
+        }
+
+        assertTrue("首次 20B 失败应终止会话", runOnce(listOf(20)) is IOException)
+        assertTrue(logs.any { it.contains("首次断链，暂保留成功记忆") })
+        assertEquals(20, MfiLengthMemory.load(null, key).succeeded)
+
+        assertTrue("第二次 20B 失败应确认降级", runOnce(listOf(20)) is IOException)
+        assertTrue(logs.any { it.contains("推翻该记忆") })
+        assertNull(MfiLengthMemory.load(null, key).succeeded)
+
+        assertTrue("轮换到 16B 失败应终止会话", runOnce(listOf(16)) is IOException)
+        assertNull("RFCOMM EOF 异常下仍应继续轮换恢复", runOnce(listOf(32)))
+        val after = MfiLengthMemory.load(null, key)
+        assertEquals("轮换后重新尝试 32B 并恢复成功记忆", 32, after.succeeded)
+        assertTrue("RFCOMM EOF 也应计入被拒档位", 20 in after.rejected)
+        assertTrue(16 in after.rejected)
     }
 
     @Test(timeout = 10_000)
@@ -342,6 +442,178 @@ class Iap2SenderSessionTest {
         val after = MfiLengthMemory.load(null, key)
         assertEquals("本机写失败不能清掉成功记忆", 32, after.succeeded)
         assertTrue("也不能记入被拒档位", after.rejected.isEmpty())
+    }
+
+    @Test(timeout = 10_000)
+    fun localReadFailureDuringMfiChallengeKeepsSucceededMemory() {
+        val binding = "test-mfi-read-failure"
+        val key = seedMfiSucceeded(binding)
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val pair = InMemoryStreamPair()
+        val failRead = AtomicBoolean()
+        val pumpDone = AtomicBoolean()
+        val chunks = java.util.concurrent.LinkedBlockingQueue<ByteArray>()
+        val pump =
+            Thread(
+                {
+                    val buffer = ByteArray(4096)
+                    try {
+                        while (true) {
+                            val count = pair.sideA.read(buffer)
+                            if (count < 0) break
+                            if (count > 0) chunks.offer(buffer.copyOf(count))
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        pumpDone.set(true)
+                    }
+                },
+                "phone-read-pump",
+            ).apply {
+                isDaemon = true
+                start()
+            }
+        val stream =
+            object : DuplexStream {
+                override fun read(buffer: ByteArray): Int {
+                    while (true) {
+                        if (failRead.get()) throw IOException("local read failed")
+                        val chunk = chunks.poll(10, TimeUnit.MILLISECONDS)
+                        if (chunk != null) {
+                            chunk.copyInto(buffer)
+                            return chunk.size
+                        }
+                        if (pumpDone.get() && chunks.isEmpty()) return -1
+                    }
+                }
+
+                override fun write(bytes: ByteArray) {
+                    val challenge =
+                        Iap2Csm.Parser().offer(bytes).any { it.messageId == Iap2MessageIds.MFI_REQUEST_CHALLENGE }
+                    if (challenge) failRead.set(true)
+                    pair.sideA.write(bytes)
+                }
+
+                override fun close() {
+                    pair.sideA.close()
+                }
+            }
+        val phone = Iap2LinkChannel(stream, name = "phone")
+        val accessory = Iap2LinkChannel(pair.sideB, name = "accessory")
+        val mock = MockAccessory(accessory, shape = MockAccessory.Shape.TEST_BENCH)
+        val worker =
+            Thread({ runCatching { mock.run() } }, "mock-accessory").apply {
+                isDaemon = true
+                start()
+            }
+        try {
+            val error =
+                runCatching {
+                    Iap2SenderSession(
+                        phone,
+                        log = { logs += it },
+                        bluetoothMac = "02:00:00:00:00:01",
+                        receiverBinding = binding,
+                    ).run(timeoutMillis = 5_000)
+                }.exceptionOrNull()
+            assertTrue("本机读异常应终止会话", error is IOException)
+        } finally {
+            phone.close()
+            accessory.close()
+            worker.join(2_000)
+            pump.join(2_000)
+        }
+        assertTrue(logs.any { it.contains("按链路故障处理") })
+        assertFalse(logs.any { it.contains("推翻该记忆") || it.contains("记为被拒") })
+        val after = MfiLengthMemory.load(null, key)
+        assertEquals("本机读异常不能清掉成功记忆", 32, after.succeeded)
+        assertTrue(after.rejected.isEmpty())
+        assertTrue(after.disconnectStrikes.isEmpty())
+    }
+
+    @Test(timeout = 10_000)
+    fun mfiChallengeNotWrittenBeforePeerEofKeepsSucceededMemory() {
+        val binding = "test-mfi-not-written"
+        val key = seedMfiSucceeded(binding)
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val pair = InMemoryStreamPair()
+        val phoneRef = AtomicReference<Iap2LinkChannel?>()
+        val stream =
+            object : DuplexStream by pair.sideA {
+                override fun write(bytes: ByteArray) {
+                    if (Iap2Csm.Parser().offer(bytes).any { it.messageId == Iap2MessageIds.MFI_REQUEST_CHALLENGE }) {
+                        pair.sideA.close()
+                        val deadline = System.nanoTime() + 2_000_000_000L
+                        while (phoneRef.get()?.isAlive == true && System.nanoTime() < deadline) {
+                            Thread.sleep(1)
+                        }
+                        throw IOException("challenge write aborted after peer eof")
+                    }
+                    pair.sideA.write(bytes)
+                }
+            }
+        val phone = Iap2LinkChannel(stream, name = "phone")
+        phoneRef.set(phone)
+        val accessory = Iap2LinkChannel(pair.sideB, name = "accessory")
+        val mock = MockAccessory(accessory, shape = MockAccessory.Shape.TEST_BENCH)
+        val worker =
+            Thread({ runCatching { mock.run() } }, "mock-accessory").apply {
+                isDaemon = true
+                start()
+            }
+        try {
+            val error =
+                runCatching {
+                    Iap2SenderSession(
+                        phone,
+                        log = { logs += it },
+                        bluetoothMac = "02:00:00:00:00:01",
+                        receiverBinding = binding,
+                    ).run(timeoutMillis = 5_000)
+                }.exceptionOrNull()
+            assertTrue("写失败应终止会话", error is IOException)
+        } finally {
+            phone.close()
+            accessory.close()
+            worker.join(2_000)
+            pair.sideB.close()
+        }
+        assertTrue(logs.any { it.contains("按链路故障处理") })
+        assertFalse(logs.any { it.contains("推翻该记忆") || it.contains("记为被拒") })
+        val after = MfiLengthMemory.load(null, key)
+        assertEquals("挑战未写出不能清掉成功记忆", 32, after.succeeded)
+        assertTrue(after.rejected.isEmpty())
+        assertTrue(after.disconnectStrikes.isEmpty())
+    }
+
+    @Test
+    fun fragmentedMfiResponseQueuedBeforeCloseIsDrained() {
+        val response =
+            Iap2Csm.encode(
+                Iap2MessageIds.MFI_RESPONSE,
+                Iap2Csm.param(0, ByteArray(70) { (it * 7).toByte() }),
+            )
+        val cut = response.size / 2
+        val chunks = ArrayDeque(listOf(response.copyOfRange(0, cut), response.copyOfRange(cut, response.size)))
+        val queued = ArrayDeque<Iap2Csm.Frame>()
+        val frame =
+            drainClosedChannelFrames(
+                { if (chunks.isEmpty()) null else chunks.removeFirst() },
+                Iap2Csm.Parser(),
+                queued,
+            )
+        assertEquals(Iap2MessageIds.MFI_RESPONSE, frame?.messageId)
+        assertEquals(74, frame?.body?.size)
+        assertTrue(queued.isEmpty())
+
+        val partial = ArrayDeque(listOf(response.copyOfRange(0, cut)))
+        assertNull(
+            drainClosedChannelFrames(
+                { if (partial.isEmpty()) null else partial.removeFirst() },
+                Iap2Csm.Parser(),
+                ArrayDeque(),
+            ),
+        )
     }
 
     @Test(timeout = 5_000)
@@ -1133,6 +1405,7 @@ class Iap2SenderSessionTest {
         private val airPlayPort: Int = 49152,
         private val manufacturer: String = if (shape == Shape.CHERY) "CHERY" else "Mock Manufacturer",
         private val rejectChallenge: Boolean = false,
+        private val acceptedChallengeSizes: Set<Int>? = null,
         private val closeAt: CloseAt? = null,
         private val availabilityQueuedAndAcked: CountDownLatch? = null,
     ) {
@@ -1198,12 +1471,15 @@ class Iap2SenderSessionTest {
             expect(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
             send(Iap2MessageIds.MFI_CERTIFICATE, Iap2Csm.param(0, ByteArray(64) { it.toByte() }))
             val challenge = expectFrame(Iap2MessageIds.MFI_REQUEST_CHALLENGE)
-            mfiChallengeSizes +=
+            val challengeSize =
                 Iap2Csm
                     .parseParams(challenge.body)
                     .single { it.id == 0 }
                     .value.size
-            if (closeAt == CloseAt.MFI_CHALLENGE) {
+            mfiChallengeSizes += challengeSize
+            if (closeAt == CloseAt.MFI_CHALLENGE ||
+                (acceptedChallengeSizes != null && challengeSize !in acceptedChallengeSizes)
+            ) {
                 channel.close()
                 return
             }

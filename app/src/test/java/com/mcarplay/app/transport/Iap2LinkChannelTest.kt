@@ -122,6 +122,52 @@ class Iap2LinkChannelTest {
             assertTrue(channel.awaitTerminated(2_000))
             assertFalse("本机写失败不算对端断链", channel.closedByPeer)
         }
+
+        val readFailure =
+            object : ClosedStream() {
+                override fun read(buffer: ByteArray): Int = throw IOException("local read failed")
+            }
+        Iap2LinkChannel(readFailure, name = "read-failure").use { channel ->
+            assertTrue(channel.awaitTerminated(2_000))
+            assertFalse("本机读异常不算对端断链", channel.closedByPeer)
+        }
+
+        val rfcommEof =
+            object : ClosedStream() {
+                override fun read(buffer: ByteArray): Int = throw IOException("bt socket closed, read return: -1")
+            }
+        Iap2LinkChannel(rfcommEof, name = "rfcomm-eof").use { channel ->
+            assertTrue(channel.awaitTerminated(2_000))
+            assertTrue("Android RFCOMM EOF 异常算对端断链", channel.closedByPeer)
+        }
+
+        val peerReset =
+            object : ClosedStream() {
+                override fun read(buffer: ByteArray): Int = throw IOException("Connection reset by peer")
+            }
+        Iap2LinkChannel(peerReset, name = "peer-reset").use { channel ->
+            assertTrue(channel.awaitTerminated(2_000))
+            assertTrue("对端 reset 算对端断链", channel.closedByPeer)
+        }
+
+        val localCancelRfcomm =
+            object : DuplexStream {
+                private val closed = CountDownLatch(1)
+
+                override fun read(buffer: ByteArray): Int {
+                    closed.await()
+                    throw IOException("bt socket closed, read return: -1")
+                }
+
+                override fun write(bytes: ByteArray) = Unit
+
+                override fun close() = closed.countDown()
+            }
+        Iap2LinkChannel(localCancelRfcomm, name = "local-cancel-rfcomm").use { channel ->
+            channel.close()
+            assertTrue(channel.awaitTerminated(2_000))
+            assertFalse("本机取消触发的 RFCOMM EOF 异常不算对端断链", channel.closedByPeer)
+        }
     }
 
     private open class ClosedStream : DuplexStream {

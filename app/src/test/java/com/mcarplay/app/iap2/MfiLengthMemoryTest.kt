@@ -82,6 +82,86 @@ class MfiLengthMemoryTest {
     }
 
     @Test
+    fun singleDisconnectKeepsVerifiedSuccessAndSecondDemotes() {
+        val id = "test-mfi-memory-hard-reject-strikes"
+        MfiLengthMemory.recordSuccess(null, id, 32)
+        assertFalse("首次断链只记一次，不确认降级", MfiLengthMemory.recordHardRejected(null, id, 32))
+        val once = MfiLengthMemory.load(null, id)
+        assertEquals(32, once.succeeded)
+        assertTrue(once.rejected.isEmpty())
+        assertEquals(1, once.disconnectStrikes[32])
+        assertEquals(32, once.lastDisconnect)
+
+        assertTrue("连续第二次断链才确认降级", MfiLengthMemory.recordHardRejected(null, id, 32))
+        val twice = MfiLengthMemory.load(null, id)
+        assertEquals(null, twice.succeeded)
+        assertTrue(32 in twice.rejected)
+        assertEquals(2, twice.disconnectStrikes[32])
+
+        assertTrue("非曾成功档位单次断链即确认", MfiLengthMemory.recordHardRejected(null, id, 20))
+        val third = MfiLengthMemory.load(null, id)
+        assertTrue(20 in third.rejected)
+        assertEquals(20, third.lastDisconnect)
+
+        MfiLengthMemory.recordSuccess(null, id, 32)
+        val healed = MfiLengthMemory.load(null, id)
+        assertEquals(32, healed.succeeded)
+        assertTrue("成功后清除断链计数与上次断链", healed.disconnectStrikes.isEmpty() && healed.lastDisconnect == null)
+    }
+
+    @Test
+    fun nonDisconnectOutcomesResetConsecutiveDisconnectStrikes() {
+        val silentId = "test-mfi-memory-reset-silent"
+        MfiLengthMemory.recordSuccess(null, silentId, 32)
+        assertFalse(MfiLengthMemory.recordHardRejected(null, silentId, 32))
+        MfiLengthMemory.recordSilent(null, silentId, 32)
+        assertTrue(MfiLengthMemory.load(null, silentId).disconnectStrikes.isEmpty())
+        assertFalse("静默应重置连续断链计数", MfiLengthMemory.recordHardRejected(null, silentId, 32))
+        val afterSilentFirst = MfiLengthMemory.load(null, silentId)
+        assertEquals(32, afterSilentFirst.succeeded)
+        assertTrue(afterSilentFirst.rejected.isEmpty())
+        assertTrue("重置后仍需重新连续两次断链", MfiLengthMemory.recordHardRejected(null, silentId, 32))
+
+        val rejectedId = "test-mfi-memory-reset-rejected"
+        MfiLengthMemory.recordSuccess(null, rejectedId, 32)
+        assertFalse(MfiLengthMemory.recordHardRejected(null, rejectedId, 32))
+        MfiLengthMemory.recordRejected(null, rejectedId, 32)
+        assertTrue(MfiLengthMemory.load(null, rejectedId).disconnectStrikes.isEmpty())
+        assertFalse("明确拒绝应重置连续断链计数", MfiLengthMemory.recordHardRejected(null, rejectedId, 32))
+        val afterRejectedFirst = MfiLengthMemory.load(null, rejectedId)
+        assertEquals(32, afterRejectedFirst.succeeded)
+        assertTrue(afterRejectedFirst.rejected.isEmpty())
+        assertTrue("重置后仍需重新连续两次断链", MfiLengthMemory.recordHardRejected(null, rejectedId, 32))
+    }
+
+    @Test
+    fun rotationAfterDisconnectTriesNextBaselineLength() {
+        val afterConfirmed =
+            MfiLengthMemory.Entry(
+                rejected = setOf(32),
+                disconnectStrikes = mapOf(32 to 2),
+                lastDisconnect = 32,
+            )
+        assertEquals(listOf(20, 16, 32), MfiLengthMemory.orderAttempts(baselineTestBench, afterConfirmed))
+
+        val after20 =
+            MfiLengthMemory.Entry(
+                rejected = setOf(32, 20),
+                disconnectStrikes = mapOf(32 to 2, 20 to 1),
+                lastDisconnect = 20,
+            )
+        assertEquals(listOf(16, 32, 20), MfiLengthMemory.orderAttempts(baselineTestBench, after20))
+
+        val allRejected =
+            MfiLengthMemory.Entry(
+                rejected = setOf(32, 20, 16),
+                disconnectStrikes = mapOf(32 to 2, 20 to 1, 16 to 1),
+                lastDisconnect = 16,
+            )
+        assertEquals(listOf(32, 20, 16), MfiLengthMemory.orderAttempts(baselineTestBench, allRejected))
+    }
+
+    @Test
     fun describeShowsWhatWasRemembered() {
         assertEquals("无", MfiLengthMemory.describe(MfiLengthMemory.Entry()))
         val text =

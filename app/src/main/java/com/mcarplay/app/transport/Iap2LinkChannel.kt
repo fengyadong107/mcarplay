@@ -2,6 +2,7 @@ package com.mcarplay.app.transport
 
 import com.mcarplay.app.iap2.Iap2LinkEngine
 import java.io.Closeable
+import java.io.EOFException
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -35,7 +36,7 @@ class Iap2LinkChannel(
     internal var readClosedBeforeReadyMs: Long? = null
         private set
 
-    /** 读端收到对端 EOF 或读失败导致终结时置位；本机 close()、写失败、引擎判死不算。 */
+    /** 读端收到对端 EOF（read 返回 -1 或 Android RFCOMM EOF 异常）时置位；本机取消、普通读异常、写失败、引擎判死不算。 */
     @Volatile
     internal var closedByPeer: Boolean = false
         private set
@@ -126,6 +127,25 @@ class Iap2LinkChannel(
         return accepted
     }
 
+    /**
+     * 排入控制载荷并确认它实际写到底层流。窗口满/链路先断/写失败都返回 false；
+     * 用于「对端断链」这类强证据前确认挑战确实发出。
+     */
+    internal fun sendControlWritten(
+        bytes: ByteArray,
+        awaitAck: Boolean = true,
+    ): Boolean {
+        synchronized(writeLock) {
+            val ready =
+                synchronized(lock) {
+                    if (terminated) return false
+                    if (!engine.sendControl(bytes, nowMillis(), awaitAck)) return false
+                    !engine.hasPendingControlSends()
+                }
+            return ready && drainOutputLocked()
+        }
+    }
+
     /** 取下一个控制载荷；超时或链路结束返回 null。 */
     fun recvControl(timeoutMillis: Long): ByteArray? {
         if (timeoutMillis == 0L && terminated && controls.isEmpty()) return null
@@ -155,7 +175,9 @@ class Iap2LinkChannel(
                     try {
                         stream.read(buffer)
                     } catch (error: IOException) {
-                        synchronized(lock) { finishLocked(error, readEnded = true, byPeer = true) }
+                        synchronized(lock) {
+                            finishLocked(error, readEnded = true, byPeer = isPeerReadEnd(error))
+                        }
                         return
                     }
                 if (count < 0) {
@@ -181,6 +203,13 @@ class Iap2LinkChannel(
      * 原始字节抓包（真车字节级对照的唯一手段）：每方向仅转储前
      * [RAW_DUMP_LIMIT] 字节，防止长期会话日志爆炸。
      */
+    private fun isPeerReadEnd(error: IOException): Boolean {
+        if (error is EOFException) return true
+        val message = error.message ?: return false
+        return Regex("(?i)bt socket closed,\\s*read return:\\s*-\\d+").containsMatchIn(message) ||
+            message.contains("connection reset", ignoreCase = true)
+    }
+
     private fun dumpInbound(bytes: ByteArray) {
         if (bytes.isEmpty() || rxDumpBudget <= 0) return
         val shown = minOf(bytes.size, rxDumpBudget)
@@ -248,22 +277,26 @@ class Iap2LinkChannel(
      * 不会交叉写，也不会乱序；锁序固定 writeLock → lock，反向不存在。
      */
     private fun drainOutput() {
-        synchronized(writeLock) {
-            val bytes =
-                synchronized(lock) {
-                    if (terminated) return
-                    engine.takeOutput()
-                }
-            if (bytes.isEmpty()) return
-            dumpOutbound(bytes)
-            try {
-                stream.write(bytes)
-            } catch (error: IOException) {
-                synchronized(lock) { finishLocked(error) }
-                return
+        synchronized(writeLock) { drainOutputLocked() }
+    }
+
+    /** 持 [writeLock] 调用：把引擎积压输出写出；返回是否实际写出至少一帧。 */
+    private fun drainOutputLocked(): Boolean {
+        val bytes =
+            synchronized(lock) {
+                if (terminated) return false
+                engine.takeOutput()
             }
-            synchronized(lock) { signalReadyLocked() }
+        if (bytes.isEmpty()) return false
+        dumpOutbound(bytes)
+        try {
+            stream.write(bytes)
+        } catch (error: IOException) {
+            synchronized(lock) { finishLocked(error) }
+            return false
         }
+        synchronized(lock) { signalReadyLocked() }
+        return true
     }
 
     private fun dumpOutbound(bytes: ByteArray) {

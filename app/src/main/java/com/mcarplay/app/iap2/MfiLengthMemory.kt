@@ -27,14 +27,23 @@ object MfiLengthMemory {
         val succeeded: Int? = null,
         val silent: Set<Int> = emptySet(),
         val rejected: Set<Int> = emptySet(),
+        /** 各长度连续对端断链次数：成功即清零，曾成功长度需连续两次才降级。 */
+        val disconnectStrikes: Map<Int, Int> = emptyMap(),
+        /** 最近一次因对端断链失败的挑战长度，用于跨会话轮换尝试顺序。 */
+        val lastDisconnect: Int? = null,
     ) {
-        val isEmpty: Boolean get() = succeeded == null && silent.isEmpty() && rejected.isEmpty()
+        val isEmpty: Boolean
+            get() = succeeded == null && silent.isEmpty() && rejected.isEmpty() && disconnectStrikes.isEmpty() && lastDisconnect == null
     }
+
+    private const val HARD_REJECT_STRIKES = 2
 
     private const val FILE = "mfi_length_memory"
     private const val KEY_OK = "ok_"
     private const val KEY_SILENT = "silent_"
     private const val KEY_REJECTED = "rejected_"
+    private const val KEY_STRIKES = "strikes_"
+    private const val KEY_LAST_DISCONNECT = "last_disconnect_"
 
     /** 车机身份 → 存储键。只用稳定字段，避免蓝牙名里的可变后缀影响命中。 */
     fun receiverKey(identityText: String): String =
@@ -60,6 +69,8 @@ object MfiLengthMemory {
             succeeded = ok,
             silent = readLengths(prefs.getString(KEY_SILENT + key, null)),
             rejected = readLengths(prefs.getString(KEY_REJECTED + key, null)),
+            disconnectStrikes = readStrikes(prefs.getString(KEY_STRIKES + key, null)),
+            lastDisconnect = prefs.getInt(KEY_LAST_DISCONNECT + key, 0).takeIf { it > 0 },
         )
     }
 
@@ -80,10 +91,15 @@ object MfiLengthMemory {
         length: Int,
     ) {
         update(context, identityText) { entry ->
+            val strikes = entry.disconnectStrikes - length
             if (entry.succeeded == length) {
-                entry
+                if (strikes == entry.disconnectStrikes) entry else entry.copy(disconnectStrikes = strikes)
             } else {
-                entry.copy(silent = entry.silent + length, rejected = entry.rejected - length)
+                entry.copy(
+                    silent = entry.silent + length,
+                    rejected = entry.rejected - length,
+                    disconnectStrikes = strikes,
+                )
             }
         }
     }
@@ -94,33 +110,50 @@ object MfiLengthMemory {
         length: Int,
     ) {
         update(context, identityText) { entry ->
+            val strikes = entry.disconnectStrikes - length
             if (entry.succeeded == length) {
-                entry
+                if (strikes == entry.disconnectStrikes) entry else entry.copy(disconnectStrikes = strikes)
             } else {
-                entry.copy(rejected = entry.rejected + length, silent = entry.silent - length)
+                entry.copy(
+                    rejected = entry.rejected + length,
+                    silent = entry.silent - length,
+                    disconnectStrikes = strikes,
+                )
             }
         }
     }
 
     /**
      * 硬拒绝：链路在该长度的挑战期间被对端直接断开（区别于 0xAA04 拒绝字/静默）。
-     * 这是强证据——即使长度等于已记「成功」也必须推翻：MFi 应答存在归属歧义
-     * （上一档超窗后才到的迟到应答会被记到当前档头上，2026-10-24 DiPlay 实测：
-     * 32B 迟到应答记成 20B 成功，之后每轮 20B 被断链、永久锁死）。
+     * 曾成功的长度单次断链可能只是偶发链路故障，需连续两次才推翻（避免一次偶发
+     * 断链永久降级验证过的长度）；其他长度一次断链即降级，但 [orderAttempts]
+     * 按 [Entry.lastDisconnect] 轮换下一个长度，避免重连永远卡在同一档。
+     * @return 本次是否已确认降级（清除成功记忆并记入被拒档位）。
      */
     fun recordHardRejected(
         context: Context?,
         identityText: String,
         length: Int,
-    ) {
+    ): Boolean {
+        var confirmed = false
         update(context, identityText) { entry ->
-            val succeeded = if (entry.succeeded == length) null else entry.succeeded
-            Entry(
-                succeeded = succeeded,
-                silent = (entry.silent - length),
-                rejected = entry.rejected + length,
-            )
+            val strikes = (entry.disconnectStrikes[length] ?: 0) + 1
+            val wasSucceeded = entry.succeeded == length
+            confirmed = !wasSucceeded || strikes >= HARD_REJECT_STRIKES
+            val nextStrikes = entry.disconnectStrikes + (length to strikes)
+            if (!confirmed) {
+                entry.copy(disconnectStrikes = nextStrikes, lastDisconnect = length)
+            } else {
+                Entry(
+                    succeeded = if (wasSucceeded) null else entry.succeeded,
+                    silent = entry.silent - length,
+                    rejected = entry.rejected + length,
+                    disconnectStrikes = nextStrikes,
+                    lastDisconnect = length,
+                )
+            }
         }
+        return confirmed
     }
 
     /**
@@ -154,6 +187,15 @@ object MfiLengthMemory {
                 entry.succeeded?.let { add("成功=${it}B") }
                 if (entry.silent.isNotEmpty()) add("静默=${entry.silent.sorted().joinToString("/")}B")
                 if (entry.rejected.isNotEmpty()) add("被拒=${entry.rejected.sorted().joinToString("/")}B")
+                if (entry.disconnectStrikes.isNotEmpty()) {
+                    add(
+                        "断链失败=" +
+                            entry.disconnectStrikes
+                                .toSortedMap()
+                                .entries
+                                .joinToString("/") { "${it.key}B×${it.value}" },
+                    )
+                }
             }.joinToString("，")
         }
 
@@ -171,7 +213,9 @@ object MfiLengthMemory {
         // 「成功但又被硬拒绝」= 记忆矛盾（迟到应答误记），不能继续享受第一名——
         // 降级为普通档参与排序（排在被拒档之前）
         val succeeded = entry.succeeded?.takeIf { it !in entry.rejected }
-        val rest = baseline.filter { it != succeeded }
+        // 没有可用成功记忆时，从上次断链长度的下一档开始轮换，避免重连永远卡在第一档。
+        val orderedBaseline = if (succeeded == null) rotateAfter(baseline, entry.lastDisconnect) else baseline
+        val rest = orderedBaseline.filter { it != succeeded }
         // 只有「还存在没被判死的档位」时才把 rejected 排到最后；
         // 全部 rejected 说明与记忆矛盾（换固件/换车同一身份），照常全试。
         val allRejected = rest.isNotEmpty() && rest.all { it in entry.rejected }
@@ -184,6 +228,15 @@ object MfiLengthMemory {
     }
 
     // ---- 内部 ----
+
+    private fun rotateAfter(
+        baseline: List<Int>,
+        last: Int?,
+    ): List<Int> {
+        val index = baseline.indexOf(last)
+        if (index < 0) return baseline
+        return baseline.drop(index + 1) + baseline.take(index + 1)
+    }
 
     private val memory = HashMap<String, Entry>()
 
@@ -206,6 +259,18 @@ object MfiLengthMemory {
                     if (next.succeeded != null) putInt(KEY_OK + key, next.succeeded) else remove(KEY_OK + key)
                     putString(KEY_SILENT + key, next.silent.sorted().joinToString(","))
                     putString(KEY_REJECTED + key, next.rejected.sorted().joinToString(","))
+                    putString(
+                        KEY_STRIKES + key,
+                        next.disconnectStrikes
+                            .toSortedMap()
+                            .entries
+                            .joinToString(",") { "${it.key}:${it.value}" },
+                    )
+                    if (next.lastDisconnect != null) {
+                        putInt(KEY_LAST_DISCONNECT + key, next.lastDisconnect)
+                    } else {
+                        remove(KEY_LAST_DISCONNECT + key)
+                    }
                 }.apply()
         }
     }
@@ -216,5 +281,16 @@ object MfiLengthMemory {
             ?.mapNotNull { it.trim().toIntOrNull() }
             ?.filter { it > 0 }
             ?.toSet()
+            .orEmpty()
+
+    private fun readStrikes(raw: String?): Map<Int, Int> =
+        raw
+            ?.split(',')
+            ?.mapNotNull { item ->
+                val pair = item.trim().split(':')
+                val length = pair.getOrNull(0)?.toIntOrNull() ?: return@mapNotNull null
+                val count = pair.getOrNull(1)?.toIntOrNull() ?: return@mapNotNull null
+                if (length > 0 && count > 0) length to count else null
+            }?.toMap()
             .orEmpty()
 }
