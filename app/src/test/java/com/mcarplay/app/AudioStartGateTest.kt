@@ -65,4 +65,36 @@ class AudioStartGateTest {
         assertFalse(SessionController.mib3WatchdogTeardown(linkArmed = true, controlSessionDone = true, livedMillis = 9_000))
         assertFalse(SessionController.mib3WatchdogTeardown(linkArmed = false, controlSessionDone = false, livedMillis = 9_000))
     }
+
+    @Test
+    fun audioProfileTeardownAcceptedRequiresLiveSenderEnoughTime() {
+        assertTrue(SessionController.audioProfileTeardownAccepted(livedMillis = 20_000, abnormalStopReason = null))
+        assertFalse(SessionController.audioProfileTeardownAccepted(livedMillis = 4_000, abnormalStopReason = null))
+        assertFalse(
+            SessionController.audioProfileTeardownAccepted(
+                livedMillis = 25_000,
+                abnormalStopReason = "UDP 持续发送失败 3000ms - send failed",
+            ),
+        )
+    }
+
+    @Test
+    fun abnormalAudioSenderExitDoesNotTouchProfileMemory() {
+        assertEquals(
+            SessionController.AudioTeardownOutcome.LOCAL_FAILURE,
+            SessionController.audioProfileTeardownOutcome(25_000, "音频线程退出 - failed native encode"),
+        )
+        assertEquals(
+            SessionController.AudioTeardownOutcome.LOCAL_FAILURE,
+            SessionController.audioProfileTeardownOutcome(4_000, "UDP 持续发送失败 3000ms - send failed"),
+        )
+        assertEquals(
+            SessionController.AudioTeardownOutcome.WORKING,
+            SessionController.audioProfileTeardownOutcome(25_000, null),
+        )
+        assertEquals(
+            SessionController.AudioTeardownOutcome.REJECTED,
+            SessionController.audioProfileTeardownOutcome(4_000, null),
+        )
+    }
 }

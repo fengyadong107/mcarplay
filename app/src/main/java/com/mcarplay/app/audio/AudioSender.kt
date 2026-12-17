@@ -127,6 +127,14 @@ class AudioSender(
 
     @Volatile private var nonceCounter = 0L
 
+    @Volatile private var startedAtNanos = 0L
+
+    @Volatile private var stoppedAtNanos = 0L
+
+    /** 非正常退出原因（UDP 持续失败/采集或编码异常）；正常 stop 时为 null。 */
+    @Volatile internal var abnormalStopReason: String? = null
+        private set
+
     /** 音频包发送失败的宽限判定（只在推流线程访问）。 */
     private val sendGate = UdpSendGate()
 
@@ -160,6 +168,18 @@ class AudioSender(
             Phase.CAPTURE, Phase.EXTERNAL -> true
             else -> false
         }
+
+    /** 发送器实际存活时长（ms）；从未启动返回 -1。 */
+    internal fun livedMillis(): Long {
+        val start = startedAtNanos
+        if (start == 0L) return -1L
+        val end = stoppedAtNanos.takeIf { it != 0L } ?: System.nanoTime()
+        return ((end - start) / 1_000_000L).coerceAtLeast(0L)
+    }
+
+    private fun markAbnormalStop(reason: String) {
+        if (abnormalStopReason == null) abnormalStopReason = reason
+    }
 
     /** 静音前的手机媒体音量 index（-1 = 未静音）。 */
     private var mutedOriginalVolume = -1
@@ -283,13 +303,17 @@ class AudioSender(
             synchronized(lifecycle) {
                 if (phase == Phase.STOPPED) return false
                 thread = worker
+                startedAtNanos = System.nanoTime()
                 phase = target
                 try {
                     syncThread?.start()
                     worker.start()
                     handedOff = true
                 } finally {
-                    if (!handedOff) phase = Phase.STOPPED
+                    if (!handedOff) {
+                        startedAtNanos = 0L
+                        phase = Phase.STOPPED
+                    }
                 }
             }
             if (external) {
@@ -354,8 +378,11 @@ class AudioSender(
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-        } catch (error: Exception) {
-            if (isRunning) log("AUDIO: 音频线程退出 - ${error.message}")
+        } catch (error: Throwable) {
+            if (isRunning) {
+                markAbnormalStop("音频线程退出 - ${error.message}")
+                log("AUDIO: 音频线程退出 - ${error.message}")
+            }
         } finally {
             try {
                 stop()
@@ -387,6 +414,7 @@ class AudioSender(
     }
 
     private fun closeTransport() {
+        if (startedAtNanos != 0L && stoppedAtNanos == 0L) stoppedAtNanos = System.nanoTime()
         record?.let { recorder ->
             synchronized(recorder) {
                 if (record === recorder) runCatching { recorder.stop() }
@@ -541,6 +569,11 @@ class AudioSender(
         val dropsBefore = encoder.inputDrops
         val start = System.nanoTime()
         val payloads = encoder.encode(pcm, pcm.size)
+        val encodeFailure = encoder.failureReason
+        if (encodeFailure != null) {
+            if (isRunning) markAbnormalStop("AAC 编码异常 - $encodeFailure")
+            return FrameResult.STOPPED
+        }
         val encodedAt = System.nanoTime()
         stats.maxEncodeNs = maxOf(stats.maxEncodeNs, encodedAt - start)
         val accepted = encoder.inputDrops == dropsBefore
@@ -680,6 +713,7 @@ class AudioSender(
                         recorder.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
                     } catch (error: Exception) {
                         log("AUDIO: 采集读取异常 - ${error.message}")
+                        if (isRunning) markAbnormalStop("采集读取异常 - ${error.message}")
                         break
                     }
                 if (read < 0) {
@@ -687,7 +721,10 @@ class AudioSender(
                     if (readFailures == 1 || readFailures % 100 == 0) {
                         log("AUDIO: 采集错误码 $read（连续 $readFailures 次）")
                     }
-                    if (readFailures > 500) break
+                    if (readFailures > 500) {
+                        if (isRunning) markAbnormalStop("采集错误码 $read 连续 $readFailures 次")
+                        break
+                    }
                     Thread.sleep(READ_TIMEOUT_QUIET_MILLIS)
                     continue
                 }
@@ -719,7 +756,13 @@ class AudioSender(
                 val payloads: List<ByteArray> =
                     if (codec == AudioCodec.AAC_LC) {
                         if (encoder == null) break
-                        encoder.encode(pcm, frameBytes)
+                        val encoded = encoder.encode(pcm, frameBytes)
+                        val encodeFailure = encoder.failureReason
+                        if (encodeFailure != null) {
+                            if (isRunning) markAbnormalStop("AAC 编码异常 - $encodeFailure")
+                            break
+                        }
+                        encoded
                     } else {
                         listOf(pcm)
                     }
@@ -752,6 +795,7 @@ class AudioSender(
             }
         } catch (error: Throwable) {
             // 后台线程未捕获异常会杀死整个进程——音频异常绝不允许冒泡
+            if (isRunning) markAbnormalStop("采集线程异常退出 - ${error.message}")
             log("AUDIO: 采集线程异常退出 - ${error.message}")
         }
     }
@@ -785,6 +829,7 @@ class AudioSender(
             if (wasMarker) markerPending = true
             val keepGoing = sendGate.onFailure()
             if (!keepGoing) {
+                if (isRunning) markAbnormalStop("UDP 持续发送失败 ${sendGate.failingMillis()}ms - ${error.message}")
                 log("AUDIO: UDP 持续发送失败 ${sendGate.failingMillis()}ms（丢 ${sendGate.dropped} 包）- ${error.message}")
             } else if (sendGate.dropped == 2) {
                 // 同同步包：只在连续第二次失败时打一次，避免交替成功/失败把日志刷爆。

@@ -2822,6 +2822,23 @@ object SessionController {
         livedMillis: Long,
     ): Boolean = linkArmed && !controlSessionDone && livedMillis < AUDIO_PROFILE_PROBE_MS
 
+    internal enum class AudioTeardownOutcome { LOCAL_FAILURE, WORKING, REJECTED }
+
+    internal fun audioProfileTeardownOutcome(
+        livedMillis: Long,
+        abnormalStopReason: String?,
+    ): AudioTeardownOutcome =
+        when {
+            abnormalStopReason != null -> AudioTeardownOutcome.LOCAL_FAILURE
+            livedMillis >= AUDIO_PROFILE_PROBE_MS -> AudioTeardownOutcome.WORKING
+            else -> AudioTeardownOutcome.REJECTED
+        }
+
+    internal fun audioProfileTeardownAccepted(
+        livedMillis: Long,
+        abnormalStopReason: String?,
+    ): Boolean = audioProfileTeardownOutcome(livedMillis, abnormalStopReason) == AudioTeardownOutcome.WORKING
+
     /**
      * 会话结束时的**音频拆链归因**（2026-10-19 Honda HFT / Alpine 实测新增）。
      *
@@ -2838,7 +2855,24 @@ object SessionController {
         val profile = activeAudioProfile ?: return
         val startedAt = activeAudioStartedAt
         val identity = activeAudioReceiverKey
-        val lived = if (startedAt > 0) android.os.SystemClock.uptimeMillis() - startedAt else -1L
+        val sender = audioSender
+        val stopReason = sender?.abnormalStopReason
+        // 发送器可能早于视频结束异常退出，按实际存活时长归因，不用到视频结束的总时长
+        val lived =
+            sender?.livedMillis()?.takeIf { it >= 0L }
+                ?: if (startedAt > 0) android.os.SystemClock.uptimeMillis() - startedAt else -1L
+        val outcome = audioProfileTeardownOutcome(lived, stopReason)
+        if (outcome == AudioTeardownOutcome.LOCAL_FAILURE) {
+            activeAudioProfile = null
+            activeAudioStartedAt = 0L
+            if (lived >= 0L && identity.isNotBlank()) {
+                appendLog(
+                    "AUDIO: 档位 ${profile.label} 音频发送器异常退出（$stopReason，存活 ${lived / 1000}s）" +
+                        "——本机音频通路异常，保留原有兼容性记忆",
+                )
+            }
+            return
+        }
         // 链路看门狗守卫（2026-10-23 车主 0.1.17 日志定谳）：MIB3 布防了但控制会话
         // 没完成就被拆 = 车机 ~10s 链路看门狗（RECORD 后 10.18s，与 0.1.9 的 10.17s
         // 同款），与音频档位无关。不守卫的话 t102/media 档被误记「不兼容」，下一轮
@@ -2856,9 +2890,9 @@ object SessionController {
         // 本轮记忆很快失效：下次连接重新按最新记忆选档
         activeAudioProfile = null
         activeAudioStartedAt = 0L
-        if (startedAt == 0L || identity.isBlank()) return
+        if (lived < 0L || identity.isBlank()) return
         val ctx = appContext?.applicationContext
-        if (lived >= AUDIO_PROFILE_PROBE_MS) {
+        if (outcome == AudioTeardownOutcome.WORKING) {
             AudioProfileMemory.recordWorking(ctx, identity, profile.key)
             appendLog("AUDIO: 档位 ${profile.label} 存活 ${lived / 1000}s——记为本车机可用档位")
             return
@@ -2866,6 +2900,13 @@ object SessionController {
         val allKeys = audioCandidateKeys(identity)
         AudioProfileMemory.recordRejected(ctx, identity, profile.key, allKeys)
         val after = AudioProfileMemory.load(ctx, identity)
+        if (after.working == profile.key) {
+            appendLog(
+                "AUDIO: ⚠ 档位 ${profile.label} 起流 ${lived / 1000}s 后整条会话被车机拆掉" +
+                    "——历史已验证可用，保留原档位记忆",
+            )
+            return
+        }
         appendLog(
             "AUDIO: ⚠ 档位 ${profile.label} 起流 ${lived / 1000}s 后整条会话被车机拆掉——" +
                 "判定为本车机不兼容档位（已记入名单）。" +

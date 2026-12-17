@@ -8,6 +8,10 @@ import java.nio.ByteBuffer
 internal interface AacEncoder {
     val inputDrops: Long
 
+    /** 编码器内部吞掉的异常原因；null 表示本帧没有内部失败。 */
+    val failureReason: String?
+        get() = null
+
     fun start(): Boolean
 
     fun encode(
@@ -241,11 +245,18 @@ class AacLcEncoder(
     override var inputDrops = 0L
         private set
 
+    @Volatile
+    private var encodeFailure: String? = null
+
+    override val failureReason: String?
+        get() = encodeFailure
+
     var started: Boolean = false
         private set
 
     override fun start(): Boolean {
         if (started) return true
+        encodeFailure = null
         // configure/start 抛异常时 created 还没赋给 codec，close() 拿不到它——必须在这里释放，
         // 否则重连反复失败会累积编码器实例（同 decodePeak() 的释放写法）。
         var created: MediaCodec? = null
@@ -311,6 +322,7 @@ class AacLcEncoder(
             }
             drain(encoder, output)
         } catch (error: Exception) {
+            if (encodeFailure == null) encodeFailure = error.message ?: error.javaClass.simpleName
             log("AUDIO: AAC 编码异常 - ${error.message}")
         } finally {
             if (!accepted && ++inputDrops == 1L) log("AUDIO: AAC 输入帧未入队，后续按窗口汇总丢帧数")

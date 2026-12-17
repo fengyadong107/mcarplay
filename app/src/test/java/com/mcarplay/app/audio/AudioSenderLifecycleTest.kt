@@ -24,6 +24,7 @@ class AudioSenderLifecycleTest {
 
     private class FakeEncoder(
         val onStart: () -> Boolean = { true },
+        override val failureReason: String? = null,
         val onEncode: () -> List<ByteArray> = { emptyList() },
     ) : AacEncoder {
         override val inputDrops = 0L
@@ -163,6 +164,44 @@ class AudioSenderLifecycleTest {
             sender.stop()
         }
         assertEquals(1, encoder.stops.get())
+    }
+
+    @Test
+    fun abnormalExitRecordsLivedTimeAndReason() {
+        val sender = sender()
+        val bridge = CarLifeAudioBridge(sender, 48000) {}
+        val encoder = FakeEncoder { error("failed native encode") }
+        try {
+            assertTrue(sender.startStream(null) { encoder })
+            assertTrue(bridge.start())
+            sender.submitExternalPcm(pcm)
+            assertTrue(encoder.stopped.await(2, TimeUnit.SECONDS))
+            assertFalse(sender.isRunning)
+            assertTrue("应记录实际存活时长", sender.livedMillis() >= 0)
+            assertEquals("音频线程退出 - failed native encode", sender.abnormalStopReason)
+        } finally {
+            bridge.stop()
+            sender.stop()
+        }
+    }
+
+    @Test
+    fun encoderReportedFailureMarksAbnormalAndStopsWorker() {
+        val sender = sender()
+        val bridge = CarLifeAudioBridge(sender, 48000) {}
+        val encoder = FakeEncoder(failureReason = "failed native encode") { emptyList() }
+        try {
+            assertTrue(sender.startStream(null) { encoder })
+            assertTrue(bridge.start())
+            sender.submitExternalPcm(pcm)
+            assertTrue(encoder.stopped.await(2, TimeUnit.SECONDS))
+            assertFalse(sender.isRunning)
+            assertTrue(sender.livedMillis() >= 0)
+            assertEquals("AAC 编码异常 - failed native encode", sender.abnormalStopReason)
+        } finally {
+            bridge.stop()
+            sender.stop()
+        }
     }
 
     @Test
