@@ -56,4 +56,13 @@ class AudioStartGateTest {
         gate.release()
         assertTrue("the gate must be reusable", gate.tryAcquire())
     }
+
+    @Test
+    fun mib3WatchdogOnlySuppressesTeardownBeforeAudioProbeWindow() {
+        assertTrue(SessionController.mib3WatchdogTeardown(linkArmed = true, controlSessionDone = false, livedMillis = 9_000))
+        assertTrue(SessionController.mib3WatchdogTeardown(linkArmed = true, controlSessionDone = false, livedMillis = -1))
+        assertFalse(SessionController.mib3WatchdogTeardown(linkArmed = true, controlSessionDone = false, livedMillis = 20_000))
+        assertFalse(SessionController.mib3WatchdogTeardown(linkArmed = true, controlSessionDone = true, livedMillis = 9_000))
+        assertFalse(SessionController.mib3WatchdogTeardown(linkArmed = false, controlSessionDone = false, livedMillis = 9_000))
+    }
 }

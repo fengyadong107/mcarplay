@@ -2816,6 +2816,12 @@ object SessionController {
         }
     }
 
+    internal fun mib3WatchdogTeardown(
+        linkArmed: Boolean,
+        controlSessionDone: Boolean,
+        livedMillis: Long,
+    ): Boolean = linkArmed && !controlSessionDone && livedMillis < AUDIO_PROFILE_PROBE_MS
+
     /**
      * 会话结束时的**音频拆链归因**（2026-10-19 Honda HFT / Alpine 实测新增）。
      *
@@ -2832,20 +2838,21 @@ object SessionController {
         val profile = activeAudioProfile ?: return
         val startedAt = activeAudioStartedAt
         val identity = activeAudioReceiverKey
+        val lived = if (startedAt > 0) android.os.SystemClock.uptimeMillis() - startedAt else -1L
         // 链路看门狗守卫（2026-10-23 车主 0.1.17 日志定谳）：MIB3 布防了但控制会话
         // 没完成就被拆 = 车机 ~10s 链路看门狗（RECORD 后 10.18s，与 0.1.9 的 10.17s
         // 同款），与音频档位无关。不守卫的话 t102/media 档被误记「不兼容」，下一轮
         // 自动换到 compatibility 档——那条通路车机根本不接（AGENTS 音频三条硬约束），
-        // 从此永远没声。
+        // 从此永远没声。跑满探测窗后仍未完成控制协商（如奇瑞 EVENT_LINK 虚拟链路
+        // 早死）不是看门狗形态，照常记档位。
         currentClient?.let { client ->
-            if (client.mib3LinkArmed && !client.mib3ControlSessionDone) {
+            if (mib3WatchdogTeardown(client.mib3LinkArmed, client.mib3ControlSessionDone, lived)) {
                 appendLog("AUDIO: 会话在链路协商完成前被车机拆掉（~10s 看门狗形态）——不记音频档位")
                 activeAudioProfile = null
                 activeAudioStartedAt = 0L
                 return
             }
         }
-        val lived = if (startedAt > 0) android.os.SystemClock.uptimeMillis() - startedAt else -1L
         // 本轮记忆很快失效：下次连接重新按最新记忆选档
         activeAudioProfile = null
         activeAudioStartedAt = 0L
