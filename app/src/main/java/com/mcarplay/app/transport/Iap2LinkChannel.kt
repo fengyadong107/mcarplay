@@ -35,6 +35,11 @@ class Iap2LinkChannel(
     internal var readClosedBeforeReadyMs: Long? = null
         private set
 
+    /** 读端收到对端 EOF 或读失败导致终结时置位；本机 close()、写失败、引擎判死不算。 */
+    @Volatile
+    internal var closedByPeer: Boolean = false
+        private set
+
     /** 对端最后一帧（含纯 ACK）的单调时钟毫秒；从未收到为 -1。 */
     @Volatile
     private var lastPeerFrameAtMillis = -1L
@@ -150,11 +155,11 @@ class Iap2LinkChannel(
                     try {
                         stream.read(buffer)
                     } catch (error: IOException) {
-                        synchronized(lock) { finishLocked(error, readEnded = true) }
+                        synchronized(lock) { finishLocked(error, readEnded = true, byPeer = true) }
                         return
                     }
                 if (count < 0) {
-                    synchronized(lock) { finishLocked(null, readEnded = true) }
+                    synchronized(lock) { finishLocked(null, readEnded = true, byPeer = true) }
                     return
                 }
                 if (count == 0) continue
@@ -282,8 +287,10 @@ class Iap2LinkChannel(
     private fun finishLocked(
         failure: IOException?,
         readEnded: Boolean = false,
+        byPeer: Boolean = false,
     ) {
         if (terminated) return
+        if (byPeer) closedByPeer = true
         if (readEnded && !readySignalled) readClosedBeforeReadyMs = nowMillis() - startedAt
         terminated = true
         controls.offer(POISON) // 哨兵：唤醒阻塞的接收方（LBQ 不接受 null）

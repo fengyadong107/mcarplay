@@ -1,5 +1,6 @@
 package com.mcarplay.app.iap2
 
+import com.mcarplay.app.compat.ReceiverFingerprint
 import com.mcarplay.app.compat.VehiclePreset
 import com.mcarplay.app.compat.VehiclePresetRuntime
 import com.mcarplay.app.diagnostics.ConnectionMilestone
@@ -196,7 +197,198 @@ class Iap2SenderSessionTest {
         }
     }
 
-    private enum class CloseAt { AVAILABILITY_WRITE, AFTER_AVAILABILITY_ACK, TRANSPORT_WRITE }
+    @Test(timeout = 10_000)
+    fun mfiChallengeDisconnectOverturnsMemoryOnlyForPreviouslySucceededLength() {
+        val binding = "test-mfi-hard-reject"
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+
+        fun runOnce(closeAt: CloseAt?): Pair<Iap2SenderSession.CarPlayEndpoint?, Throwable?> {
+            val pair = InMemoryStreamPair()
+            val phone = Iap2LinkChannel(pair.sideA, name = "phone")
+            val accessory = Iap2LinkChannel(pair.sideB, name = "accessory")
+            val mock = MockAccessory(accessory, shape = MockAccessory.Shape.TEST_BENCH, closeAt = closeAt)
+            val failure = AtomicReference<Throwable?>()
+            val worker =
+                Thread({ runCatching { mock.run() }.onFailure { failure.set(it) } }, "mock-accessory").apply {
+                    isDaemon = true
+                    start()
+                }
+            try {
+                val result =
+                    runCatching {
+                        Iap2SenderSession(
+                            phone,
+                            log = { logs += it },
+                            bluetoothMac = "02:00:00:00:00:01",
+                            receiverBinding = binding,
+                        ).run(timeoutMillis = 5_000)
+                    }
+                worker.join(2_000)
+                assertFalse("mock 配件端未结束", worker.isAlive)
+                failure.get()?.let { throw AssertionError("mock 配件端失败", it) }
+                assertEquals(listOf(32), mock.mfiChallengeSizes)
+                return result.getOrNull() to result.exceptionOrNull()
+            } finally {
+                phone.close()
+                accessory.close()
+                worker.join(2_000)
+            }
+        }
+
+        val (first, firstError) = runOnce(null)
+        assertNull(firstError)
+        val key = ReceiverFingerprint.handshake(binding, first!!.receiverSignals)!!
+        assertEquals(32, MfiLengthMemory.load(null, key).succeeded)
+
+        val (second, secondError) = runOnce(CloseAt.MFI_CHALLENGE)
+        assertNull(second)
+        assertTrue("链路断开应终止会话", secondError is IOException)
+        assertTrue(logs.any { it.contains("推翻该记忆") })
+        val after = MfiLengthMemory.load(null, key)
+        assertNull("曾成功档位断链后必须清掉成功记忆", after.succeeded)
+        assertTrue("并记为被拒档位", 32 in after.rejected)
+    }
+
+    @Test(timeout = 10_000)
+    fun localCancelDuringMfiChallengeKeepsSucceededMemory() {
+        val binding = "test-mfi-local-cancel"
+        val key = seedMfiSucceeded(binding)
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val pair = InMemoryStreamPair()
+        val phoneRef = AtomicReference<Iap2LinkChannel?>()
+        val stream =
+            object : DuplexStream by pair.sideA {
+                override fun write(bytes: ByteArray) {
+                    if (Iap2Csm.Parser().offer(bytes).any { it.messageId == Iap2MessageIds.MFI_REQUEST_CHALLENGE }) {
+                        phoneRef.get()!!.close()
+                        return
+                    }
+                    pair.sideA.write(bytes)
+                }
+            }
+        val phone = Iap2LinkChannel(stream, name = "phone")
+        phoneRef.set(phone)
+        val accessory = Iap2LinkChannel(pair.sideB, name = "accessory")
+        val mock = MockAccessory(accessory, shape = MockAccessory.Shape.TEST_BENCH)
+        val worker =
+            Thread({ runCatching { mock.run() } }, "mock-accessory").apply {
+                isDaemon = true
+                start()
+            }
+        try {
+            val error =
+                runCatching {
+                    Iap2SenderSession(
+                        phone,
+                        log = { logs += it },
+                        bluetoothMac = "02:00:00:00:00:01",
+                        receiverBinding = binding,
+                    ).run(timeoutMillis = 5_000)
+                }.exceptionOrNull()
+            assertTrue("用户取消应终止会话", error is IOException)
+        } finally {
+            phone.close()
+            accessory.close()
+            worker.join(2_000)
+        }
+        assertTrue(logs.any { it.contains("按链路故障处理") })
+        assertFalse(logs.any { it.contains("推翻该记忆") })
+        val after = MfiLengthMemory.load(null, key)
+        assertEquals("本机取消不能清掉成功记忆", 32, after.succeeded)
+        assertTrue("也不能记入被拒档位", after.rejected.isEmpty())
+    }
+
+    @Test(timeout = 10_000)
+    fun localWriteFailureDuringMfiChallengeKeepsSucceededMemory() {
+        val binding = "test-mfi-write-failure"
+        val key = seedMfiSucceeded(binding)
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val pair = InMemoryStreamPair()
+        val stream =
+            object : DuplexStream by pair.sideA {
+                override fun write(bytes: ByteArray) {
+                    if (Iap2Csm.Parser().offer(bytes).any { it.messageId == Iap2MessageIds.MFI_REQUEST_CHALLENGE }) {
+                        throw IOException("local write failed")
+                    }
+                    pair.sideA.write(bytes)
+                }
+            }
+        val phone = Iap2LinkChannel(stream, name = "phone")
+        val accessory = Iap2LinkChannel(pair.sideB, name = "accessory")
+        val mock = MockAccessory(accessory, shape = MockAccessory.Shape.TEST_BENCH)
+        val worker =
+            Thread({ runCatching { mock.run() } }, "mock-accessory").apply {
+                isDaemon = true
+                start()
+            }
+        try {
+            val error =
+                runCatching {
+                    Iap2SenderSession(
+                        phone,
+                        log = { logs += it },
+                        bluetoothMac = "02:00:00:00:00:01",
+                        receiverBinding = binding,
+                    ).run(timeoutMillis = 5_000)
+                }.exceptionOrNull()
+            assertTrue("本机写失败应终止会话", error is IOException)
+        } finally {
+            phone.close()
+            accessory.close()
+            worker.join(2_000)
+        }
+        assertTrue(logs.any { it.contains("按链路故障处理") })
+        assertFalse(logs.any { it.contains("推翻该记忆") })
+        val after = MfiLengthMemory.load(null, key)
+        assertEquals("本机写失败不能清掉成功记忆", 32, after.succeeded)
+        assertTrue("也不能记入被拒档位", after.rejected.isEmpty())
+    }
+
+    @Test(timeout = 5_000)
+    fun cheryPinnedChallengeDisconnectIsLinkFailureNotMemoryOverturn() {
+        val wifi = Iap2SenderSession.WifiConfiguration("Synthetic-Car-AP", "synthetic-password", 149, 2)
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        assertThrows(IOException::class.java) {
+            cheryBringUp(wifi, closeAt = CloseAt.MFI_CHALLENGE, logs = logs)
+        }
+        assertTrue(logs.any { it.contains("按链路故障处理") })
+        assertFalse(logs.any { it.contains("推翻该记忆") })
+    }
+
+    private fun seedMfiSucceeded(binding: String): String {
+        val pair = InMemoryStreamPair()
+        val phone = Iap2LinkChannel(pair.sideA, name = "phone")
+        val accessory = Iap2LinkChannel(pair.sideB, name = "accessory")
+        val mock = MockAccessory(accessory, shape = MockAccessory.Shape.TEST_BENCH)
+        val failure = AtomicReference<Throwable?>()
+        val worker =
+            Thread({ runCatching { mock.run() }.onFailure { failure.set(it) } }, "mock-accessory").apply {
+                isDaemon = true
+                start()
+            }
+        try {
+            val endpoint =
+                Iap2SenderSession(
+                    phone,
+                    log = {},
+                    bluetoothMac = "02:00:00:00:00:01",
+                    receiverBinding = binding,
+                ).run(timeoutMillis = 5_000)
+            worker.join(2_000)
+            assertFalse("mock 配件端未结束", worker.isAlive)
+            failure.get()?.let { throw AssertionError("mock 配件端失败", it) }
+            assertEquals(listOf(32), mock.mfiChallengeSizes)
+            val key = ReceiverFingerprint.handshake(binding, endpoint.receiverSignals)!!
+            assertEquals(32, MfiLengthMemory.load(null, key).succeeded)
+            return key
+        } finally {
+            phone.close()
+            accessory.close()
+            worker.join(2_000)
+        }
+    }
+
+    private enum class CloseAt { MFI_CHALLENGE, AVAILABILITY_WRITE, AFTER_AVAILABILITY_ACK, TRANSPORT_WRITE }
 
     private fun cheryBringUp(
         wifi: Iap2SenderSession.WifiConfiguration?,
@@ -207,6 +399,7 @@ class Iap2SenderSessionTest {
         manufacturer: String = "CHERY",
         rejectChallenge: Boolean = false,
         interruptAfterEnqueue: Boolean = false,
+        logs: MutableList<String>? = null,
         onWifi: (Iap2SenderSession.WifiConfiguration) -> Unit = {},
     ): Iap2SenderSession.CarPlayEndpoint {
         val pair = InMemoryStreamPair()
@@ -265,6 +458,7 @@ class Iap2SenderSessionTest {
                     Iap2SenderSession(
                         phone,
                         log = { line ->
+                            logs?.add(line)
                             if (line.startsWith("iap2 tx=0x4300")) {
                                 if (interruptAfterEnqueue) Thread.currentThread().interrupt()
                                 availabilityQueuedAndAcked.countDown()
@@ -1009,6 +1203,10 @@ class Iap2SenderSessionTest {
                     .parseParams(challenge.body)
                     .single { it.id == 0 }
                     .value.size
+            if (closeAt == CloseAt.MFI_CHALLENGE) {
+                channel.close()
+                return
+            }
             if (rejectChallenge) {
                 send(Iap2MessageIds.MFI_AUTHENTICATION_FAILED)
             } else {

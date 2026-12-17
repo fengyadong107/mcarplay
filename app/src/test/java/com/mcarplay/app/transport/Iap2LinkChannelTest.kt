@@ -90,6 +90,40 @@ class Iap2LinkChannelTest {
         }
     }
 
+    @Test(timeout = 5_000)
+    fun closedByPeerOnlyCountsPeerReadEnd() {
+        Iap2LinkChannel(ClosedStream(), name = "peer-close").use { channel ->
+            assertTrue(channel.awaitTerminated(2_000))
+            assertTrue("对端 EOF 必须标为 closedByPeer", channel.closedByPeer)
+        }
+
+        val pair = InMemoryStreamPair()
+        Iap2LinkChannel(pair.sideA, name = "local-close").use { channel ->
+            assertFalse(channel.closedByPeer)
+            channel.close()
+            assertFalse("本机 close() 不算对端断链", channel.closedByPeer)
+        }
+        pair.sideB.close()
+
+        val writeFailure =
+            object : DuplexStream {
+                private val closed = CountDownLatch(1)
+
+                override fun read(buffer: ByteArray): Int {
+                    closed.await()
+                    return -1
+                }
+
+                override fun write(bytes: ByteArray): Unit = throw IOException("write failed")
+
+                override fun close() = closed.countDown()
+            }
+        Iap2LinkChannel(writeFailure, name = "write-failure").use { channel ->
+            assertTrue(channel.awaitTerminated(2_000))
+            assertFalse("本机写失败不算对端断链", channel.closedByPeer)
+        }
+    }
+
     private open class ClosedStream : DuplexStream {
         override fun read(buffer: ByteArray): Int = -1
 

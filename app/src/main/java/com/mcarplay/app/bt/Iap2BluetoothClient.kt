@@ -1117,8 +1117,9 @@ class Iap2BluetoothClient(
         retrySignals.wake(automatic = false)
         stateMonitor.getAndSet(null)?.stop()
         diagnostics.client(diagnosticsEpoch, started = false)
-        currentSocket.getAndSet(null)?.let { runCatching { it.close() } }
+        // 先关通道再关 socket：通道能把终止归因为本机取消，而不是误判成对端断链
         activeChannel.getAndSet(null)?.let { runCatching { it.close() } }
+        currentSocket.getAndSet(null)?.let { runCatching { it.close() } }
         activeSession.set(null)
         thread?.interrupt()
         thread = null
