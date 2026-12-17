@@ -22,6 +22,11 @@ object TargetDevicePrefs {
     private const val KEY_CHERY_450 = "chery_450"
     private const val KEY_CHERY_TRIAL = "chery_trial"
 
+    /** 仅供进行中的会话识别换车。即使切回原车，旧入口请求和恢复证据也不能复用。 */
+    @Volatile
+    internal var selectionRevision = 0L
+        private set
+
     data class Target(
         val address: String,
         val name: String,
@@ -42,6 +47,7 @@ object TargetDevicePrefs {
         target: Target?,
     ) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!target?.address.equals(prefs.getString(KEY_ADDRESS, null), ignoreCase = true)) selectionRevision++
         if (target == null) {
             prefs.edit().clear().apply()
         } else {

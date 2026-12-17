@@ -64,14 +64,23 @@ class CarLifeChannelConnector(
     fun connectAll(
         timeoutMs: Long,
         retryDelayMs: Long? = null,
+        onCommandConnected: (() -> Unit)? = null,
+        onDeadline: (() -> Long)? = null,
     ): Map<CarLifeChannel, Socket> {
         val startedAt = nowMs()
         startedAtMs = startedAt
-        val deadline = startedAt + timeoutMs
+        var deadline = startedAt + timeoutMs
+        var extension = onDeadline
         var attempt = 0
         var startup = retryDelayMs == null
         var lastError = "listeners not ready"
-        while (!closed.get() && nowMs() < deadline) {
+        while (!closed.get()) {
+            if (nowMs() >= deadline) {
+                val extra = extension?.invoke() ?: break
+                extension = null
+                if (extra <= 0 || closed.get() || Thread.currentThread().isInterrupted) break
+                deadline = nowMs() + extra
+            }
             attempt++
             progress = progress.copy(attempts = attempt, openedThisAttempt = emptyList(), pendingPort = null)
             val candidate = EnumMap<CarLifeChannel, Socket>(CarLifeChannel::class.java)
@@ -82,6 +91,8 @@ class CarLifeChannelConnector(
                     connecting = channel
                     progress = progress.copy(pendingPort = channel.port)
                     candidate[channel] = connect(channel.port)
+                    // 8240 仍可能阻塞，此时 7240 已接通，不能再按入口被拦截处理。
+                    if (channel == CarLifeChannel.COMMAND) onCommandConnected?.invoke()
                     progress = progress.copy(openedThisAttempt = candidate.keys.map { it.port }, pendingPort = null)
                     connecting = null
                 }

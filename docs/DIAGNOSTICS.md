@@ -133,6 +133,17 @@ still-redacted recent runtime history.
   `accept_pending` means validation was still in progress at the cutoff.
   Timing fields are milliseconds from the discovery request, with -1 for
   events that did not occur. The summary omits names, addresses and TXT data.
+- `CARWITH-ENTRY waiting_foreground` indicates that the public CarWith entry
+  was requested in the background and the first local port (7240) kept
+  refusing connections. Unlock the phone and open mcarplay from the existing
+  connection notification. After 25 seconds, `await_unlock` allows up to
+  20 more seconds on the same active session without polling the ports.
+  Returning to the foreground tries the existing listeners first. If needed,
+  `retry_foreground` records one new request with up to five seconds of
+  startup time near the deadline. Check `LISTENERS_CONNECTED` and
+  `FIRST_CARWITH_VIDEO` to confirm that CarWith actually started. The screen
+  channel or network may close before the user returns. Self-test sessions
+  keep the original timeout.
 - `BT-RECOVERY` records an attempt to reconnect the selected car's Bluetooth
   media profile (A2DP). Automatic retry requires a previously identified
   Chery 450.14 or a manually confirmed Chery trial target, a failed endpoint

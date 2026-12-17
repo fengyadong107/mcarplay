@@ -29,6 +29,7 @@ import com.mcarplay.app.carlife.CarLifeMultiTouchState
 import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
+import com.mcarplay.app.carlife.CarWithEntryRecovery
 import com.mcarplay.app.carlife.CarWithSessionFlag
 import com.mcarplay.app.carlife.mapCarLifeTouch
 import com.mcarplay.app.compat.CompatibilityPrefs
@@ -624,14 +625,29 @@ object SessionController {
     @Volatile
     private var uiStopped: Boolean = false
 
+    @Volatile
+    private var mainUiResumed = false
+
     fun onMainUiVisibilityChanged(resumed: Boolean) {
+        mainUiResumed = resumed
         uiPausedAtMs = if (resumed) null else android.os.SystemClock.uptimeMillis()
         if (resumed) uiStopped = false
     }
 
     fun onMainUiStopped() {
+        mainUiResumed = false
         uiStopped = true
     }
+
+    internal fun waitingForCarWithForeground(): Boolean =
+        !connectCancelled &&
+            !isDisconnecting() &&
+            currentCarLifeSession?.let { it.isRunning && it.entryRecovery?.waiting == true } == true
+
+    private fun canOpenCarWith(context: Context): Boolean =
+        mainUiResumed &&
+            context.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
+            context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
 
     /** 用户取消连接：配对线程在关键检查点看到后中止（mDNS/配对等待无法中途打断，粒度秒级）。 */
     @Volatile
@@ -1110,6 +1126,7 @@ object SessionController {
                 },
                 log = { line -> appendLog(line) },
                 requestedVideoSize = requestedVideoSize,
+                isAppInForeground = { canOpenCarWith(context) },
                 launchStrategy = CarLifeLaunchStrategy.COMPATIBLE,
                 onReturnToCar = onReturnToCar@{
                     if (currentCarLifeSession !== session) return@onReturnToCar
@@ -3794,6 +3811,11 @@ object SessionController {
         val context = appContext ?: return
 
         val wifiEpoch = wifiJoins.epoch
+        val selectionRevision = TargetDevicePrefs.selectionRevision
+        val selectedPeer = TargetDevicePrefs.get(context)?.address
+        val selectionMatches = selectedPeer == null || endpoint.observation?.binding == ReceiverDetectionRuntime.binding(selectedPeer)
+
+        fun sameTarget() = selectionMatches && TargetDevicePrefs.selectionRevision == selectionRevision
 
         fun currentLink(): Boolean = wifiJoins.epoch == wifiEpoch && ReceiverDetectionRuntime.isCurrent(endpoint.observation)
 
@@ -3922,6 +3944,7 @@ object SessionController {
                 return@proceed
             }
             ConnectionDiagnostics.timeline.milestone(diagnosticAttempt, ConnectionMilestone.WIFI_JOINED)
+            val joinedNetwork = wifiConnector?.currentNetwork
             ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.DISCOVERY)
             // 网络绑定完成：ctrl 广播重新注册（落到车机所在网络），同时开始后台 mDNS 发现。
             // 两者都发生在等邀请期间，不额外占用时间。
@@ -4718,6 +4741,29 @@ object SessionController {
                                         CarLifeProtocol.videoRequestFor(setup.displayWidth, setup.displayHeight),
                                     )
                                 carLife = createdCarLife
+                                createdCarLife.entryRecovery =
+                                    CarWithEntryRecovery(
+                                        current = {
+                                            currentClient === client &&
+                                                !isDisconnecting() &&
+                                                !wasCancelled() &&
+                                                sameTarget() &&
+                                                joinedNetwork != null &&
+                                                wifiConnector?.currentNetwork == joinedNetwork
+                                        },
+                                        transportOpen = {
+                                            createdCarLife.isRunning &&
+                                                currentCarLifeSession === createdCarLife &&
+                                                !startupCancelled() &&
+                                                client.sessionActive &&
+                                                !client.controlChannelClosed &&
+                                                carLifeOutput?.sender?.let { it === videoSender && it.isRunning } == true
+                                        },
+                                        foreground = { canOpenCarWith(context) },
+                                        promptChanged = { CarPlayService.refreshConnectionNotification() },
+                                        log = ::appendLog,
+                                        now = SystemClock::elapsedRealtime,
+                                    )
                                 if (!claimCarLifeSession(CarLifeSessionRegistry.Owner.FORMAL, createdCarLife)) {
                                     ConnectionDiagnostics.timeline.finish(diagnosticAttempt, DiagnosticCode.CARWITH_BUSY, true)
                                     appendLog("MODE: CarWith 自检正在占用 CarWith，本次 CarPlay 不启动视频桥接")

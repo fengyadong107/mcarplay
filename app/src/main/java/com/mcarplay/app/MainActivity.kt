@@ -1476,20 +1476,28 @@ class MainActivity : AppCompatActivity() {
                 else -> HeroState.IDLE
             }
         // 同处「连接中」时，蓝牙重连资格也会随握手进度和重连任务变化。
-        val showRetry = s == HeroState.CONNECTING && SessionController.canRetryCarConnection()
+        val waitingForCarWith = s == HeroState.CONNECTING && SessionController.waitingForCarWithForeground()
+        val showRetry = s == HeroState.CONNECTING && !waitingForCarWith && SessionController.canRetryCarConnection()
         if (s != heroState || showRetry != (retryCarButton.visibility == View.VISIBLE)) {
             if (s == HeroState.CONNECTED) connectedAt = SystemClock.elapsedRealtime()
             heroState = s
             applyHeroState(s, showRetry)
         }
-        // 连接中：副标题跟随阶段提示（英雄卡内即可见，不必划到底部看日志）
-        if (s == HeroState.CONNECTING) {
-            heroSubline.text = SessionController.phaseHint ?: getString(R.string.ma_connecting_hint)
-        }
-        if (s != HeroState.CONNECTED && diagnosis?.status == "failed") {
-            heroStateText.text =
-                getString(if (s == HeroState.CONNECTING) R.string.ma_hero_waiting_reconnect else R.string.ma_hero_incomplete)
-            heroSubline.text = diagnosis.code?.let { DiagnosticText.advice(this, it) }
+        // 等待回前台期间优先显示操作提示，恢复后即使仍在「连接中」也要还原标题。
+        when {
+            waitingForCarWith -> {
+                heroStateText.text = getString(R.string.ma_carwith_waiting_title)
+                heroSubline.text = getString(R.string.ma_carwith_waiting_hint)
+            }
+            s != HeroState.CONNECTED && diagnosis?.status == "failed" -> {
+                heroStateText.text =
+                    getString(if (s == HeroState.CONNECTING) R.string.ma_hero_waiting_reconnect else R.string.ma_hero_incomplete)
+                heroSubline.text = diagnosis.code?.let { DiagnosticText.advice(this, it) }
+            }
+            s == HeroState.CONNECTING -> {
+                heroStateText.text = getString(R.string.ma_hero_connecting)
+                heroSubline.text = SessionController.phaseHint ?: getString(R.string.ma_connecting_hint)
+            }
         }
         // 启动残留屏检查进行中：状态与副标题临时切换为检查提示
         if (s == HeroState.IDLE && startupCheckRunning) {

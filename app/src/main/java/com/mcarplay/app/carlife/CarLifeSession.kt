@@ -106,6 +106,9 @@ class CarLifeSession(
     @Volatile
     private var connector: CarLifeChannelConnector? = null
 
+    /** 仅正式会话在 start 前设置。自检不持有 AirPlay 会话，沿用原超时。 */
+    internal var entryRecovery: CarWithEntryRecovery? = null
+
     @Volatile
     private var notificationBaseline: CarWithNotificationSnapshot? = null
 
@@ -267,6 +270,7 @@ class CarLifeSession(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        entryRecovery?.clearPrompt()
         autoPlay.stop()
         if (endedAtMs == null) endedAtMs = monotonicMs()
         releaseActiveTouch()
@@ -294,16 +298,35 @@ class CarLifeSession(
             }
         activeConnector.onAttemptFailed = { attempt, _ ->
             if (launchStrategy == CarLifeLaunchStrategy.COMPATIBLE) {
-                if (attempt == 1) {
-                    requestCompatibleEntry()
-                } else {
+                if (attempt == 1) requestCompatibleEntry()
+                val recovery = entryRecovery
+                if (recovery != null && entryRoute == EntryRoute.CARWITH_ENTRY) {
+                    recovery.failed(activeConnector.progressSnapshot(), entryLaunchedInBackground) {
+                        // 已确认公开入口可用。补请求不再转去旧版服务或设置页。
+                        if (!running.get() || Thread.currentThread().isInterrupted || !isAppInForeground()) return@failed false
+                        entryResult = requestPublicEntry()
+                        entryLaunchedInBackground = false
+                        ConnectionDiagnostics.runtimeLog(
+                            "CARLIFE-DIAG run=$sourceRun event=ENTRY result=$entryResult route=$entryRoute background=false",
+                        )
+                        true
+                    }
+                } else if (attempt > 1) {
                     requestCompatibleEntryAfterForegroundRetry()
                 }
             }
         }
         connector = activeConnector
         try {
-            activeConnector.connectAll(LISTENER_WAIT_MS)
+            try {
+                activeConnector.connectAll(
+                    LISTENER_WAIT_MS,
+                    onCommandConnected = entryRecovery?.let { it::disarm },
+                    onDeadline = entryRecovery?.let { it::extraListenerTime },
+                )
+            } finally {
+                entryRecovery?.clearPrompt()
+            }
             if (!running.get()) return
             if (entryResult == CarLifeLauncher.EntryLaunchResult.NOT_REQUESTED) {
                 entryResult = CarLifeLauncher.EntryLaunchResult.ATTACHED

@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools" tools:locale="zh-rCN">
     <string name="ma_connecting_hint">蓝牙 iAP2 握手 → 加入车机热点 → 建立 CarPlay 会话</string>
+    <string name="ma_carwith_waiting_title">等待连接 CarWith</string>
+    <string name="ma_carwith_waiting_hint">解锁手机并打开 mcarplay，连接将自动继续。</string>
     <string name="ma_audio_video_only">仅视频（更流畅）</string>
     <string name="ma_audio_enable">开启声音</string>
     <string name="action_cancel">取消</string>

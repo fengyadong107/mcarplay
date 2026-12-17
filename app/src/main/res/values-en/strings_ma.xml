@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="ma_connecting_hint">Bluetooth iAP2 handshake → join the car hotspot → start the CarPlay session</string>
+    <string name="ma_carwith_waiting_title">Waiting for CarWith</string>
+    <string name="ma_carwith_waiting_hint">Unlock your phone and open mcarplay to resume automatically.</string>
     <string name="ma_audio_video_only">Video only (smoother)</string>
     <string name="ma_audio_enable">Turn on sound</string>
     <string name="action_cancel">Cancel</string>

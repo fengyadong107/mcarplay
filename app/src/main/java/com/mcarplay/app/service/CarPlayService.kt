@@ -1,11 +1,13 @@
 package com.mcarplay.app.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -23,6 +25,7 @@ import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.i18n.AppLanguage
 import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DebugFileLog
+import java.lang.ref.WeakReference
 
 /** 同一次 ACL 断开只处理原来那轮连接。启动中的主屏要等视频启动或失败后再裁决。 */
 internal class AclLossGuard(
@@ -70,7 +73,7 @@ class CarPlayService : Service() {
             SessionController.disconnect(applicationContext, DiagnosticCode.BT_LINK_CLOSED)
         } else {
             CarLifeDiagnostics.stop()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            removeConnectionNotification()
             stopSelf()
         }
     }
@@ -139,7 +142,7 @@ class CarPlayService : Service() {
             fileLog("SVC: 收到「停止 CarWith 自检」")
             CarLifeDiagnostics.stop()
             if (!SessionController.isSessionRunning()) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                removeConnectionNotification()
                 stopSelf()
             }
             return START_NOT_STICKY
@@ -147,7 +150,7 @@ class CarPlayService : Service() {
         if (intent?.action == ACTION_AUTO_START_SESSION && AutoConnectPrefs.isManualStopCoolingDown(applicationContext)) {
             fileLog("AUTO: 手动断开后的冷却期——忽略服务队列中的自动启动")
             if ((SessionController.isDisconnecting() || !SessionController.isSessionRunning()) && !CarLifeDiagnostics.isRunning()) {
-                stopSelfResult(startId)
+                if (stopSelfResult(startId)) clearNotificationOwner()
             }
             return START_NOT_STICKY
         }
@@ -157,7 +160,7 @@ class CarPlayService : Service() {
         // 连一次再断开为止。没有会话就直接收工。
         if (intent?.action == null && !SessionController.isSessionRunning() && !CarLifeDiagnostics.isRunning()) {
             fileLog("SVC: 系统空启动（无会话）——直接停服务")
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            removeConnectionNotification()
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -174,6 +177,7 @@ class CarPlayService : Service() {
             } else {
                 android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             }
+        synchronized(notificationLock) { notificationOwner = WeakReference(this) }
         androidx.core.app.ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
@@ -208,7 +212,7 @@ class CarPlayService : Service() {
         } else if (intent?.action == ACTION_START_DIAGNOSTIC) {
             fileLog("SVC: 收到「启动 CarWith 自检」")
             if (!CarLifeDiagnostics.start(applicationContext) && !SessionController.isSessionRunning()) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                removeConnectionNotification()
                 stopSelf()
             }
         }
@@ -290,6 +294,7 @@ class CarPlayService : Service() {
     }
 
     override fun onDestroy() {
+        clearNotificationOwner()
         // START_NOT_STICKY lets the system tear down a self-test without a
         // follow-up command. Release its sockets and lease before the process
         // can be recreated and treated as a stale formal session.
@@ -314,6 +319,15 @@ class CarPlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "carplay_connection"
         private const val NOTIFICATION_ID = 1
+
+        private val notificationLock = Any()
+        private var notificationOwner = WeakReference<CarPlayService>(null)
+
+        /** 只更新已启动服务的通知。排到主线程后再读取当前会话，避免迟到的提示覆盖恢复状态。 */
+        internal fun refreshConnectionNotification() {
+            val owner = synchronized(notificationLock) { notificationOwner }
+            owner.get()?.mainExecutor?.execute { owner.get()?.updateConnectionNotification() }
+        }
 
         /** 上车自动连接：车机蓝牙 ACL 连上时由 CarBluetoothReceiver 投递。 */
         const val ACTION_AUTO_START_SESSION = "com.mcarplay.app.action.AUTO_START"
@@ -362,6 +376,7 @@ class CarPlayService : Service() {
         }
 
         fun stop(context: Context) {
+            synchronized(notificationLock) { notificationOwner.clear() }
             context.stopService(Intent(context, CarPlayService::class.java))
         }
 
@@ -375,6 +390,37 @@ class CarPlayService : Service() {
             context.startService(
                 Intent(context, CarPlayService::class.java).setAction(ACTION_STOP_DIAGNOSTIC),
             )
+        }
+    }
+
+    private fun clearNotificationOwner() {
+        synchronized(notificationLock) {
+            if (notificationOwner.get() === this) notificationOwner.clear()
+        }
+    }
+
+    private fun removeConnectionNotification() {
+        clearNotificationOwner()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun updateConnectionNotification() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val notification = buildNotification()
+            // 下车和手动断开可能从后台线程移除通知，校验与发布必须和清理互斥。
+            synchronized(notificationLock) {
+                if (notificationOwner.get() !== this) return
+                if (foregroundServiceType == android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE) return
+                manager.notify(NOTIFICATION_ID, notification)
+            }
+        } catch (error: RuntimeException) {
+            fileLog("SVC: 更新连接通知失败 - ${error.javaClass.simpleName}")
         }
     }
 
@@ -403,12 +449,14 @@ class CarPlayService : Service() {
                 },
                 android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
             )
+        val waiting = SessionController.waitingForCarWithForeground()
         return NotificationCompat
             .Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle(text.getString(R.string.notif_running_title))
-            .setContentText(text.getString(R.string.notif_running_text))
+            .setContentTitle(text.getString(if (waiting) R.string.ma_carwith_waiting_title else R.string.notif_running_title))
+            .setContentText(text.getString(if (waiting) R.string.ma_carwith_waiting_hint else R.string.notif_running_text))
             .setContentIntent(contentIntent)
+            .setOnlyAlertOnce(true)
             .setAutoCancel(false)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
