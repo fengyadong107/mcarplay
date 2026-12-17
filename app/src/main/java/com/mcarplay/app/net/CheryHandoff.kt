@@ -63,6 +63,21 @@ internal object CheryHandoff {
             EndpointHosts.hasUsable(endpoint.ipAddresses) &&
             matches(endpoint, target, endpoint.deviceIdentifier, endpoint.sourceVersion)
 
+    /** 同链晚到的真实 0x4301 可以补全占位端点。只承认配对后仍匹配原始身份的那一台。 */
+    fun matchesStartup(
+        initial: CarPlayEndpoint,
+        active: CarPlayEndpoint,
+        target: String,
+    ): Boolean =
+        initial.observation != null &&
+            initial.observation == active.observation &&
+            initial.btLinkId == active.btLinkId &&
+            initial.ssid == active.ssid &&
+            !initial.closedBeforeEndpoint &&
+            (initial.deviceIdentifier.isNullOrBlank() || target.equals(initial.deviceIdentifier, true)) &&
+            target.equals(active.startSessionDeviceId, true) &&
+            canLearn(active, target)
+
     /** 只构造待验证的端点。此车型实测广播 IPv4，不能凭同名 SSID 或猜测的网关/端口发起配对。 */
     fun discovered(
         endpoint: CarPlayEndpoint,

@@ -144,13 +144,17 @@ still-redacted recent runtime history.
   `FIRST_CARWITH_VIDEO` to confirm that CarWith actually started. The screen
   channel or network may close before the user returns. Self-test sessions
   keep the original timeout.
-- `BT-RECOVERY` records an attempt to reconnect the selected car's Bluetooth
-  media profile (A2DP). Automatic retry requires a previously identified
-  Chery 450.14 or a manually confirmed Chery trial target, a failed endpoint
-  discovery on the same still-bound hotspot
-  and two consecutive outbound read closures within one second each before
-  iAP2 became ready. An incoming connection breaks that streak. Each client
-  worker gets at most one automatic attempt. A confirmed manual retry can
+- `BT-RECOVERY` tracks recovery of the selected car's Bluetooth media
+  profile (A2DP). Automatic retry requires a previously identified Chery
+  450.14 or a manually confirmed Chery trial target and two consecutive
+  outbound read closures within one second each before iAP2 became ready.
+  It also requires failure evidence on the same still-bound hotspot. This
+  can be failed discovery or, for a confirmed 450.14 endpoint after RECORD,
+  a session ending with CarWith's first port still refusing connections
+  (`evidence=carwith_startup`). An incoming connection breaks the streak.
+  Repeated ACL events preserve the 6, 6, then 30 second backoff. Once per
+  streak a genuine resumption of paused probing can advance the next dial.
+  Each client worker gets at most one automatic attempt. A confirmed manual retry can
   also run during backoff after repeated fast closures without a hotspot.
   Calls and other Bluetooth audio devices block both paths. Active media
   playback blocks the automatic attempt. When the system accepts the media

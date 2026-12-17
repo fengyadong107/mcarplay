@@ -1,6 +1,7 @@
 package com.mcarplay.app.bt
 
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 奇瑞的出站 RFCOMM 会连上，但 iAP2 协商约 500 ms 即结束。给已选车机留出反向连接的机会。
@@ -18,8 +19,24 @@ internal class CheryReconnect(
         OBSERVE_ONLY(3),
     }
 
+    /** ACL 上线可以唤醒暂停的探测及观察模式。已确认车机的快断退避只由用户主动打断。 */
+    class Signals {
+        private val manual = AtomicReference(CountDownLatch(1))
+        private val probe = AtomicReference(CountDownLatch(1))
+
+        fun paused() = probe.get()
+
+        fun backoff(plan: CheryReconnect) = if (plan.mode == Mode.CONFIRMED) manual.get() else probe.get()
+
+        fun wake(automatic: Boolean) {
+            if (!automatic) manual.getAndSet(CountDownLatch(1)).countDown()
+            probe.getAndSet(CountDownLatch(1)).countDown()
+        }
+    }
+
     private var attempted = false
     private var fastCloses = 0
+    private var resumedEarly = false
     private var lastInbound = BtSessionGate.inboundRevision
     private var nextDialAt = 0L
     private var prompted = false
@@ -29,11 +46,16 @@ internal class CheryReconnect(
 
     /** 退避休眠期间一条回连可能已完整地开始又结束，不能跨过它累计快断；已开始的退避照常等完。 */
     fun observeInbound(revision: Long) {
-        if (revision != lastInbound && fastCloses > 0) fastCloses = 0
+        if (revision != lastInbound) {
+            fastCloses = 0
+            resumedEarly = false
+            // 观察模式的旧信号也会被 ACL 释放，回连后不能再用它缩短已开始的等待。
+            if (mode == Mode.OBSERVE_ONLY) retrySignal = null
+        }
         lastInbound = revision
     }
 
-    /** 仅在快断退避时持有。用户再次点击或 ACL 重新拉起时唤醒，不干扰初始回连窗口。 */
+    /** 仅在快断退避时持有，不干扰初始回连窗口。 */
     var retrySignal: CountDownLatch? = null
         private set
 
@@ -60,6 +82,11 @@ internal class CheryReconnect(
         return this
     }
 
+    /** 同一目标的观察期内学到车型时切换模式，沿用 probe 的快断重置规则，不补做首轮蓝牙请求。 */
+    fun confirmIfLearned(learned: Boolean?) {
+        if (learned == true && mode == Mode.OBSERVE_ONLY) probe(address, Mode.CONFIRMED)
+    }
+
     /** ACL 自动启动时链路已经建立，只等回连。普通蓝牙请求仅随用户点击发起一次。 */
     fun prepare(
         automatic: Boolean,
@@ -82,19 +109,28 @@ internal class CheryReconnect(
 
     fun waiting(peer: String): Boolean = remainingMillis(peer) > 0
 
-    fun remainingMillis(peer: String): Long {
+    fun remainingMillis(
+        peer: String,
+        probeResumed: Boolean = false,
+    ): Long {
         if (!address.equals(peer, true)) return 0
         val remaining = nextDialAt - now()
-        if (fastCloses < mode.threshold) return remaining.coerceAtLeast(0)
-        // 调用方已过 probeAllowed。一次 ACL 事件只提前放行一次，自动拉起关闭时也能在复核中发现重连。
         val acl = BtAclTracker.observe(peer)
-        if (remaining <= 0 || retrySignal?.count == 0L || acl !== lastAcl) {
-            lastAcl = acl
-            nextDialAt = 0
-            retrySignal = null
-            return 0
+        if (remaining > 0 && retrySignal?.count != 0L) {
+            if (fastCloses < mode.threshold) return remaining
+            if (mode == Mode.CONFIRMED) {
+                // 出站后常伴随 ACL 断开又上线。只有实际暂停过探测再恢复在线才允许提前拨一次，
+                // 连续快断期间后续抖动都要等到原定时刻，不能每次 ACL 广播都抢先连入。
+                if (!probeResumed || acl?.connected != true || resumedEarly) return remaining
+                resumedEarly = true
+            } else if (acl === lastAcl) {
+                return remaining
+            }
         }
-        return remaining
+        if (fastCloses >= mode.threshold) lastAcl = acl
+        nextDialAt = 0
+        retrySignal = null
+        return 0
     }
 
     /** 只统计本轮目标真正开始协商后的快速关链。拨通 RFCOMM 不能清空这个计数。 */
@@ -115,7 +151,7 @@ internal class CheryReconnect(
         val delay = if (retries < SHORT_RETRIES) RETRY_MS else SLOW_RETRY_MS
         nextDialAt = now() + delay
         retrySignal = signal
-        // 拨号本身也可能拉起 ACL，不能误作下一轮的唤醒事件。协商期间掉线仍沿用原防抖前的探测。
+        // 观察模式保留原 ACL 唤醒逻辑，拨号本身拉起的 ACL 不算新的唤醒事件。
         BtAclTracker.observe(peer)?.takeIf { it.connected }?.let { lastAcl = it }
         if (retries == 0 || retries == SHORT_RETRIES) {
             log(
@@ -131,6 +167,7 @@ internal class CheryReconnect(
     fun reset() {
         nextDialAt = 0
         fastCloses = 0
+        resumedEarly = false
         retrySignal = null
         lastAcl = BtAclTracker.observe(address)
     }

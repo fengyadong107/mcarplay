@@ -98,6 +98,23 @@ class CheryHandoffTest {
     }
 
     @Test
+    fun startupUsesFinalSameLinkIdentityAndNeverAcceptsDiscoveryAlone() {
+        val placeholder = lost.copy(closedBeforeEndpoint = false)
+        val discovered = requireNotNull(discover()).copy(closedBeforeEndpoint = false)
+        val late = discovered.copy(startSessionDeviceId = target.uppercase())
+        assertTrue(CheryHandoff.matchesStartup(placeholder, late, target))
+        assertTrue(CheryHandoff.matchesStartup(late, late, target))
+        assertFalse(CheryHandoff.matchesStartup(placeholder, discovered, target))
+        assertFalse(CheryHandoff.matchesStartup(placeholder, late.copy(btLinkId = 4), target))
+        assertFalse(CheryHandoff.matchesStartup(placeholder, late.copy(ssid = "other"), target))
+        assertFalse(CheryHandoff.matchesStartup(placeholder, late.copy(observation = null), target))
+        assertFalse(CheryHandoff.matchesStartup(late, late.copy(deviceIdentifier = "other"), target))
+        assertFalse(CheryHandoff.matchesStartup(late.copy(deviceIdentifier = "other"), late, target))
+        assertFalse(CheryHandoff.matchesStartup(late, late.copy(startSessionDeviceId = "other"), target))
+        assertFalse(CheryHandoff.matchesStartup(placeholder, late, "other"))
+    }
+
+    @Test
     fun verifiedRecoveryYieldsToRealInboundEvenBeforeCredentialsAndCannotReenterFromAnInvite() {
         val candidate = requireNotNull(discover())
         val starting = AtomicBoolean(false)

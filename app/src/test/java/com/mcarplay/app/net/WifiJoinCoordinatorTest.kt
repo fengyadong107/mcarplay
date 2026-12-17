@@ -12,12 +12,50 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
 class WifiJoinCoordinatorTest {
-    private val joins = WifiJoinCoordinator()
+    private var selection = 0L
+    private val joins = WifiJoinCoordinator { selection }
     private val wifi = WifiConfiguration("test-car", "synthetic", 11, 2, btLinkId = 1L)
     private val completions = mutableListOf<Boolean>()
 
     @Test
-    fun onlyFailedDiscoveryOnThisCarsCurrentBindingCanEnableAutomaticRecovery() {
+    fun startupFailureNeedsTheExactClaimedLinkAndCannotBeUsedForEarlyDiscovery() {
+        fun join(link: Long): WifiJoinCoordinator.Binding {
+            val task =
+                joins.prepare(joins.epoch, wifi.copy(btLinkId = link), completions::add) {
+                    networkHandle = 42L
+                    true
+                }!!
+            assertTrue(task())
+            assertNull(joins.awaitBinding(link, wifi.ssid, 0))
+            assertNull(joins.endpointBinding(link, "other", 42L))
+            assertNull(joins.endpointBinding(link, wifi.ssid, 43L))
+            assertNull(joins.endpointBinding(null, wifi.ssid, 42L))
+            return requireNotNull(joins.endpointBinding(link, wifi.ssid, 42L))
+        }
+
+        val first = join(1L)
+        joins.recordFailedHandoff(first, "car")
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
+        assertTrue(joins.recordFailedStartup(first, "CAR"))
+        assertFalse(joins.recordFailedStartup(first, "other"))
+        assertTrue(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
+        assertFalse(joins.hasRecoveryEvidence("other", wifi.ssid, 42L))
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, null))
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 43L))
+        selection += 2 // 切换到另一辆车，再切回原车。
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
+        val next = join(2L)
+        assertFalse(joins.recordFailedStartup(first, "CAR"))
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
+        assertTrue(joins.recordFailedStartup(next, "car"))
+        assertTrue(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
+        joins.cancel()
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
+        assertEquals(listOf(true, true), completions)
+    }
+
+    @Test
+    fun failedDiscoveryMustMatchTheCarsCurrentBinding() {
         fun join(link: Long): WifiJoinCoordinator.Binding {
             val task =
                 joins.prepare(joins.epoch, wifi.copy(btLinkId = link)) {
@@ -29,20 +67,22 @@ class WifiJoinCoordinatorTest {
         }
 
         val first = join(1)
-        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, 42L))
+        assertNull(joins.endpointBinding(1L, wifi.ssid, 42L))
+        assertFalse(joins.recordFailedStartup(first, "CAR"))
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
         joins.recordFailedHandoff(first, "CAR")
-        assertTrue(joins.hasFailedHandoff("car", wifi.ssid, 42L))
-        assertFalse(joins.hasFailedHandoff("other", wifi.ssid, 42L))
-        assertFalse(joins.hasFailedHandoff("car", "other", 42L))
-        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, null))
-        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, 43L))
+        assertTrue(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
+        assertFalse(joins.hasRecoveryEvidence("other", wifi.ssid, 42L))
+        assertFalse(joins.hasRecoveryEvidence("car", "other", 42L))
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, null))
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 43L))
         val second = join(2)
         joins.recordFailedHandoff(first, "CAR")
-        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, 42L))
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
         joins.recordFailedHandoff(second, "CAR")
-        assertTrue(joins.hasFailedHandoff("car", wifi.ssid, 42L))
+        assertTrue(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
         joins.cancel()
-        assertFalse(joins.hasFailedHandoff("car", wifi.ssid, 42L))
+        assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
     }
 
     @Test

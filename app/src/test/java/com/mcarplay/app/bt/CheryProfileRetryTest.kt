@@ -43,6 +43,29 @@ class CheryProfileRetryTest {
     }
 
     @Test
+    fun wakingTheWorkerDuringAcceptedRecoveryNeverShortensTheReturnWindow() {
+        val plan = CheryReconnect(car) { now }
+        val signals = CheryReconnect.Signals()
+        plan.finished(car, 490)
+        plan.finished(car, 500, signals.backoff(plan))
+        assertTrue(retry.stalled(incoming, allowAutomatic = true))
+        assertEquals(Trigger.AUTO, retry.begin())
+        retry.disconnectAccepted(now)
+        retry.complete()
+        now += 6_000
+        signals.wake(automatic = true)
+        assertFalse(plan.waiting(car))
+        assertEquals(2_000L, retry.remainingMs())
+        assertFalse(retry.beginDial())
+        now += 1_999
+        signals.wake(automatic = false)
+        assertFalse(retry.request())
+        assertFalse(retry.beginDial())
+        now++
+        assertTrue(retry.beginDial())
+    }
+
+    @Test
     fun observeOnlyAndSlowHandshakeMustNotTriggerRecovery() {
         val observer = CheryReconnect(car, CheryReconnect.Mode.OBSERVE_ONLY) { now }
         repeat(10) { observer.finished(car, 500) }

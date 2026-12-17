@@ -444,7 +444,7 @@ object SessionController {
         java.util.concurrent.ConcurrentHashMap
             .newKeySet<String>()
 
-    private val wifiJoins = WifiJoinCoordinator()
+    private val wifiJoins = WifiJoinCoordinator { TargetDevicePrefs.selectionRevision }
 
     private val bluetoothDiagnostics = BluetoothDiagnostics(ConnectionDiagnostics::runtimeLog)
 
@@ -908,7 +908,7 @@ object SessionController {
                     isStopping = ::isDisconnecting,
                     profileRecoveryAllowed = ::waitingForCarBluetooth,
                     canAutoRecover = { peer ->
-                        wifiJoins.hasFailedHandoff(peer, boundCarSsid, wifiConnector?.currentNetwork?.networkHandle)
+                        wifiJoins.hasRecoveryEvidence(peer, boundCarSsid, wifiConnector?.currentNetwork?.networkHandle)
                     },
                     onProfileRecovery = ::onProfileRecovery,
                     onAwaitingReceiverTap = { name ->
@@ -3945,6 +3945,7 @@ object SessionController {
             }
             ConnectionDiagnostics.timeline.milestone(diagnosticAttempt, ConnectionMilestone.WIFI_JOINED)
             val joinedNetwork = wifiConnector?.currentNetwork
+            val startupBinding = wifiJoins.endpointBinding(endpoint.btLinkId, endpoint.ssid, joinedNetwork?.networkHandle)
             ConnectionDiagnostics.timeline.stage(diagnosticAttempt, ConnectionStage.DISCOVERY)
             // 网络绑定完成：ctrl 广播重新注册（落到车机所在网络），同时开始后台 mDNS 发现。
             // 两者都发生在等邀请期间，不额外占用时间。
@@ -4594,6 +4595,22 @@ object SessionController {
                                                 },
                                                 onEnded = onVideoEnded@{
                                                     if (videoSender !== sender) return@onVideoEnded
+                                                    // 真实 0x4301 和 RECORD 已成功，但 CarWith 首口一直拒绝连接。
+                                                    // 这里只记录证据，仍须后续两次 iAP2 快断且同车、同网才允许恢复。
+                                                    if (startupBinding != null &&
+                                                        selectedPeer != null &&
+                                                        carLife?.entryRecovery?.firstPortRefused == true &&
+                                                        currentClient === client &&
+                                                        !wasCancelled() &&
+                                                        !isDisconnecting() &&
+                                                        sameTarget() &&
+                                                        !ReceiverDetectionRuntime.collecting(endpoint.observation) &&
+                                                        CheryHandoff.matchesStartup(endpoint, client.currentEndpoint, selectedPeer) &&
+                                                        wifiConnector?.currentNetwork == joinedNetwork &&
+                                                        wifiJoins.recordFailedStartup(startupBinding, selectedPeer)
+                                                    ) {
+                                                        appendLog("BT-RECOVERY evidence=carwith_startup link=${startupBinding.linkId}")
+                                                    }
                                                     appendLog(
                                                         "SESSION: 本轮车机交互统计 forceKeyFrame=$forceKeyFrameCount requestUI=$requestUiCount " +
                                                             "触摸报文=$touchLogCount 媒体键释放=$consumerReleaseCount",

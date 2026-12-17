@@ -69,6 +69,7 @@ class Iap2SenderSessionTest {
         assertEquals(2, endpoint.securityType)
         assertEquals(49152, endpoint.airPlayPort)
         assertEquals("mock-device-id", endpoint.deviceIdentifier)
+        assertEquals(endpoint.deviceIdentifier, endpoint.startSessionDeviceId)
         assertNotNull(endpoint.publicKey)
         assertEquals(listOf("192.168.49.1", "fd00::1"), endpoint.ipAddresses)
         assertEquals("MockCarPlay", endpoint.receiverSignals.name)
@@ -322,6 +323,7 @@ class Iap2SenderSessionTest {
         val phaseOne = session.run(timeoutMillis = 10_000L)
         // 车机声明不发 0x4301：Phase 1 必须立即返回空端点，而不是白等 3s 窗口
         assertTrue(phaseOne.ipAddresses.isEmpty())
+        assertNull(phaseOne.startSessionDeviceId)
 
         val pump = Thread({ session.pumpIncomingForever() }, "phone-pump")
         pump.isDaemon = true
@@ -334,6 +336,7 @@ class Iap2SenderSessionTest {
         assertEquals(49152, late.airPlayPort)
         assertEquals(listOf("192.168.49.1", "fd00::1"), late.ipAddresses)
         assertEquals("mock-device-id", late.deviceIdentifier)
+        assertEquals(late.deviceIdentifier, late.startSessionDeviceId)
         assertEquals(phaseOne.receiverSignals, late.receiverSignals)
 
         phoneChannel.close()

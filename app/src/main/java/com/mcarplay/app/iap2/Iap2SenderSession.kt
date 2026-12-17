@@ -109,6 +109,8 @@ class Iap2SenderSession(
         val btLinkId: Long? = null,
         /** 仅供本轮热点上重新发现端点。蓝牙已断，不能按正常 Phase 1 成功进入保活。 */
         val closedBeforeEndpoint: Boolean = false,
+        /** 完整 0x4301 中的原始身份。mDNS 合并或网关推断不能补出这份证据。 */
+        val startSessionDeviceId: String? = null,
     )
 
     private val parser = Iap2Csm.Parser()
@@ -1188,17 +1190,21 @@ class Iap2SenderSession(
                     "security=${fromSession.securityType} psk=${if (fromSession.passphrase.isEmpty()) "(空)" else "***"}",
             )
         }
+        val port = params[2]?.value?.asU32() ?: 0
+        val deviceId = params[3]?.value?.asStringOrEmpty()
+        val version = params[5]?.value?.asStringOrEmpty()
         return CarPlayEndpoint(
             ssid = ap?.ssid ?: "",
             passphrase = ap?.passphrase ?: "",
             channel = ap?.channel ?: 0,
             securityType = ap?.securityType ?: 0,
-            airPlayPort = params[2]?.value?.asU32() ?: 0,
-            deviceIdentifier = params[3]?.value?.asStringOrEmpty(),
+            airPlayPort = port,
+            deviceIdentifier = deviceId,
             publicKey = params[4]?.value?.asStringOrEmpty(),
-            sourceVersion = params[5]?.value?.asStringOrEmpty(),
+            sourceVersion = version,
             ipAddresses = addresses,
             receiverSignals = receiverSignals,
+            startSessionDeviceId = deviceId?.takeIf { port in 1..65535 && addresses.isNotEmpty() && !version.isNullOrBlank() },
         )
     }
 

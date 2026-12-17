@@ -8,7 +8,9 @@ import java.util.concurrent.TimeUnit
  * 0x5703 先入网，0x4301 可以随时接上同一次请求（包括确认框、重试和手动兜底）。
  * 登记和取消只持有短锁。系统网络、进程绑定及其清理由后台线程串行操作。
  */
-internal class WifiJoinCoordinator {
+internal class WifiJoinCoordinator(
+    private val selectionRevision: () -> Long = { 0L },
+) {
     private val workerLock = Any()
     private var active: Attempt? = null
     private val declinedByLink = mutableMapOf<Long, String>()
@@ -19,9 +21,11 @@ internal class WifiJoinCoordinator {
         val linkId: Long,
         val ssid: String,
         val networkHandle: Long,
+        val endpointClaimed: Boolean = false,
+        val selection: Long = 0L,
     ) {
         // 仅在协调器锁内访问。替换凭据或取消本轮时，随 lastBinding 一起失效。
-        internal var failedHandoffPeer: String? = null
+        internal var recoveryPeer: String? = null
     }
 
     @Volatile
@@ -31,6 +35,7 @@ internal class WifiJoinCoordinator {
     internal class Attempt(
         val wifi: WifiConfiguration,
         internal var continuation: ((Boolean) -> Unit)?,
+        val selection: Long,
     ) {
         private val stopped = CountDownLatch(1)
         var networkHandle: Long? = null
@@ -47,7 +52,7 @@ internal class WifiJoinCoordinator {
         ssid: String,
         timeoutMs: Long,
     ): Binding? {
-        fun matching() = lastBinding?.takeIf { it.linkId == linkId && it.ssid == ssid }
+        fun matching() = lastBinding?.takeIf { !it.endpointClaimed && it.linkId == linkId && it.ssid == ssid }
         val pending =
             synchronized(this) {
                 val attempt = active ?: return matching()
@@ -69,17 +74,41 @@ internal class WifiJoinCoordinator {
         binding: Binding,
         peer: String,
     ) {
-        if (lastBinding === binding) binding.failedHandoffPeer = peer
+        if (lastBinding === binding && !binding.endpointClaimed) binding.recoveryPeer = peer
+    }
+
+    /** 真实 0x4301 消费了入网结果。它不能再参与早断发现，只能给同一轮的启动失败留凭据。 */
+    @Synchronized
+    fun endpointBinding(
+        linkId: Long?,
+        ssid: String,
+        networkHandle: Long?,
+    ): Binding? =
+        lastBinding?.takeIf {
+            it.endpointClaimed && it.linkId == linkId && it.ssid == ssid && it.networkHandle == networkHandle
+        }
+
+    @Synchronized
+    fun recordFailedStartup(
+        binding: Binding,
+        peer: String,
+    ): Boolean {
+        if (lastBinding !== binding || !binding.endpointClaimed || binding.recoveryPeer != null) return false
+        binding.recoveryPeer = peer
+        return true
     }
 
     @Synchronized
-    fun hasFailedHandoff(
+    fun hasRecoveryEvidence(
         peer: String,
         ssid: String?,
         networkHandle: Long?,
     ): Boolean {
         val binding = lastBinding ?: return false
-        return binding.ssid == ssid && binding.networkHandle == networkHandle && binding.failedHandoffPeer.equals(peer, true)
+        return binding.selection == selectionRevision() &&
+            binding.ssid == ssid &&
+            binding.networkHandle == networkHandle &&
+            binding.recoveryPeer.equals(peer, true)
     }
 
     /** 在回答弹窗时记录，不能等工作线程退出，此时另一条链路可能已开始加入。 */
@@ -142,7 +171,7 @@ internal class WifiJoinCoordinator {
         }
         if (linkId != null) declinedByLink.remove(linkId)
         lastBinding = null
-        val attempt = Attempt(wifi, onBound ?: previous?.continuation)
+        val attempt = Attempt(wifi, onBound ?: previous?.continuation, selectionRevision())
         active = attempt
         return { execute(attempt, join) }
     }
@@ -164,8 +193,15 @@ internal class WifiJoinCoordinator {
                             active = null
                             val linkId = attempt.wifi.btLinkId
                             val network = attempt.networkHandle
-                            if (bound && network != null && linkId != null && attempt.continuation == null && linkId !in declinedByLink) {
-                                lastBinding = Binding(linkId, attempt.wifi.ssid, network)
+                            if (bound && network != null && linkId != null && linkId !in declinedByLink) {
+                                lastBinding =
+                                    Binding(
+                                        linkId,
+                                        attempt.wifi.ssid,
+                                        network,
+                                        endpointClaimed = attempt.continuation != null,
+                                        selection = attempt.selection,
+                                    )
                             }
                             attempt.cancel()
                             attempt.continuation
