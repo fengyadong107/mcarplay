@@ -27,6 +27,10 @@ internal class DiscoveryStats(
         if (stoppedMs == null) stoppedMs = nowMs() - requestedAt
     }
 
+    /** 只对已冻结的轮次判定。解析、验收和拒绝前必有 found，不能把它们当成未发现。 */
+    @Synchronized
+    fun stoppedWithoutService(): Boolean = stoppedMs != null && startedMs >= 0 && !startFailed && found == 0
+
     @Synchronized
     fun startFailed(code: Int?) {
         if (stoppedMs != null) return

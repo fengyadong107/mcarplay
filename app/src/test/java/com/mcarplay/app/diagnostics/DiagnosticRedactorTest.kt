@@ -27,6 +27,7 @@ class DiagnosticRedactorTest {
                 "BT-RECOVERY trigger=MANUAL acl=UNKNOWN\n" +
                 "BT-RECOVERY phase=stall earlyCloseMs=490\n" +
                 "BT-RECOVERY state=WAITING wifiBound=true\n" +
+                "HANDOFF: link=1 nsd=no_service nsdMs=1500 round=2\n" +
                 "HANDOFF: link=1 result=discovery_unresolved elapsedMs=3000\n" +
                 "HANDOFF: link=1 result=revalidation_failed elapsedMs=3100\n" +
                 "HANDOFF: link=1 nsd=resolve_failed nsdMs=3000 startedMs=11 firstFoundMs=31 firstResolvedMs=-1 " +

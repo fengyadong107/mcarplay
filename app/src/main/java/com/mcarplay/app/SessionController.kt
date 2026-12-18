@@ -58,6 +58,7 @@ import com.mcarplay.app.media.MediaSessionsState
 import com.mcarplay.app.net.AirPlayFeatures
 import com.mcarplay.app.net.CarPlayCtrlAdvertiser
 import com.mcarplay.app.net.CarPlayServiceBrowser
+import com.mcarplay.app.net.CheryDiscovery
 import com.mcarplay.app.net.CheryHandoff
 import com.mcarplay.app.net.CtrlInviteGate
 import com.mcarplay.app.net.EndpointHosts
@@ -3771,27 +3772,16 @@ object SessionController {
             }
         }
         val browser =
-            CarPlayServiceBrowser(
-                context,
-                log = {},
-                rejection = { info ->
-                    var reason = "no_address"
-                    if (candidate(info) { reason = it } == null) reason else null
-                },
-            )
-        try {
-            browser.start()
-            val deadline = SystemClock.uptimeMillis() + ENDPOINT_RESOLVE_WAIT_MS
-            while (current() && SystemClock.uptimeMillis() < deadline && browser.awaitEndpoint(100) == null) {
-                if (Thread.currentThread().isInterrupted) return
-            }
-        } catch (error: RuntimeException) {
-            appendLog("WIFI: 车机服务发现失败（${error.javaClass.simpleName}），继续等待蓝牙回连")
-        } finally {
-            // 与解析成功写入互斥，冻结本轮后再读最终结果，避免截止瞬间漏接。
-            browser.stop()
-            appendLog("HANDOFF: link=$id ${browser.discoverySummary()}")
-        }
+            CheryDiscovery.discover(id, ENDPOINT_RESOLVE_WAIT_MS, ::current, ::appendLog) {
+                CarPlayServiceBrowser(
+                    context,
+                    log = {},
+                    rejection = { info ->
+                        var reason = "no_address"
+                        if (candidate(info) { reason = it } == null) reason else null
+                    },
+                )
+            } ?: return note(if (Thread.currentThread().isInterrupted || !current()) "superseded" else "discovery_unavailable")
         if (!current()) return note("superseded")
         val matched = browser.awaitEndpoint(0)
         if (matched == null) {

@@ -100,13 +100,20 @@ class CarPlayServiceBrowser(
         start(serviceType)
     }
 
-    @Synchronized
     fun stop() {
-        val listener = discoveryListener ?: return
-        discoveryStats?.stop()
+        stopAndCheckNoService()
+    }
+
+    /** 与缓存提交互斥。只有正常发出停止请求且本轮确实没有服务，才允许交接路径补扫。 */
+    @Synchronized
+    internal fun stopAndCheckNoService(): Boolean {
+        val listener = discoveryListener ?: return false
+        val stats = discoveryStats
+        stats?.stop()
         discoveryListener = null
-        runCatching { nsdManager.stopServiceDiscovery(listener) }
+        val stopped = runCatching { nsdManager.stopServiceDiscovery(listener) }.isSuccess
         log("$TAG: 停止发现")
+        return stopped && stats?.stoppedWithoutService() == true
     }
 
     // 每轮发现一个新监听器：stopServiceDiscovery 是异步的，旧监听器未注销前复用会抛「listener already in use」
