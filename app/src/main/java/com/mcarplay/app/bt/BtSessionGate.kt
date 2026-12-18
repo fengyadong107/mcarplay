@@ -22,7 +22,7 @@ object BtSessionGate {
     // 只保留每个地址最新链路的恢复资格。登记本身不影响出站，直到该链路确认早断。
     private val handoffs = mutableMapOf<String, Handoff>()
 
-    /** 绑定与发现各 3 秒，连接和两轮 Pair Verify 各 2 秒。不得重置出站预算或下车守卫。 */
+    /** 绑定、发现（含空扫补试）、连接与验证共享 12 秒。不得重置出站预算或下车守卫。 */
     private const val HANDOFF_LIMIT_MS = 12_000L
 
     internal class Handoff(

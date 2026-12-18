@@ -11,13 +11,19 @@ internal class CheryProfileRetry(
 ) {
     enum class Trigger { AUTO, MANUAL }
 
+    class Request(
+        val trigger: Trigger,
+        val queuedAt: Long,
+    )
+
     private var observed: Long? = null
     private var automaticUsed = false
-    private var queued: Trigger? = null
-    private var queuedAt = 0L
+    private var queued: Request? = null
     private var running = false
     private var disconnectedAt: Long? = null
     private var quietUntil = 0L
+    private var beforeRecovery: BtAclTracker.Observation? = null
+    private var aclTrigger: Trigger? = null
 
     @Synchronized
     fun stalled(
@@ -27,8 +33,7 @@ internal class CheryProfileRetry(
         if (revision != incoming() || running || queued != null) return false
         observed = revision
         if (automaticUsed || !allowAutomatic) return false
-        queuedAt = now()
-        queued = Trigger.AUTO
+        queued = Request(Trigger.AUTO, now())
         return true
     }
 
@@ -36,36 +41,49 @@ internal class CheryProfileRetry(
     fun clearStall() {
         observed = null
         queued = null
+        aclTrigger = null
     }
 
     @Synchronized
-    fun available() = observed == incoming() && !running && queued == null && now() >= quietUntil
+    fun queuedRequest() = queued
+
+    /** 只丢弃筛选候选前已排队的请求，避免旧离线快照取消刚上线时用户投递的新请求。 */
+    @Synchronized
+    fun pauseProbes(beforeProbe: Request?) {
+        if (queued === beforeProbe || BtAclTracker.observe(address)?.connected == false) queued = null
+    }
+
+    @Synchronized
+    fun available() =
+        observed == incoming() && !running && queued == null && now() >= quietUntil && BtAclTracker.observe(address)?.connected != false
 
     /** 和 UI 投递互斥。已经接下的请求优先于拨号，进入拨号后只由下次快断重新开放。 */
     @Synchronized
     fun beginDial(): Boolean {
         if (running || queued != null || remainingMs() > 0) return false
         observed = null
+        aclTrigger = null
         return true
     }
 
     @Synchronized
     fun request(): Boolean {
         if (!available()) return false
-        queuedAt = now()
-        queued = Trigger.MANUAL
+        queued = Request(Trigger.MANUAL, now())
         return true
     }
 
     @Synchronized
     fun begin(): Trigger? {
-        val trigger = queued ?: return null
+        val request = queued ?: return null
         queued = null
-        if (observed != incoming() || now() - queuedAt >= QUEUE_TIMEOUT_MS) return null
+        if (observed != incoming() || now() - request.queuedAt >= QUEUE_TIMEOUT_MS) return null
         automaticUsed = true
         running = true
         disconnectedAt = null
-        return trigger
+        beforeRecovery = BtAclTracker.observe(address)
+        aclTrigger = request.trigger
+        return request.trigger
     }
 
     @Synchronized
@@ -84,11 +102,49 @@ internal class CheryProfileRetry(
     fun complete() {
         running = false
         quietUntil = if (disconnectedAt == null) 0L else now() + RETURN_MS
+        if (disconnectedAt == null) aclTrigger = null
+    }
+
+    /** 只在本轮既有静默窗内观察，既不等待广播也不把 A2DP 请求受理当成 ACL 重建。 */
+    @Synchronized
+    fun takeAclReport(): String? {
+        val trigger = aclTrigger ?: return null
+        val start = disconnectedAt ?: return null
+        if (running) return null
+        val expired = now() >= quietUntil
+        val cycle = BtAclTracker.observe(address)?.lastRebuild
+        // 入站先于轮询时，只承认入站前已经完成的重建。同毫秒的旧广播也不能跨操作复用。
+        val rebuilt =
+            cycle != null &&
+                cycle !== beforeRecovery?.lastRebuild &&
+                cycle.lostAt != beforeRecovery?.downSince &&
+                cycle.lostAt >= start &&
+                cycle.restoredAt < quietUntil &&
+                cycle.inboundRevision == observed
+        val superseded = observed != incoming()
+        if (!rebuilt && !expired && !superseded) return null
+        aclTrigger = null
+        if (!rebuilt && superseded) return null
+        val status =
+            when {
+                rebuilt -> "REBUILT"
+                // 只保留最近一次断连。窗外的新记录可能已覆盖窗内的重建，不能断言未观察到。
+                cycle != null && cycle.restoredAt >= quietUntil -> "UNKNOWN"
+                else -> "NO_REBUILD_OBSERVED"
+            }
+        return "BT-RECOVERY trigger=$trigger acl=$status"
     }
 
     /** 不受普通探测的 ACL 唤醒影响；回连线程始终可以接管。 */
     @Synchronized
     fun remainingMs(): Long = (quietUntil - now()).coerceAtLeast(0)
+
+    /** 筛选设备期间静默窗可能刚好到期。下一次拨号或恢复覆盖本轮状态前，先取走诊断。 */
+    fun quietBeforeDial(publish: (String) -> Unit): Long {
+        val quiet = remainingMs()
+        if (quiet == 0L) takeAclReport()?.let(publish)
+        return quiet
+    }
 
     /** 只为本次操作期间的目标 ACL 短断补足等待，不能反复延期或改变其它下车事件。 */
     @Synchronized

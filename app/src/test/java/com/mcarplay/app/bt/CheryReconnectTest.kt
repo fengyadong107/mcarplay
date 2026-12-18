@@ -108,7 +108,7 @@ class CheryReconnectTest {
             assertFalse(recovered.waiting(car))
             assertFalse(recovered.finished(car, 470))
             assertTrue(recovered.finished(car, 510))
-            assertEquals(6_000L, recovered.remainingMillis(car))
+            assertEquals(30_000L, recovered.remainingMillis(car))
             assertNull(session.probe(null, null))
             val restored = checkNotNull(session.probe(car, Mode.CONFIRMED) { error("duplicate profile setup") })
             assertFalse(restored.waiting(car))
@@ -153,7 +153,7 @@ class CheryReconnectTest {
         active.finished(car, 495, signals.backoff(active))
         assertTrue(active.confirmedStall)
         signals.wake(automatic = true)
-        assertEquals(6_000L, active.remainingMillis(car))
+        assertEquals(30_000L, active.remainingMillis(car))
     }
 
     @Test
@@ -247,12 +247,15 @@ class CheryReconnectTest {
         plan.observeInbound(BtSessionGate.inboundRevision)
         assertFalse(plan.finished(car, 490))
         assertTrue(plan.finished(car, 492, CountDownLatch(1)))
-        assertEquals(6_000L, plan.remainingMillis(car))
-        requireNotNull(server.accept(server.generation, car) {}).close()
+        assertEquals(30_000L, plan.remainingMillis(car))
+        requireNotNull(server.accept(server.generation, car) {}).use {
+            assertTrue(it.isCurrent)
+            assertTrue(BtSessionGate.dialBlocked(car))
+        }
         plan.observeInbound(BtSessionGate.inboundRevision)
         assertFalse(plan.confirmedStall)
-        assertEquals(6_000L, plan.remainingMillis(car))
-        now += 6_000
+        assertEquals(30_000L, plan.remainingMillis(car))
+        now += 30_000
         assertFalse(plan.finished(car, 490))
         assertFalse(plan.confirmedStall)
         assertFalse(plan.finished(car, 492))
@@ -274,15 +277,15 @@ class CheryReconnectTest {
     }
 
     @Test
-    fun twoShortRetryIntervalsThenInfrequentProbesAndOnlyOnePrompt() {
+    fun confirmedCarYieldsThirtySecondsAfterSecondFastCloseAndPromptsOnlyOnce() {
         assertFalse(plan.finished(other, 510))
         assertFalse(plan.finished(car, 508))
         assertFalse(plan.waiting(car))
         now += 3_496
         assertTrue(plan.finished(car, 496))
         assertFalse(plan.waiting(other))
-        for (delay in listOf(6_000L, 6_000L, 30_000L, 30_000L)) {
-            now += delay - 1
+        repeat(4) {
+            now += 29_999
             assertTrue(plan.waiting(car))
             now++
             assertFalse(plan.waiting(car))
@@ -294,6 +297,19 @@ class CheryReconnectTest {
         assertFalse(plan.finished(car, 510))
         assertFalse(plan.finished(car, 496))
         assertTrue(plan.waiting(car))
+    }
+
+    @Test
+    fun observerStillGetsTwoShortRetryIntervalsBeforeSlowProbes() {
+        val observer = CheryReconnect(car, Mode.OBSERVE_ONLY) { now }
+        repeat(2) { assertFalse(observer.finished(car, 500)) }
+        for (delay in listOf(6_000L, 6_000L, 30_000L, 30_000L)) {
+            observer.finished(car, 500, log = logs::add)
+            assertEquals(delay, observer.remainingMillis(car))
+            now += delay
+            assertFalse(observer.waiting(car))
+        }
+        assertEquals(2, logs.size)
     }
 
     @Test
@@ -327,25 +343,7 @@ class CheryReconnectTest {
     }
 
     @Test
-    fun december17AclFlapsWithoutPausingDoNotShortenTheSixSixThirtySecondBackoff() {
-        replayDecember17(pauseWhenOffline = false)
-        now = 51_067
-        assertTrue(plan.waiting(car))
-        now = 65_453
-        assertFalse(plan.waiting(car))
-    }
-
-    @Test
-    fun december17ProbesPausedOutsideTheSelfLinkTailCanResumeOnce() {
-        replayDecember17(pauseWhenOffline = true)
-        now = 51_067
-        assertFalse(plan.waiting(car))
-        now += 495
-        plan.finished(car, 495)
-        assertEquals(30_000L, plan.remainingMillis(car))
-    }
-
-    private fun replayDecember17(pauseWhenOffline: Boolean) {
+    fun december17RepeatedAclFlapsCannotAdvanceTheNextDialEvenWhenProbesPause() {
         val probes = OutboundProbePolicy()
         probes.arm(now, OutboundProbePolicy.USER_WINDOW_MILLIS)
         val signals = CheryReconnect.Signals()
@@ -363,39 +361,31 @@ class CheryReconnectTest {
         fun flap(
             down: Long,
             up: Long,
-            due: Long,
+            insideTail: Boolean,
         ) {
             now = down
             BtAclTracker.record(car, false, now)
-            assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
-            assertEquals(due - now, plan.remainingMillis(car))
+            assertEquals(insideTail, probes.shouldProbe(BtAclTracker.observe(car), now))
+            assertEquals(49_142 - now, plan.remainingMillis(car))
+            val wake = signals.paused()
             now = up
             BtAclTracker.record(car, true, now)
             probes.arm(now, OutboundProbePolicy.USER_WINDOW_MILLIS)
             signals.wake(automatic = true)
-            assertEquals((due - now).coerceAtLeast(0), plan.remainingMillis(car))
+            assertEquals(0L, wake.count)
+            assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
+            assertEquals((49_142 - now).coerceAtLeast(0), plan.remainingMillis(car))
         }
 
         BtAclTracker.record(car, true, now)
         closed(15_009)
         closed(18_647)
-        flap(23_360, 26_790, 25_142)
-        closed(26_929)
-        flap(31_650, 34_810, 33_424)
-        closed(34_958)
-        flap(39_750, 42_890, 65_453)
-        now = 43_018
-        assertTrue(plan.waiting(car))
-        // 跳过 43 秒的拨号后，下一次掉线已在 10 秒尾窗外，区分 worker 是否实际轮询到暂停。
-        now = 47_750
-        BtAclTracker.record(car, false, now)
-        val paused = pauseWhenOffline && !probes.shouldProbe(BtAclTracker.observe(car), now)
-        assertEquals(pauseWhenOffline, paused)
-        now = 50_930
-        BtAclTracker.record(car, true, now)
-        probes.arm(now, OutboundProbePolicy.USER_WINDOW_MILLIS)
-        signals.wake(automatic = true)
-        assertEquals(if (paused) 0L else 14_523L, plan.remainingMillis(car, probeResumed = paused))
+        flap(23_360, 26_790, insideTail = true)
+        flap(31_650, 34_810, insideTail = false)
+        flap(39_750, 42_890, insideTail = false)
+        flap(47_750, 50_930, insideTail = false)
+        closed(51_067)
+        assertEquals(30_000L, plan.remainingMillis(car))
     }
 
     @Test
@@ -413,13 +403,13 @@ class CheryReconnectTest {
         val guard = AclLossGuard(car)
         now += 3_000
         assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
-        assertEquals(3_000L, plan.remainingMillis(car))
+        assertEquals(27_000L, plan.remainingMillis(car))
         // 4 秒时若仍未恢复，原有守卫必须能结束会话。若已重连，旧守卫应失效。
         now += 1_000
         assertTrue(guard.shouldEndSession())
         BtAclTracker.record(car, true, now)
         assertFalse(guard.shouldEndSession())
-        assertEquals(2_000L, plan.remainingMillis(car))
+        assertEquals(26_000L, plan.remainingMillis(car))
     }
 
     @Test
@@ -450,7 +440,7 @@ class CheryReconnectTest {
     }
 
     @Test
-    fun reportedLossAt10884msIsPrecededByARealRetryButMissingThatRetryNeverOverridesAclPolicy() {
+    fun reportedLossAt10884msStopsProbingOutsideTheUnextendedSelfLinkTail() {
         val probes = OutboundProbePolicy()
         val start = now
         probes.arm(start, OutboundProbePolicy.USER_WINDOW_MILLIS)
@@ -464,37 +454,26 @@ class CheryReconnectTest {
         assertTrue(plan.waiting(car))
         now += 3_000
         assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
-        assertFalse(plan.waiting(car))
-        val noRetry = OutboundProbePolicy()
-        noRetry.arm(start, OutboundProbePolicy.USER_WINDOW_MILLIS)
-        noRetry.beginSelfLinkChange(start)
-        noRetry.endSelfLinkChange(start)
-        probes.beginSelfLinkChange(now)
-        probes.endSelfLinkChange(now)
-        now += 500
-        assertFalse(plan.finished(car, 500))
+        assertEquals(24_000L, plan.remainingMillis(car))
         now = start + 10_884
         BtAclTracker.record(car, false, now)
-        assertFalse(noRetry.shouldProbe(BtAclTracker.observe(car), now))
-        assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
-        assertEquals(2_112L, plan.remainingMillis(car))
+        assertFalse(probes.shouldProbe(BtAclTracker.observe(car), now))
+        assertEquals(19_612L, plan.remainingMillis(car))
         assertFalse(probes.shouldProbe(BtAclTracker.observe(car), start + OutboundProbePolicy.USER_WINDOW_MILLIS))
     }
 
     @Test
-    fun onlyOneReturnFromPausedProbesCanShortenAContinuousFastCloseStreak() {
+    fun december18OnlyManualWakeCanShortenTheBackoffAndOnlyOncePerTap() {
         val probes = OutboundProbePolicy()
         probes.arm(now, OutboundProbePolicy.USER_WINDOW_MILLIS)
         BtAclTracker.record(car, true, now)
-        repeat(4) {
-            now += plan.remainingMillis(car)
-            probes.beginSelfLinkChange(now)
-            probes.endSelfLinkChange(now)
-            now += 500
-            plan.finished(car, 500, log = logs::add)
-        }
+        val signals = CheryReconnect.Signals()
+        assertFalse(plan.finished(car, 465))
+        probes.beginSelfLinkChange(now)
+        probes.endSelfLinkChange(now)
+        now += 537
+        assertTrue(plan.finished(car, 537, signals.backoff(plan), logs::add))
         assertEquals(30_000L, plan.remainingMillis(car))
-        assertEquals(2, logs.size)
         now += 11_000
         BtAclTracker.record(car, false, now)
         assertFalse(probes.shouldProbe(BtAclTracker.observe(car), now))
@@ -503,24 +482,14 @@ class CheryReconnectTest {
         BtAclTracker.record(car, true, now)
         assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
         assertFalse(guard.shouldEndSession())
-        assertEquals(0L, plan.remainingMillis(car, probeResumed = true))
-        probes.beginSelfLinkChange(now)
-        probes.endSelfLinkChange(now)
-        now += 496
-        assertFalse(plan.finished(car, 496))
-        assertEquals(30_000L, plan.remainingMillis(car))
-        now += 1_000
-        BtAclTracker.record(car, false, now)
-        assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
-        assertEquals(29_000L, plan.remainingMillis(car))
-        now += 10_000
-        BtAclTracker.record(car, false, now)
-        assertFalse(probes.shouldProbe(BtAclTracker.observe(car), now))
-        now += 2_000
-        BtAclTracker.record(car, true, now)
-        assertTrue(probes.shouldProbe(BtAclTracker.observe(car), now))
-        assertEquals(17_000L, plan.remainingMillis(car, probeResumed = true))
-        now += 17_000
+        signals.wake(automatic = true)
+        assertEquals(17_000L, plan.remainingMillis(car))
+        signals.wake(automatic = false)
         assertFalse(plan.waiting(car))
+        now += 496
+        assertFalse(plan.finished(car, 496, signals.backoff(plan), logs::add))
+        assertEquals(1, logs.size)
+        signals.wake(automatic = true)
+        assertEquals(30_000L, plan.remainingMillis(car))
     }
 }

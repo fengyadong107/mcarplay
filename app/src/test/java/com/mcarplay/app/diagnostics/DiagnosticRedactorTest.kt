@@ -22,6 +22,9 @@ class DiagnosticRedactorTest {
         val summary =
             "BT-RECOVERY trigger=AUTO phase=start\n" +
                 "BT-RECOVERY trigger=AUTO result=REQUESTED elapsedMs=120\n" +
+                "BT-RECOVERY trigger=AUTO acl=NO_REBUILD_OBSERVED\n" +
+                "BT-RECOVERY trigger=MANUAL acl=REBUILT\n" +
+                "BT-RECOVERY trigger=MANUAL acl=UNKNOWN\n" +
                 "BT-RECOVERY phase=stall earlyCloseMs=490\n" +
                 "BT-RECOVERY state=WAITING wifiBound=true\n" +
                 "HANDOFF: link=1 result=discovery_unresolved elapsedMs=3000\n" +

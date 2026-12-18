@@ -423,8 +423,7 @@ class Iap2BluetoothClient(
         )
     }
 
-    private fun manualRetry(): CheryProfileRetry? =
-        profileRetry?.takeIf { it.available() && retryAllowed(it) && BtAclTracker.observe(it.address)?.connected != false }
+    private fun manualRetry(): CheryProfileRetry? = profileRetry?.takeIf { it.available() && retryAllowed(it) }
 
     internal fun canRetryCarConnection(): Boolean = manualRetry() != null
 
@@ -619,8 +618,8 @@ class Iap2BluetoothClient(
             log("BT-RECOVERY trigger=$trigger phase=start")
             val result = selfLinkChange { BtProfiles.recoverCar(context, device, manual, retry::disconnectAccepted, ::eligible) }
             val elapsed = SystemClock.elapsedRealtime() - started
-            log("BT-RECOVERY trigger=$trigger result=$result elapsedMs=$elapsed")
             if (!eligible()) return
+            log("BT-RECOVERY trigger=$trigger result=$result elapsedMs=$elapsed")
             val state =
                 when (result) {
                     CarProfileRecovery.Result.REQUESTED -> RecoveryState.WAITING
@@ -674,7 +673,18 @@ class Iap2BluetoothClient(
         fun current(): Boolean =
             currentTarget() && selected != null && TargetDevicePrefs.learnedChery450(context, selected.address) != false
 
+        fun publishAclReport(report: String) {
+            if (selected != null &&
+                TargetDevicePrefs.matches(selected, targetProvider()?.address) &&
+                profileRetry === retry &&
+                isCurrent(myGeneration)
+            ) {
+                log(report)
+            }
+        }
+
         while (isCurrent(myGeneration)) {
+            retry?.takeAclReport()?.let(::publishAclReport)
             // 静默降噪（2026-10-10 用户实测后启用）——会话期间完全静默，不产生任何连接尝试/日志：
             //  - 已接受回连：接收端正在连我们（两条 RFCOMM 会互相踩；Audi 实测双会话混乱）
             //  - sessionActive：CarPlay 会话已建立（已拿到端点）——与其它接收端的连接尝试全部暂停
@@ -714,11 +724,11 @@ class Iap2BluetoothClient(
             // 车机 ACL 已断开且没有会话时不再主动连（2026-11-03/04 奇瑞整夜每分钟探测一次）。
             // 车机重新上电时 ACL 连上，CarBluetoothReceiver 会重新拉起会话。
             val wake = if (chery != null) retrySignals.paused() else null
+            val beforeProbe = retry?.queuedRequest()
             val now = SystemClock.elapsedRealtime()
             val candidates = bonded.filter { probeAllowed(it, now) }
             if (candidates.isEmpty()) {
-                // 暂停探测时不保留排队请求：按钮恢复可用，下次确认卡住后再重新请求。
-                retry?.clearStall()
+                retry?.pauseProbes(beforeProbe)
                 if (!probePaused) {
                     probePaused = true
                     log("BT-C: 车机蓝牙未连接且无会话——暂停主动探测（车机蓝牙连上或再次点「连接」后恢复）")
@@ -726,13 +736,12 @@ class Iap2BluetoothClient(
                 sleepQuietly(PROBE_IDLE_POLL_MILLIS, wake)
                 continue
             }
-            val probeResumed = probePaused
             if (probePaused) {
                 probePaused = false
                 log("BT-C: 恢复主动探测")
             }
             val inboundBeforeDial = BtSessionGate.inboundRevision
-            val quiet = retry?.remainingMs() ?: 0L
+            val quiet = retry?.quietBeforeDial(::publishAclReport) ?: 0L
             if (quiet > 0) {
                 sleepQuietly(minOf(quiet, RETRY_DELAY_MILLIS))
                 continue
@@ -745,7 +754,7 @@ class Iap2BluetoothClient(
                     recoverProfiles(retry, trigger, candidates.single(), ::current)
                     continue
                 }
-                val remaining = chery.remainingMillis(candidates.single().address, probeResumed)
+                val remaining = chery.remainingMillis(candidates.single().address)
                 if (remaining > 0) {
                     // 最长 3 秒复核 ACL，保留下车守卫原有的 4 秒间隔。回连在独立线程直接接管。
                     sleepQuietly(minOf(remaining, RETRY_DELAY_MILLIS), chery.retrySignal)

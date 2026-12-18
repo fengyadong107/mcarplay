@@ -36,7 +36,6 @@ internal class CheryReconnect(
 
     private var attempted = false
     private var fastCloses = 0
-    private var resumedEarly = false
     private var lastInbound = BtSessionGate.inboundRevision
     private var nextDialAt = 0L
     private var prompted = false
@@ -48,7 +47,6 @@ internal class CheryReconnect(
     fun observeInbound(revision: Long) {
         if (revision != lastInbound) {
             fastCloses = 0
-            resumedEarly = false
             // 观察模式的旧信号也会被 ACL 释放，回连后不能再用它缩短已开始的等待。
             if (mode == Mode.OBSERVE_ONLY) retrySignal = null
         }
@@ -109,23 +107,13 @@ internal class CheryReconnect(
 
     fun waiting(peer: String): Boolean = remainingMillis(peer) > 0
 
-    fun remainingMillis(
-        peer: String,
-        probeResumed: Boolean = false,
-    ): Long {
+    fun remainingMillis(peer: String): Long {
         if (!address.equals(peer, true)) return 0
         val remaining = nextDialAt - now()
         val acl = BtAclTracker.observe(peer)
         if (remaining > 0 && retrySignal?.count != 0L) {
-            if (fastCloses < mode.threshold) return remaining
-            if (mode == Mode.CONFIRMED) {
-                // 出站后常伴随 ACL 断开又上线。只有实际暂停过探测再恢复在线才允许提前拨一次，
-                // 连续快断期间后续抖动都要等到原定时刻，不能每次 ACL 广播都抢先连入。
-                if (!probeResumed || acl?.connected != true || resumedEarly) return remaining
-                resumedEarly = true
-            } else if (acl === lastAcl) {
-                return remaining
-            }
+            // 暂停探测后的 ACL 上线也可能只是抖动。已确认车型始终等到原截止时间或手动唤醒。
+            if (mode == Mode.CONFIRMED || fastCloses < mode.threshold || acl === lastAcl) return remaining
         }
         if (fastCloses >= mode.threshold) lastAcl = acl
         nextDialAt = 0
@@ -146,14 +134,15 @@ internal class CheryReconnect(
             return false
         }
         if (++fastCloses < mode.threshold) return false
-        // 先给两次短重试，避免首轮等待跨过出站操作的 10 秒 ACL 尾窗。持续快断则让出 RFCOMM。
+        // 已确认的奇瑞连续两次快断后直接让出 RFCOMM。未知车型仍保留前两次短重试。
         val retries = fastCloses - mode.threshold
-        val delay = if (retries < SHORT_RETRIES) RETRY_MS else SLOW_RETRY_MS
+        val shortRetries = if (mode == Mode.OBSERVE_ONLY) SHORT_RETRIES else 0
+        val delay = if (retries < shortRetries) RETRY_MS else SLOW_RETRY_MS
         nextDialAt = now() + delay
         retrySignal = signal
         // 观察模式保留原 ACL 唤醒逻辑，拨号本身拉起的 ACL 不算新的唤醒事件。
         BtAclTracker.observe(peer)?.takeIf { it.connected }?.let { lastAcl = it }
-        if (retries == 0 || retries == SHORT_RETRIES) {
+        if (retries == 0 || retries == shortRetries) {
             log(
                 "BT-C: mode=$mode 连续 $fastCloses 次 iAP2 就绪前读端在 1 秒内关闭，" +
                     "等待车机回连，允许探测时每 ${delay / 1_000} 秒重试",
@@ -167,7 +156,6 @@ internal class CheryReconnect(
     fun reset() {
         nextDialAt = 0
         fastCloses = 0
-        resumedEarly = false
         retrySignal = null
         lastAcl = BtAclTracker.observe(address)
     }

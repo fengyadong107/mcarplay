@@ -1,6 +1,7 @@
 package com.mcarplay.app.bt
 
 import com.mcarplay.app.bt.CheryProfileRetry.Trigger
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,6 +13,189 @@ class CheryProfileRetryTest {
     private var now = 100L
     private var incoming = 0L
     private val retry = CheryProfileRetry(car, { now }, { incoming })
+
+    @After
+    fun clearAcl() = BtAclTracker.clear()
+
+    private fun beginRecovery() {
+        incoming = BtSessionGate.inboundRevision
+        assertTrue(retry.stalled(incoming, allowAutomatic = true))
+        assertEquals(Trigger.AUTO, retry.begin())
+    }
+
+    @Test
+    fun december18MediaRequestWithoutAclRebuildUsesOnlyTheExistingEightSecondWindow() {
+        val plan = CheryReconnect(car) { now }
+        plan.finished(car, 465)
+        plan.finished(car, 537)
+        BtAclTracker.record(car, true, now)
+        beginRecovery()
+        retry.disconnectAccepted(now)
+        retry.complete()
+        BtAclTracker.record("other", false, ++now)
+        BtAclTracker.record("other", true, ++now)
+        BtAclTracker.record(car, true, ++now)
+        now += 7_996
+        assertNull(retry.takeAclReport())
+        now++
+        assertEquals("BT-RECOVERY trigger=AUTO acl=NO_REBUILD_OBSERVED", retry.takeAclReport())
+        assertEquals(0L, retry.remainingMs())
+        assertEquals(22_000L, plan.remainingMillis(car))
+        // 08:08:29–32 的真实 ACL 断连不能追认 08:07:52 的媒体操作。
+        now += 29_000
+        BtAclTracker.record(car, false, now)
+        now += 3_000
+        BtAclTracker.record(car, true, now)
+        assertNull(retry.takeAclReport())
+    }
+
+    @Test
+    fun quietWindowExpiringDuringCandidateSelectionReportsOnceBeforeDialOrManualRecovery() {
+        incoming = BtSessionGate.inboundRevision
+        for (manual in listOf(false, true)) {
+            val attempt = CheryProfileRetry(car, { now }, { incoming })
+            assertTrue(attempt.stalled(incoming, allowAutomatic = true))
+            assertEquals(Trigger.AUTO, attempt.begin())
+            attempt.disconnectAccepted(now)
+            attempt.complete()
+            val reports = mutableListOf<String>()
+            now += 7_999
+            assertNull(attempt.takeAclReport())
+            assertEquals(1L, attempt.quietBeforeDial(reports::add))
+            assertTrue(reports.isEmpty())
+            now++
+            if (manual) assertTrue(attempt.request())
+            assertEquals(0L, attempt.quietBeforeDial(reports::add))
+            if (manual) assertEquals(Trigger.MANUAL, attempt.begin()) else assertTrue(attempt.beginDial())
+            assertEquals(listOf("BT-RECOVERY trigger=AUTO acl=NO_REBUILD_OBSERVED"), reports)
+            assertNull(attempt.takeAclReport())
+        }
+    }
+
+    @Test
+    fun pauseDropsQueuedRequestsWithoutRearmingAutomaticRecoveryOrDiscardingAclEvidence() {
+        beginRecovery()
+        retry.disconnectAccepted(now)
+        retry.complete()
+        BtAclTracker.record(car, false, ++now)
+        retry.pauseProbes(retry.queuedRequest())
+        BtAclTracker.record(car, true, ++now)
+        assertEquals("BT-RECOVERY trigger=AUTO acl=REBUILT", retry.takeAclReport())
+        now += retry.remainingMs()
+        assertFalse(retry.stalled(incoming, allowAutomatic = true))
+        assertTrue(retry.request())
+        val beforeProbe = retry.queuedRequest()
+        BtAclTracker.record(car, false, ++now)
+        BtAclTracker.record(car, true, ++now)
+        retry.pauseProbes(beforeProbe)
+        assertNull(retry.begin())
+        assertTrue(retry.available())
+        incoming++
+        assertFalse(retry.available())
+        assertFalse(retry.request())
+    }
+
+    @Test
+    fun newRequestIsCancelledIfTheTargetHasAlreadyGoneOfflineAgain() {
+        assertFalse(retry.stalled(incoming, allowAutomatic = false))
+        val beforeProbe = retry.queuedRequest()
+        BtAclTracker.record(car, true, now)
+        assertTrue(retry.request())
+        BtAclTracker.record(car, false, ++now)
+        retry.pauseProbes(beforeProbe)
+        assertNull(retry.begin())
+        assertFalse(retry.available())
+    }
+
+    @Test
+    fun targetRebuildBeforeInboundIsReportedOnceEvenWhenBothArriveBeforePolling() {
+        beginRecovery()
+        val commandAt = now
+        BtAclTracker.record(car.uppercase(), false, ++now)
+        retry.disconnectAccepted(commandAt)
+        retry.complete()
+        now += 3_000
+        BtAclTracker.record(car, true, now)
+        val server = BtSessionGate.Inbounds()
+        requireNotNull(server.accept(server.generation, car) {}).use {
+            incoming = BtSessionGate.inboundRevision
+            assertEquals("BT-RECOVERY trigger=AUTO acl=REBUILT", retry.takeAclReport())
+            assertNull(retry.takeAclReport())
+            assertEquals(5_000L, retry.remainingMs())
+            assertFalse(retry.available())
+        }
+    }
+
+    @Test
+    fun incomingBeforeAclRebuildRetiresTheOldObservation() {
+        beginRecovery()
+        retry.disconnectAccepted(now)
+        retry.complete()
+        BtAclTracker.record(car, false, ++now)
+        val server = BtSessionGate.Inbounds()
+        requireNotNull(server.accept(server.generation, car) {}).close()
+        incoming = BtSessionGate.inboundRevision
+        BtAclTracker.record(car, true, ++now)
+        assertNull(retry.takeAclReport())
+        now += 8_000
+        assertNull(retry.takeAclReport())
+    }
+
+    @Test
+    fun newerCycleAfterDeadlineCanObscureAnInWindowRebuild() {
+        beginRecovery()
+        retry.disconnectAccepted(now)
+        retry.complete()
+        now += 7_500
+        BtAclTracker.record(car, false, now)
+        BtAclTracker.record(car, true, ++now)
+        now += 1_000
+        BtAclTracker.record(car, false, now)
+        BtAclTracker.record(car, true, ++now)
+        assertEquals("BT-RECOVERY trigger=AUTO acl=UNKNOWN", retry.takeAclReport())
+        assertNull(retry.takeAclReport())
+        assertEquals(0L, retry.remainingMs())
+    }
+
+    @Test
+    fun olderLossAndReconnectionAtTheDeadlineDoNotCountButTheNextManualAttemptCanReport() {
+        beginRecovery()
+        BtAclTracker.record(car, false, now)
+        retry.disconnectAccepted(++now)
+        retry.complete()
+        BtAclTracker.record(car, true, ++now)
+        assertNull(retry.takeAclReport())
+        BtAclTracker.record(car, false, ++now)
+        now += retry.remainingMs()
+        BtAclTracker.record(car, true, now)
+        assertEquals("BT-RECOVERY trigger=AUTO acl=UNKNOWN", retry.takeAclReport())
+        assertTrue(retry.request())
+        assertEquals(Trigger.MANUAL, retry.begin())
+        retry.disconnectAccepted(now)
+        retry.complete()
+        assertNull(retry.takeAclReport())
+        BtAclTracker.record(car, false, ++now)
+        BtAclTracker.record(car, true, ++now)
+        assertEquals("BT-RECOVERY trigger=MANUAL acl=REBUILT", retry.takeAclReport())
+    }
+
+    @Test
+    fun rejectedAndRetiredOperationsPublishNoAclReport() {
+        beginRecovery()
+        retry.complete()
+        BtAclTracker.record(car, false, now)
+        BtAclTracker.record(car, true, now)
+        assertNull(retry.takeAclReport())
+        assertTrue(retry.request())
+        assertEquals(Trigger.MANUAL, retry.begin())
+        retry.disconnectAccepted(now)
+        retry.complete()
+        assertNull(retry.takeAclReport())
+        retry.clearStall()
+        BtAclTracker.record(car, false, ++now)
+        BtAclTracker.record(car, true, ++now)
+        assertNull(retry.takeAclReport())
+    }
 
     @Test
     fun twoEarlyClosesArmOneAutomaticCycleAndManualRetryDoesNotRearmIt() {
@@ -54,11 +238,12 @@ class CheryProfileRetryTest {
         retry.complete()
         now += 6_000
         signals.wake(automatic = true)
-        assertFalse(plan.waiting(car))
+        assertEquals(24_000L, plan.remainingMillis(car))
         assertEquals(2_000L, retry.remainingMs())
         assertFalse(retry.beginDial())
         now += 1_999
         signals.wake(automatic = false)
+        assertFalse(plan.waiting(car))
         assertFalse(retry.request())
         assertFalse(retry.beginDial())
         now++

@@ -9,10 +9,18 @@ import java.util.concurrent.ConcurrentHashMap
  * 进程重启后为空（= 未知），由 [OutboundProbePolicy] 按未知处理。
  */
 object BtAclTracker {
+    data class Rebuild(
+        val lostAt: Long,
+        val restoredAt: Long,
+        val inboundRevision: Long,
+    )
+
     data class Observation(
         val connected: Boolean,
         /** `SystemClock.elapsedRealtime()`（含深睡，Doze 期间也走时）。 */
         val atMillis: Long,
+        val downSince: Long? = if (connected) null else atMillis,
+        val lastRebuild: Rebuild? = null,
     )
 
     private val states = ConcurrentHashMap<String, Observation>()
@@ -22,7 +30,17 @@ object BtAclTracker {
         connected: Boolean,
         nowMillis: Long,
     ) {
-        states[key(address)] = Observation(connected, nowMillis)
+        // 两次轮询间可能已经断开、恢复、收到入站。仅保留最后一对真实变化，重复广播仍更新下车守卫的快照。
+        states.compute(key(address)) { _, previous ->
+            val loss = previous?.downSince
+            val rebuild =
+                if (connected && loss != null && nowMillis >= loss) {
+                    Rebuild(loss, nowMillis, BtSessionGate.inboundRevision)
+                } else {
+                    previous?.lastRebuild
+                }
+            Observation(connected, nowMillis, if (connected) null else loss ?: nowMillis, rebuild)
+        }
     }
 
     /** null = 本进程未见过该设备的 ACL 广播。 */
