@@ -148,6 +148,29 @@ class ReceiverCompatibilityTest {
     }
 
     @Test
+    fun endedSessionCannotKeepTheNextAclAliveWithOldHandoffEvidence() {
+        val chery = ReceiverProfile.Signals(manufacturer = "CHERY", srcvers = "450.14")
+        val end = ReceiverCompatibility.BluetoothLossAction.END_SESSION
+        for (signals in listOf(chery, winPlay)) {
+            val policy = ReceiverCompatibility.resolve(signals, preset = VehiclePreset.AUTO)
+
+            fun action(
+                live: Boolean,
+                released: Boolean,
+            ) = ReceiverCompatibility.bluetoothLossAction(
+                policy,
+                videoRunning = live,
+                networkHandoffReady = true,
+                bluetoothReleased = released,
+                handoffActive = false,
+            )
+            assertEquals(end, action(live = false, released = true))
+            assertEquals(end, action(live = false, released = false))
+            assertEquals(ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION, action(live = true, released = false))
+        }
+    }
+
+    @Test
     fun screenSetupHandoffRequiresTheObservedCheryStackOrExplicitPreset() {
         val observed = ReceiverProfile.Signals(manufacturer = "CHERY", model = "Tiggo", srcvers = "450.14")
         val wait = ReceiverCompatibility.BluetoothLossAction.WAIT_FOR_SCREEN

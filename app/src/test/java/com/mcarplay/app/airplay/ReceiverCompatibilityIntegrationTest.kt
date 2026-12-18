@@ -10,6 +10,7 @@ import com.mcarplay.app.iap2.Iap2SenderSession
 import com.mcarplay.app.iap2.ReceiverProfile
 import com.mcarplay.app.net.AirPlayFeatures
 import com.mcarplay.app.service.CarPlayService
+import com.mcarplay.app.video.VideoSender
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -126,6 +127,82 @@ class ReceiverCompatibilityIntegrationTest {
             SessionController.currentClient = previousClient
             SessionController.connectCancelled = previousCancelled
             starting.set(previousStarting)
+        }
+    }
+
+    @Test
+    fun clickAfterIdrReplacesQueuedScreenReturnButChangeModesDoesNot() {
+        val client = AirPlayClient(endpoint(), log = {})
+        try {
+            val modes = client.modes
+            modes.onUserReturnedToCar()
+            val first = requireNotNull(modes.onUserRequestedUi(0).screenReturn)
+            modes.onScreenStreamRestored(first, 170)
+            val repeat = modes.onUserRequestedUi(389)
+            val pending =
+                SessionController.ModesAction(
+                    client,
+                    "repeat",
+                    repeat.allowed,
+                    repeat.retake,
+                    repeat.rebuildStream,
+                    repeat.screenReturn,
+                )
+            pending.merge(SessionController.ModesAction(client, "changeModes", false, false, false, null))
+            assertSame(first, pending.screenReturn)
+            assertTrue(pending.rebuildStream)
+            modes.onScreenIdrSent()
+            val next = modes.onUserRequestedUi(500)
+            pending.merge(SessionController.ModesAction(client, "next", next.allowed, next.retake, next.rebuildStream, next.screenReturn))
+            assertNull(pending.screenReturn)
+            assertTrue(pending.requestKeyFrame)
+            assertTrue(pending.retakeScreen)
+            assertFalse(pending.rebuildStream)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun abortBeforeFirstSenderClearsBluetoothRelease() {
+        val client = AirPlayClient(endpoint(), log = {})
+        val oldClient = SessionController.currentClient
+        try {
+            assertNull(SessionController.videoSender)
+            SessionController.currentClient = client
+            field("bluetoothReleaseRequested").setBoolean(client, true)
+            SessionController.abortScreenStartup(client, client.connectionGeneration, null)
+            assertNull(SessionController.currentClient)
+            assertFalse(client.bluetoothReleaseRequested)
+            assertEquals(ReceiverCompatibility.BluetoothLossAction.END_SESSION, SessionController.bluetoothDisconnectAction())
+        } finally {
+            SessionController.currentClient = oldClient
+            client.close()
+        }
+    }
+
+    @Test
+    fun stoppedScreenDoesNotKeepBluetoothHandoffAliveDuringCleanup() {
+        val client = AirPlayClient(endpoint(), log = {})
+        val sender = VideoSender("127.0.0.1", 7000, StreamFrameCipher.ChaCha(ByteArray(32)), 640, 480, log = {})
+        val oldClient = SessionController.currentClient
+        val oldSender = SessionController.videoSender
+        try {
+            field("recordAccepted").setBoolean(client, true)
+            field("networkIapAuthenticated").setBoolean(client, true)
+            SessionController.currentClient = client
+            SessionController.videoSender = sender
+            assertEquals(ReceiverCompatibility.BluetoothLossAction.KEEP_NETWORK_SESSION, SessionController.bluetoothDisconnectAction())
+            sender.stop()
+            assertTrue(client.networkHandoffReady)
+            assertEquals(ReceiverCompatibility.BluetoothLossAction.END_SESSION, SessionController.bluetoothDisconnectAction())
+            field("bluetoothReleaseRequested").setBoolean(client, true)
+            assertEquals(ReceiverCompatibility.BluetoothLossAction.END_SESSION, SessionController.bluetoothDisconnectAction())
+        } finally {
+            SessionController.videoSender = oldSender
+            SessionController.currentClient = oldClient
+            sender.stop()
+            client.close()
         }
     }
 

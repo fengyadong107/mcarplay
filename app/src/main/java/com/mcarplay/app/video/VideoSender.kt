@@ -281,6 +281,9 @@ class VideoSender(
     /** 推流是否活跃（静默降噪守卫判断用：start 失败时保持 false）。 */
     val isRunning: Boolean get() = running.get()
 
+    /** 区分尚未启动与已经终止。stop 在清理资源和通知会话前就已置位。 */
+    internal val isStopped: Boolean get() = stopped.get()
+
     /** 已发送帧总数（英雄卡实时帧率 = 1s 轮询取差值）。 */
     val framesSentTotal: Long get() = framesSent
 

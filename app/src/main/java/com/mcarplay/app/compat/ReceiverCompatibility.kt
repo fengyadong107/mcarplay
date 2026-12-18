@@ -253,10 +253,12 @@ object ReceiverCompatibility {
         /** 本会话已请求车机关蓝牙（disableBluetooth）：随后的蓝牙断开是预期结果，不收会话。 */
         bluetoothReleased: Boolean = false,
         screenStarting: Boolean = false,
+        handoffActive: Boolean = true,
     ): BluetoothLossAction =
         when {
-            bluetoothReleased || videoRunning -> BluetoothLossAction.KEEP_NETWORK_SESSION
-            policy.bluetoothRole == BluetoothRole.NETWORK_HANDOFF && networkHandoffReady -> BluetoothLossAction.KEEP_NETWORK_SESSION
+            videoRunning || (handoffActive && bluetoothReleased) -> BluetoothLossAction.KEEP_NETWORK_SESSION
+            handoffActive && policy.bluetoothRole == BluetoothRole.NETWORK_HANDOFF && networkHandoffReady ->
+                BluetoothLossAction.KEEP_NETWORK_SESSION
             policy.bluetoothRole == BluetoothRole.SCREEN_HANDOFF && screenStarting -> BluetoothLossAction.WAIT_FOR_SCREEN
             else -> BluetoothLossAction.END_SESSION
         }

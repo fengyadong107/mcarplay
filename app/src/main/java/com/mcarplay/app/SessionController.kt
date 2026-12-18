@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.annotation.StringRes
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.airplay.PairVerifyClient
 import com.mcarplay.app.audio.AudioDuckingPrefs
 import com.mcarplay.app.audio.AudioProfile
@@ -512,7 +513,7 @@ object SessionController {
     private var carLifeOutput: CarLifeOutput? = null
 
     @Volatile
-    private var screenStreamRecovery: (() -> ScreenRecoveryResult)? = null
+    private var screenStreamRecovery: ((ModeArbiter.ScreenReturn?) -> ScreenRecoveryResult)? = null
 
     private enum class ScreenRecoveryResult { RESTORED, ABORTED, FAILED }
 
@@ -991,12 +992,15 @@ object SessionController {
                 client?.screenStartupPending == true &&
                 client === currentClient &&
                 ReceiverDetectionRuntime.isCurrent(client.currentEndpoint.observation)
+        val sender = videoSender
         return ReceiverCompatibility.bluetoothLossAction(
             policy,
-            videoSender?.isRunning == true,
+            sender?.isRunning == true,
             client?.networkHandoffReady == true,
             client?.bluetoothReleaseRequested == true,
             screenStarting = screenStarting,
+            // 推流结束后为有序清理暂留 client。它的交接标志不能再拦截下车去抖。
+            handoffActive = sender?.isStopped != true && client === currentClient,
         )
     }
 
@@ -1129,6 +1133,7 @@ object SessionController {
                 requestedVideoSize = requestedVideoSize,
                 isAppInForeground = { canOpenCarWith(context) },
                 launchStrategy = CarLifeLaunchStrategy.COMPATIBLE,
+                phoneOwnsMainAudio = { if (currentCarLifeSession === session) currentClient?.modes?.phoneOwnsAudio else null },
                 onReturnToCar = onReturnToCar@{
                     if (currentCarLifeSession !== session) return@onReturnToCar
                     val client = currentClient ?: return@onReturnToCar
@@ -3273,16 +3278,54 @@ object SessionController {
             Thread(runnable, "carplay-control-actions").apply { isDaemon = true }
         }
 
-    private data class ModesAction(
+    internal data class ModesAction(
         val client: AirPlayClient,
-        val reason: String,
+        var reason: String,
         var requestKeyFrame: Boolean,
         var retakeScreen: Boolean,
         var rebuildStream: Boolean,
-    )
+        var screenReturn: ModeArbiter.ScreenReturn?,
+    ) {
+        fun merge(next: ModesAction) {
+            // 单纯的 changeModes 无需补帧，不覆盖排队中的用户动作。
+            if (!next.requestKeyFrame) return
+            reason = next.reason
+            requestKeyFrame = true
+            // IDR 后的新点击没有重建标记，必须一并丢弃上一轮的让屏和重建动作。
+            val sameReturn = screenReturn === next.screenReturn
+            retakeScreen = next.retakeScreen || (sameReturn && retakeScreen)
+            rebuildStream = next.rebuildStream || (sameReturn && rebuildStream)
+            screenReturn = next.screenReturn
+        }
+    }
 
     private val modesActionLock = Any()
     private var pendingModesAction: ModesAction? = null
+
+    /** 事件层已逐条应答 RTSP。奇瑞切回时，首帧前的连点只重复声明归属，不再让屏或拆流。 */
+    private fun handleRequestUi(client: AirPlayClient) {
+        requestUiCount++
+        val coalesce =
+            when (VehiclePresetRuntime.current) {
+                VehiclePreset.AUTO, VehiclePreset.CHERY -> client.receiverCompatibility().detectedChery450 == true
+                else -> false
+            }
+        val request = client.modes.onUserRequestedUi(if (coalesce) SystemClock.uptimeMillis() else null)
+        val reason = "车机 requestUI（用户点了 CarPlay 图标，第 $requestUiCount 次；${request.note}）"
+        val rebuild = PassatReturnPolicy.rebuildStream(passatReturnStrategy(), request.rebuildStream)
+        if (!rebuild && currentClient === client) {
+            // 沿用确认后要帧流程，避免重复请求或唤醒即将退役的流。
+            videoSender?.onScreenOwnershipChanged(requestKeyFrame = false)
+        }
+        enqueueModesAssert(
+            client,
+            reason,
+            requestKeyFrame = request.allowed,
+            retakeScreen = request.retake,
+            rebuildStream = rebuild,
+            screenReturn = request.screenReturn,
+        )
+    }
 
     /**
      * 拿回主屏 3 s 后记一笔车机反应：有触控 = 已切到 CarPlay；无触控也无要帧 = 车机没理这次归属变化。
@@ -3304,7 +3347,8 @@ object SessionController {
             if (currentClient !== client) return@run
             appendLog(
                 "SESSION: 拿回主屏 ${TAKE_BACK_CHECK_MS}ms 后：车机触控 +${touchLogCount - touchesBefore} 条、" +
-                    "要关键帧 +${forceKeyFrameCount - keyFramesBefore} 次（${client.modes.describe()}；起因 $reason）",
+                    "要关键帧 +${forceKeyFrameCount - keyFramesBefore} 次（${client.modes.describe()}；起因 $reason）" +
+                    " screenOutput=${videoSender?.hasCurrentScreenOutput() == true} lastMedia=${currentCarLifeSession?.lastMediaSignal}",
             )
             applyPassatReturnStrategy(
                 client,
@@ -3368,20 +3412,19 @@ object SessionController {
         retakeScreen: Boolean = false,
         rebuildStream: Boolean = false,
         takeBackRetried: Boolean = false,
+        screenReturn: ModeArbiter.ScreenReturn? = null,
     ) {
         val connectionGeneration = client.connectionGeneration
-        val action =
-            synchronized(modesActionLock) {
-                val pending = pendingModesAction
-                if (pending?.client === client) {
-                    pending.requestKeyFrame = pending.requestKeyFrame || requestKeyFrame
-                    pending.retakeScreen = pending.retakeScreen || retakeScreen
-                    pending.rebuildStream = pending.rebuildStream || rebuildStream
-                    appendLog("EVENT: $reason → 与待执行的 modesChanged 合并")
-                    return
-                }
-                ModesAction(client, reason, requestKeyFrame, retakeScreen, rebuildStream).also { pendingModesAction = it }
+        val action = ModesAction(client, reason, requestKeyFrame, retakeScreen, rebuildStream, screenReturn)
+        synchronized(modesActionLock) {
+            val pending = pendingModesAction
+            if (pending?.client === client) {
+                pending.merge(action)
+                appendLog("EVENT: $reason → 与待执行的 modesChanged 合并")
+                return
             }
+            pendingModesAction = action
+        }
         controlActions.execute {
             val request =
                 synchronized(modesActionLock) {
@@ -3391,6 +3434,13 @@ object SessionController {
             // 执行时会话可能已取消或换了 client：迟到任务不得对新会话发 modesChanged
             if (connectCancelled || currentClient !== client || !client.isConnectionCurrent(connectionGeneration)) {
                 appendLog("EVENT: $reason → 会话已结束或更替，丢弃迟到的 modesChanged")
+                return@execute
+            }
+            // 上次声明失败、重建入口暂不可用时，排队的第二次点击仍可重试。
+            val returning = request.screenReturn
+            if (returning != null && !client.modes.needsScreenRebuild(returning)) {
+                client.assertModes(expectedEpoch = connectionGeneration)
+                appendLog("SCREEN: 合并重复或已过期的 requestUI，保留当前主屏流")
                 return@execute
             }
             // 用户点图标时主屏本就归手机：车机停在原车界面却不认这个归属，先报让出、再报拿回
@@ -3413,7 +3463,7 @@ object SessionController {
                 videoSender?.onScreenOwnershipChanged(requestKeyFrame = !restoreScreen)
             }
             if (restoreScreen && request.rebuildStream && recovery != null) {
-                when (recovery()) {
+                when (recovery(returning)) {
                     ScreenRecoveryResult.ABORTED -> return@execute
                     ScreenRecoveryResult.FAILED -> {
                         synchronized(this) {
@@ -3436,12 +3486,12 @@ object SessionController {
             }
             if (restoreScreen && client.modes.phoneOwnsScreen) {
                 videoSender?.reprimeOnNextKeyFrame()
-                scheduleTakeBackCheck(client, reason, takeBackRetried)
+                scheduleTakeBackCheck(client, request.reason, takeBackRetried)
             }
             // 自己补的 I 帧不计入车机要帧风暴（用户连点图标不能被当成解码失败）
             val keyFrame = restoreScreen && client.modes.phoneOwnsScreen && videoSender?.requestKeyFrame(fromReceiver = false) == true
             appendLog(
-                "EVENT: $reason → modesChanged " + (if (asserted) "已应答" else "失败") +
+                "EVENT: ${request.reason} → modesChanged " + (if (asserted) "已应答" else "失败") +
                     if (request.requestKeyFrame) "，关键帧" + (if (keyFrame) "已请求" else "未就绪") else "",
             )
         }
@@ -4447,26 +4497,7 @@ object SessionController {
                                         }
                                     }
 
-                                    "requestUI" -> {
-                                        // 用户在原生菜单点 CarPlay 图标（帕萨特 2025 / VW4211 实测：每点一次一条，
-                                        // 无 params）。事件层已回 RTSP 200，但旧实现不做业务处理（不回 modesChanged），
-                                        // 车机始终停在原生界面。与 changeModes 同样回 modesChanged 接管主屏，
-                                        // 并补一个 I 帧，让车机切屏后马上有可解码的画面。
-                                        requestUiCount++
-                                        val request = client.modes.onUserRequestedUi()
-                                        val rebuild = PassatReturnPolicy.rebuildStream(passatReturnStrategy(), request.rebuildStream)
-                                        if (!rebuild && currentClient === client) {
-                                            // 沿用 requestUI 的确认后要帧流程，避免重复请求或唤醒即将退役的流。
-                                            videoSender?.onScreenOwnershipChanged(requestKeyFrame = false)
-                                        }
-                                        enqueueModesAssert(
-                                            client,
-                                            "车机 requestUI（用户点了 CarPlay 图标，第 $requestUiCount 次；${request.note}）",
-                                            requestKeyFrame = request.allowed,
-                                            retakeScreen = request.retake,
-                                            rebuildStream = rebuild,
-                                        )
-                                    }
+                                    "requestUI" -> handleRequestUi(client)
 
                                     else ->
                                         appendLog(
@@ -4485,6 +4516,10 @@ object SessionController {
                                         )
                                 }
                             }
+                            // 先登记清理。若车机释放了蓝牙却拒绝主屏 SETUP，不能留下有效的交接标志。
+                            val screenGeneration = client.connectionGeneration
+                            var startupSender: VideoSender? = null
+                            abortStartup = { abortScreenStartup(client, screenGeneration, startupSender) }
                             // 像 iPhone 一样请车机关蓝牙（真 iPhone 会话开始约 0.1 s 即发，早于屏幕流）
                             if (client.receiverCompatibility().releaseBluetoothAfterSetup) client.releaseReceiverBluetooth()
                             // 资源声明（must）：真车对未声明资源的屏幕流 SETUP 直接 400
@@ -4494,12 +4529,8 @@ object SessionController {
                             setup.hidDeviceUuids.forEach { uuid ->
                                 client.sendHidSetInputMode(uuid, mode = 0)
                             }
-                            val screenGeneration = client.connectionGeneration
                             val screen = client.runScreenStream(sessionKey, setup.displayUuid)
                             if (screen != null) {
-                                var startupSender: VideoSender? = null
-                                abortStartup = { abortScreenStartup(client, screenGeneration, startupSender) }
-
                                 fun startupCancelled(): Boolean =
                                     wasCancelled() ||
                                         client.cancelled ||
@@ -4611,6 +4642,7 @@ object SessionController {
                                                     if (videoSender !== sender || currentClient !== client || wasCancelled()) {
                                                         return@screenState
                                                     }
+                                                    if (!suspended) client.modes.onScreenIdrSent()
                                                     ConnectionDiagnostics.timeline.screenOutput(diagnosticAttempt, suspended)
                                                     armScreenWithheldHint(client, suspended)
                                                     if (!suspended && ScreenDimmer.onFirstVideoFrame(diagnosticAttempt)) {
@@ -4692,7 +4724,7 @@ object SessionController {
                                         return sender
                                     }
                                     sessionVideoSender = newScreenSender(screen)
-                                    val recovery: () -> ScreenRecoveryResult = recover@{
+                                    val recovery: (ModeArbiter.ScreenReturn?) -> ScreenRecoveryResult = recover@{ returning ->
                                         fun failure(): ScreenRecoveryResult =
                                             if (wasCancelled() || client.cancelled || currentClient !== client) {
                                                 ScreenRecoveryResult.ABORTED
@@ -4707,7 +4739,8 @@ object SessionController {
                                                     currentClient !== client ||
                                                     previousOutput.sender !== previous ||
                                                     currentCarLifeSession !== carLife ||
-                                                    !client.modes.phoneOwnsScreen
+                                                    !client.modes.phoneOwnsScreen ||
+                                                    (returning != null && !client.modes.needsScreenRebuild(returning))
                                                 ) {
                                                     return@recover ScreenRecoveryResult.ABORTED
                                                 }
@@ -4741,9 +4774,9 @@ object SessionController {
                                                 if (wasCancelled() || currentClient !== client || videoSender !== replacement) {
                                                     return@recover ScreenRecoveryResult.ABORTED
                                                 }
+                                                client.modes.onScreenStreamRestored(returning, SystemClock.uptimeMillis())
                                                 carLifeOutput = CarLifeOutput(diagnosticAttempt, replacement)
                                             }
-                                            client.modes.onScreenStreamRestored()
                                             // 由 enqueueModesAssert 在重建返回后统一请求一次，避免连续重置源编码器。
                                             restored = true
                                             appendLog("SCREEN: 主屏流已重新 SETUP/RECORD，等待新的 IDR 与触控")

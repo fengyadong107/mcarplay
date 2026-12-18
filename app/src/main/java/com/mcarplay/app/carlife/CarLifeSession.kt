@@ -42,12 +42,21 @@ class CarLifeSession(
     private val requestSettingsEntry: () -> CarLifeLauncher.EntryLaunchResult = { CarLifeLauncher.requestCarWithSettings(application) },
     private val attachedFirstFrameWaitMs: Long = ATTACHED_FIRST_FRAME_WAIT_MS,
     private val notificationSnapshot: () -> CarWithNotificationSnapshot = CarWithNotificationProbe::snapshot,
+    /** 只在媒体状态变化时读取主音频归属，诊断自检没有 AirPlay 会话。 */
+    private val phoneOwnsMainAudio: () -> Boolean? = { null },
     /** CarWith 发来「返回车机」时回调（命令读取线程）。 */
     private val onReturnToCar: () -> Unit = {},
 ) {
     private val appContext: Application = application
     internal val lease = CarLifeSessionLease()
     internal val autoPlay = CarWithAutoPlay()
+
+    internal enum class MediaSignal { WAITING, INIT, PCM, PAUSE, STOP, INVALID }
+
+    @Volatile
+    internal var lastMediaSignal = MediaSignal.WAITING
+        private set
+
     private val running = AtomicBoolean(false)
     private val sourceRun = UUID.randomUUID().toString().take(8)
     private val stateMachine =
@@ -594,13 +603,19 @@ class CarLifeSession(
                 CarLifeAudioPayload.decode(frame, stateMachine.payloadCipher, CarLifeAudioPayload.Mode.XIAOMI_MIX)
             }.getOrElse {
                 parser.reset()
-                if (channel == CarLifeChannel.MEDIA) autoPlay.stop()
+                if (channel == CarLifeChannel.MEDIA) {
+                    lastMediaSignal = MediaSignal.INVALID
+                    autoPlay.stop()
+                }
                 log("CARLIFE: ${channel.name} 音频解密失败")
                 return
             }
         val event = parser.parse(channel, frame.copy(payload = payload))
         if (event == null) {
-            if (channel == CarLifeChannel.MEDIA && frame.kind == CarLifeProtocol.MEDIA_INIT) autoPlay.stop()
+            if (channel == CarLifeChannel.MEDIA && frame.kind == CarLifeProtocol.MEDIA_INIT) {
+                lastMediaSignal = MediaSignal.INVALID
+                autoPlay.stop()
+            }
             // PCM 在没有有效 INIT 时、INIT 字段不合法时、未知 kind 时都会被静默丢弃。
             val count = unparsedAudio.merge(channel, 1L, Long::plus) ?: 1L
             if (count == 1L || count % UNPARSED_AUDIO_LOG_EVERY == 0L) {
@@ -619,10 +634,14 @@ class CarLifeSession(
                 )
 
             is CarLifeAudioEvent.Pcm -> Unit
-            is CarLifeAudioEvent.Stop -> log("CARLIFE: ${channel.name} 音频停止 0x${frame.kind.toString(16)}")
+            is CarLifeAudioEvent.Stop -> {
+                val action = if (event.kind == CarLifeProtocol.MEDIA_PAUSE) "暂停" else "停止"
+                log("CARLIFE: ${channel.name} 音频$action 0x${frame.kind.toString(16)}")
+            }
         }
         // 原生 MEDIA INIT/首包可能早于 AirPlay 音频 SETUP 完成，不能依赖尚未启动的混音队列。
         if (channel == CarLifeChannel.MEDIA) {
+            recordMediaSignal(event)
             when (event) {
                 is CarLifeAudioEvent.Init -> if (event.bitsPerSample == 16) autoPlay.onMediaInit() else autoPlay.stop()
                 is CarLifeAudioEvent.Pcm -> autoPlay.onMediaPcm()
@@ -630,6 +649,25 @@ class CarLifeSession(
             }
         }
         onAudioEvent(channel, event)
+    }
+
+    /** 记录最近收到的 MEDIA 信号。连续 PCM 不重复写日志，导航与语音通道不计入。 */
+    private fun recordMediaSignal(event: CarLifeAudioEvent) {
+        val signal =
+            when (event) {
+                is CarLifeAudioEvent.Init -> MediaSignal.INIT
+                is CarLifeAudioEvent.Pcm -> MediaSignal.PCM
+                is CarLifeAudioEvent.Stop -> if (event.kind == CarLifeProtocol.MEDIA_PAUSE) MediaSignal.PAUSE else MediaSignal.STOP
+            }
+        if (lastMediaSignal == signal) return
+        lastMediaSignal = signal
+        val owner =
+            when (phoneOwnsMainAudio()) {
+                true -> "phone"
+                false -> "car"
+                null -> "unknown"
+            }
+        log("AUDIO: mediaSignal=$signal mainAudio=$owner")
     }
 
     private fun sendAction(action: CarLifeStateMachine.Action) {

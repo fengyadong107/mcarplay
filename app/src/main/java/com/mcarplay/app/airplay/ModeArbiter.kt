@@ -37,6 +37,7 @@ internal class ModeArbiter {
 
     private val resources = linkedMapOf(SCREEN to Resource(), MAIN_AUDIO to Resource())
     private var screenRelinquished = false
+    private var screenReturn: ScreenReturn? = null
     private var audioClaimPending = false
 
     /** 屏幕当前是否归手机（诊断与是否值得补关键帧）。 */
@@ -59,30 +60,50 @@ internal class ModeArbiter {
     @Synchronized
     fun onChangeModes(params: Map<*, *>?): String = applyRequests(params, initial = false)
 
+    /** 同一次切回共用身份。只有成功发布新流后才开始等待首个 IDR。 */
+    class ScreenReturn {
+        internal var restoredAtMs: Long? = null
+    }
+
     /** [onUserRequestedUi] 的结果：[retake] = 主屏本就归手机，需先报让出再报拿回。 */
     class UiRequest(
         val note: String,
         val retake: Boolean,
         val rebuildStream: Boolean = false,
         val allowed: Boolean = true,
+        val screenReturn: ScreenReturn? = null,
     )
 
-    /** 用户在车机上点了 CarPlay 图标：用户发起的拿回主屏。 */
+    /** 传入单调时钟时，合并同一次主屏重建等待首个 IDR 期间的重复请求。 */
     @Synchronized
-    fun onUserRequestedUi(): UiRequest {
+    fun onUserRequestedUi(coalesceAtMs: Long? = null): UiRequest {
         val screen = resources.getValue(SCREEN)
-        if (screen.owner == Entity.CONTROLLER) {
-            return UiRequest("主屏本就归手机，先报让出再拿回", retake = true, rebuildStream = screenRelinquished)
+        if (coalesceAtMs != null && screen.owner == Entity.CONTROLLER) {
+            val pending = screenReturn
+            if (pending != null) {
+                val restored = pending.restoredAtMs
+                // 点击时间在拿锁前采集，可能早于并发发布新流的时间。
+                if (restored == null || coalesceAtMs - restored < SCREEN_RETURN_TIMEOUT_MS) {
+                    return UiRequest("主屏恢复中，复核同轮重建结果", retake = false, rebuildStream = true, screenReturn = pending)
+                }
+                // 新流迟迟没有写出 IDR，允许下一次主动点击再次恢复。
+                screenRelinquished = true
+                screenReturn = null
+            }
         }
+        val retake = screen.owner == Entity.CONTROLLER
         val constraint = if (screen.borrowed) screen.unborrowConstraint else screen.takeConstraint
-        if (constraint > PRIORITY_USER_INITIATED) {
+        if (!retake && constraint > PRIORITY_USER_INITIATED) {
             return UiRequest("车机持有主屏的约束高于 userInitiated，不抢", retake = false, allowed = false)
         }
-        screen.owner = Entity.CONTROLLER
-        screen.permanent = Entity.CONTROLLER
-        screen.borrowed = false
-        val rebuild = screenRelinquished
-        return UiRequest("用户点图标，拿回主屏（车机约束 $constraint ≤ userInitiated）", retake = false, rebuildStream = rebuild)
+        if (!retake) {
+            screen.owner = Entity.CONTROLLER
+            screen.permanent = Entity.CONTROLLER
+            screen.borrowed = false
+        }
+        val note = if (retake) "主屏本就归手机，先报让出再拿回" else "用户点图标，拿回主屏（车机约束 $constraint ≤ userInitiated）"
+        screenReturn = if (coalesceAtMs != null && screenRelinquished) ScreenReturn() else null
+        return UiRequest(note, retake, screenRelinquished, screenReturn = screenReturn)
     }
 
     /** [claimed] = 是否真的改成手机持有；车机约束高于 userInitiated 时保持原归属。 */
@@ -148,12 +169,27 @@ internal class ModeArbiter {
             resource.takeConstraint = CONSTRAINT_ANYTIME
         }
         screenRelinquished = true
+        screenReturn = null
         return describe()
     }
 
     @Synchronized
-    fun onScreenStreamRestored() {
-        if (phoneOwnsScreen) screenRelinquished = false
+    fun needsScreenRebuild(request: ScreenReturn): Boolean = screenReturn === request && request.restoredAtMs == null && phoneOwnsScreen
+
+    @Synchronized
+    fun onScreenStreamRestored(
+        request: ScreenReturn? = null,
+        nowMs: Long = 0,
+    ) {
+        if (!phoneOwnsScreen || request !== screenReturn) return
+        screenRelinquished = false
+        request?.restoredAtMs = nowMs
+    }
+
+    /** 旧流的末帧不解除重建保护。新流发布后由发送成功的首个 IDR 解除。 */
+    @Synchronized
+    fun onScreenIdrSent() {
+        if (!screenRelinquished) screenReturn = null
     }
 
     /** modesChanged 的 resources 段；[releaseScreen] = 本条报主屏归车机（拿回前的让出），不改记录的归属。 */
@@ -240,12 +276,14 @@ internal class ModeArbiter {
                 resource.owner == Entity.ACCESSORY
             ) {
                 screenRelinquished = true
+                screenReturn = null
             }
         }
         return describe()
     }
 
     companion object {
+        private const val SCREEN_RETURN_TIMEOUT_MS = 3_000L
         const val SCREEN = 1L
         const val MAIN_AUDIO = 2L
         const val TRANSFER_TAKE = 1

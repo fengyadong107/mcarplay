@@ -387,6 +387,37 @@ class CarLifeSessionTest {
     }
 
     @Test
+    fun mediaSignalSeparatesPauseFromStopAndSamplesOwnershipOnlyOnTransitions() {
+        val logs = mutableListOf<String>()
+        var phoneOwnsAudio = true
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = { logs += it },
+                phoneOwnsMainAudio = { phoneOwnsAudio },
+            )
+        val pcm = byteArrayOf(1, 2, 3, 4)
+        session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_INIT, audioInit()))
+        repeat(5) { session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_DATA, pcm)) }
+        session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_PAUSE, byteArrayOf()))
+        phoneOwnsAudio = false
+        session.handleAudio(mediaFrame(CarLifeProtocol.NAVI_TTS_INIT, audioInit()).copy(channel = CarLifeProtocol.PORT_TTS))
+        session.handleAudio(mediaFrame(CarLifeProtocol.NAVI_TTS_DATA, pcm).copy(channel = CarLifeProtocol.PORT_TTS))
+        assertEquals(CarLifeSession.MediaSignal.PAUSE, session.lastMediaSignal)
+        session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_DATA, pcm))
+        session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_STOP, byteArrayOf()))
+        assertEquals(
+            listOf("INIT mainAudio=phone", "PCM mainAudio=phone", "PAUSE mainAudio=phone", "PCM mainAudio=car", "STOP mainAudio=car"),
+            logs.filter { "mediaSignal=" in it }.map { it.substringAfter("mediaSignal=") },
+        )
+        assertTrue(logs.any { "MEDIA 音频暂停 0x30003" in it })
+        session.handleAudio(mediaFrame(CarLifeProtocol.MEDIA_INIT, byteArrayOf(0x08)))
+        assertEquals(CarLifeSession.MediaSignal.INVALID, session.lastMediaSignal)
+    }
+
+    @Test
     fun pauseStopOrUndecodableReplacementInitCancelsPendingPlay() {
         for (frame in listOf(
             mediaFrame(CarLifeProtocol.MEDIA_PAUSE, byteArrayOf()),

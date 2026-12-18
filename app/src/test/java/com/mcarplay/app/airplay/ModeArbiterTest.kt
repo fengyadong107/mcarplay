@@ -102,6 +102,54 @@ class ModeArbiterTest {
     }
 
     @Test
+    fun repeatedRequestDuringScreenRebuildWaitsForTheNewIdr() {
+        val arbiter = ModeArbiter()
+        arbiter.onUserReturnedToCar()
+        val first = arbiter.onUserRequestedUi(0)
+        assertTrue(first.rebuildStream)
+        val turn = requireNotNull(first.screenReturn)
+        arbiter.onScreenIdrSent() // 旧流退役前最后一帧
+        val queued = requireNotNull(arbiter.onUserRequestedUi(120).screenReturn)
+        // 若第一次声明失败，第二次仍有机会重建。只有新流已发布才合并。
+        assertTrue(arbiter.needsScreenRebuild(queued))
+        arbiter.onScreenStreamRestored(turn, 170)
+        assertTrue(arbiter.onUserRequestedUi(169).screenReturn === turn)
+        assertFalse(arbiter.needsScreenRebuild(queued))
+        val repeat = arbiter.onUserRequestedUi(389)
+        assertFalse(arbiter.needsScreenRebuild(requireNotNull(repeat.screenReturn)))
+        assertFalse(repeat.retake)
+        assertTrue(arbiter.phoneOwnsScreen)
+        assertFalse(arbiter.phoneOwnsAudio)
+        arbiter.onScreenIdrSent()
+        val again = arbiter.onUserRequestedUi(500)
+        assertEquals(null, again.screenReturn)
+        assertTrue(again.retake)
+        assertFalse(again.rebuildStream)
+    }
+
+    @Test
+    fun repeatedRequestsCannotExtendTheWaitOrOverrideTheNextScreenTransfer() {
+        val arbiter = ModeArbiter()
+        arbiter.onUserReturnedToCar()
+        val first = requireNotNull(arbiter.onUserRequestedUi(0).screenReturn)
+        arbiter.onScreenStreamRestored(first, 500)
+        assertFalse(arbiter.needsScreenRebuild(requireNotNull(arbiter.onUserRequestedUi(3_499).screenReturn)))
+        val retry = requireNotNull(arbiter.onUserRequestedUi(3_500).screenReturn)
+        assertTrue(arbiter.needsScreenRebuild(retry))
+        arbiter.onChangeModes(mapOf("resources" to listOf(resource(1, 1, 500, 1000))))
+        assertFalse(arbiter.onUserRequestedUi(3_550).allowed)
+        assertFalse(arbiter.phoneOwnsScreen)
+        arbiter.onUserReturnedToCar()
+        val next = requireNotNull(arbiter.onUserRequestedUi(3_600).screenReturn)
+        arbiter.onScreenStreamRestored(retry, 3_610)
+        arbiter.onScreenIdrSent()
+        assertTrue(arbiter.needsScreenRebuild(next))
+        arbiter.onScreenStreamRestored(next, 3_620)
+        arbiter.onChangeModes(mapOf("resources" to listOf(resource(1, 1, 500, 500))))
+        assertTrue(arbiter.needsScreenRebuild(requireNotNull(arbiter.onUserRequestedUi(3_650).screenReturn)))
+    }
+
+    @Test
     fun initialUiRequestDoesNotRebuildStream() {
         val arbiter = ModeArbiter()
         arbiter.applyInitial(mapOf("resources" to listOf(resource(1, 1, 500, 500))))
