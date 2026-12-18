@@ -133,6 +133,10 @@ still-redacted recent runtime history.
   `accept_pending` means validation was still in progress at the cutoff.
   Timing fields are milliseconds from the discovery request, with -1 for
   events that did not occur. The summary omits names, addresses and TXT data.
+  On a Chery handoff, `round=2` is a fresh scan of up to 1.5 seconds after
+  a full three-second `round=1` with `nsd=no_service`. Both scans share the
+  original Wi-Fi binding and 12-second handoff deadline. An incoming session
+  takes priority. Discovery errors and rejected candidates do not trigger a second scan.
 - `CARWITH-ENTRY waiting_foreground` indicates that the public CarWith entry
   was requested in the background and the first local port (7240) kept
   refusing connections. Unlock the phone and open mcarplay from the existing
@@ -152,17 +156,29 @@ still-redacted recent runtime history.
   can be failed discovery or, for a confirmed 450.14 endpoint after RECORD,
   a session ending with CarWith's first port still refusing connections
   (`evidence=carwith_startup`). An incoming connection breaks the streak.
-  Repeated ACL events preserve the 6, 6, then 30 second backoff. Once per
-  streak a genuine resumption of paused probing can advance the next dial.
+  In confirmed mode, the second consecutive fast close starts a 30-second
+  outbound pause. ACL changes do not shorten it. A manual action can wake
+  the worker and incoming connections remain available. Observation mode
+  keeps its 6, 6, then 30 second delays starting with the third fast close.
   Each client worker gets at most one automatic attempt. A confirmed manual retry can
   also run during backoff after repeated fast closures without a hotspot.
   Calls and other Bluetooth audio devices block both paths. Active media
   playback blocks the automatic attempt. When the system accepts the media
   disconnect, the app keeps listening for the car and pauses outbound dialing
   for eight seconds after the operation. Skipped attempts keep the usual backoff.
-  `REQUESTED` means the system accepted a reconnect request. Confirm a new
+  `REQUESTED` means the system accepted a reconnect request. A subsequent
+  `acl=REBUILT` records a disconnect and reconnect of the selected device
+  within the observation window. `NO_REBUILD_OBSERVED` means no complete
+  cycle was observed. `UNKNOWN` means a later cycle may have obscured the
+  result. A superseded attempt may have no follow-up line. Confirm a new
   handshake and a real endpoint separately. If the system refuses the request,
   select the phone on the head unit and start CarPlay.
+- On a detected Chery 450.14 in Auto or Chery mode, repeated `requestUI`
+  events can share a screen rebuild until the first IDR write or three
+  seconds after publishing the replacement stream. A new transfer to the car
+  ends that wait. The follow-up logs `screenOutput` and `lastMedia`.
+  `AUDIO: mediaSignal` records MEDIA transitions with `mainAudio` ownership.
+  Check physical display and speaker output separately.
 - `CARWITH_NOTIFICATION_PROBE` is a process-wide, read-only presence probe that
   reuses the existing notification-access grant. It records only whether a
   notification from `com.miui.carlink` was observed, whether
@@ -420,6 +436,14 @@ does not prove that attempt created the failing thread. Inspect the stack and ti
 唤醒延迟、AAC 和 UDP 耗时。视频队满后的 `waitMs` 记录新关键帧入队前的等待时间。排队、锁等待、加密封包和
 网络写入的峰值可能来自不同帧。对比同一进程相邻 `MEDIA_SAMPLE` 的 GC 累计值可辅助排查。
 若 `debugLogDropped`、`debugLogWriteFailures` 或 `debugLogReadFailures` 大于零，请同时核对日志完整性。
+
+已确认的奇瑞目标连续两次在 iAP2 就绪前一秒内快断，手机暂停主动拨号 30 秒，仍接收车机回连。蓝牙上下线不缩短等待，
+用户可手动重试。`BT-RECOVERY result=REQUESTED` 表示系统受理了媒体重连。随后同一目标在观察窗内断开并恢复才记
+`acl=REBUILT`。`NO_REBUILD_OBSERVED` 表示未观察到完整过程，`UNKNOWN` 表示后续记录可能覆盖了结果。交接被接管时可能没有后续记录。
+同一 `HANDOFF link` 首轮发现正常运行满 3 秒且 `nsd=no_service` 时，`round=2` 最多补扫 1.5 秒，共用原 12 秒交接期限。
+
+自动或奇瑞预设识别到 450.14 时，切回主屏后新流写出首个 IDR 前的重复请求可合并。新流发布满 3 秒或车机再次接管即解除等待。
+结合 `screenOutput`、`lastMedia` 与 `AUDIO: mediaSignal` 的 `mainAudio` 归属，分别核对视频写出、音乐暂停与音频归属。
 
 `AUTO-PLAY` 依据本轮 CarWith 的 MEDIA PCM 判断音乐是否已起播，包含音频桥启动前的有效数据，导航提示不参与判断。
 原生 PCM 路径跳过本机 AAC 首帧解码自检。`同步包反复 ECONNREFUSED` 表示符合条件的奇瑞车机进入控制口降频探测，
