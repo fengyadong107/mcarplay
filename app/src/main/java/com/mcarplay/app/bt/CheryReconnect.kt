@@ -43,6 +43,12 @@ internal class CheryReconnect(
 
     val confirmedStall: Boolean get() = mode == Mode.CONFIRMED && fastCloses >= mode.threshold
 
+    /** 拨号时复核当前目标和车型，避免沿用旧绑定或观察期的结论。 */
+    fun connectTimeoutMs(
+        peer: String,
+        stillConfirmed: () -> Boolean,
+    ): Long? = if (mode == Mode.CONFIRMED && address.equals(peer, true) && stillConfirmed()) CONNECT_TIMEOUT_MS else null
+
     /** 退避休眠期间一条回连可能已完整地开始又结束，不能跨过它累计快断；已开始的退避照常等完。 */
     fun observeInbound(revision: Long) {
         if (revision != lastInbound) {
@@ -161,6 +167,7 @@ internal class CheryReconnect(
     }
 
     companion object {
+        private const val CONNECT_TIMEOUT_MS = 8_000L
         private const val RETURN_WINDOW_MS = 3_000L
         private const val FAST_CLOSE_MS = 1_000L
         private const val SHORT_RETRIES = 2

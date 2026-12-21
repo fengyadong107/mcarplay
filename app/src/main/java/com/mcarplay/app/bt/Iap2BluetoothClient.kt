@@ -561,6 +561,20 @@ class Iap2BluetoothClient(
         return true
     }
 
+    private fun currentReconnectMode(
+        address: String,
+        preset: VehiclePreset,
+        learned: Boolean?,
+        services: List<UUID>,
+    ) = reconnectMode(
+        preset,
+        learned,
+        services,
+        preset == VehiclePreset.CHERY && TargetDevicePrefs.cheryTrialConfirmed(context, address),
+        ReceiverDetectionRuntime.detection.snapshot()?.state == ReceiverDetection.State.COLLECTING,
+        ReceiverDetectionRuntime.bluetooth(address),
+    )
+
     /** 后续复核只读本地策略和系统 UUID 缓存，不能重复等待策略加载、请求普通蓝牙或发起 SDP。 */
     @SuppressLint("MissingPermission")
     private fun reconnectForProbe(
@@ -573,15 +587,7 @@ class Iap2BluetoothClient(
     ): CheryReconnect? {
         val address = device.address
         val services = cachedUuids(device)
-        val mode =
-            reconnectMode(
-                preset,
-                learned,
-                services,
-                preset == VehiclePreset.CHERY && TargetDevicePrefs.cheryTrialConfirmed(context, address),
-                ReceiverDetectionRuntime.detection.snapshot()?.state == ReceiverDetection.State.COLLECTING,
-                ReceiverDetectionRuntime.bluetooth(address),
-            )
+        val mode = currentReconnectMode(address, preset, learned, services)
         return plan.probe(address, mode) {
             val media = A2DP_SINK_UUID in services
             val calls = HFP_HANDS_FREE_UUID in services
@@ -854,14 +860,21 @@ class Iap2BluetoothClient(
                 }
                 if (!isCurrent(myGeneration)) return
                 if (BtSessionGate.dialBlocked(device.address)) continue
-                // 出站 RFCOMM 尝试本身可能拉起又拆掉 ACL：同样标记为自己引起（connect() 可阻塞数十秒）
-                val socket = selfLinkChange { tryConnect(device, name, myGeneration, diagnosticEpoch) }
+                val timeoutMs =
+                    chery?.connectTimeoutMs(device.address) {
+                        val learned = TargetDevicePrefs.learnedChery450(context, device.address)
+                        val services = if (learned == null) cachedUuids(device) else emptyList()
+                        currentTarget() && currentReconnectMode(device.address, preset, learned, services) == CheryReconnect.Mode.CONFIRMED
+                    }
+                // 出站拨号与到期关闭都可能引起 ACL 变化，沿用同一个自发操作窗口。
+                val socket = selfLinkChange { tryConnect(device, name, myGeneration, diagnosticEpoch, timeoutMs) }
                 if (socket != null) {
                     log("BT-C: ✓ 已连入 $name 的无线 iAP2 服务（RFCOMM 建立）")
                     Iap2ReceiverMemory.remember(context, device.address)
                     connected = socket
                     break
                 } else {
+                    if (!isCurrent(myGeneration)) return
                     chery?.reset()
                     retry?.clearStall()
                     if (BtSessionGate.dialBlocked(device.address)) continue
@@ -964,6 +977,7 @@ class Iap2BluetoothClient(
         name: String,
         myGeneration: Long,
         diagnosticEpoch: Long,
+        timeoutMs: Long?,
     ): BluetoothSocket? {
         val target = targetProvider()
         val trace =
@@ -1010,22 +1024,19 @@ class Iap2BluetoothClient(
         }
         val connectStartedAt = SystemClock.elapsedRealtime()
         return try {
-            socket.connect()
-            val cancelled = !isCurrent(myGeneration) || currentSocket.get() !== socket
-            diagnostics.connectFinished(trace, cancelled = cancelled)
-            if (!cancelled) inboundWait.connected(device.address)
+            val connected = RfcommDial.connect(socket, currentSocket, timeoutMs, { isCurrent(myGeneration) }) { socket.connect() }
+            diagnostics.connectFinished(trace, cancelled = !connected)
+            if (!connected) return null
+            inboundWait.connected(device.address)
             socket
         } catch (error: IOException) {
-            currentSocket.compareAndSet(socket, null)
-            runCatching { socket.close() }
             val cancelled = !isCurrent(myGeneration)
             diagnostics.connectFinished(trace, error = error, cancelled = cancelled)
+            // 本机超时也要打断此前连续的快速 READ_FAILED 计数。
             if (!cancelled) noteConnectFailure(device, name, error, SystemClock.elapsedRealtime() - connectStartedAt)
             null
         } catch (error: SecurityException) {
-            currentSocket.compareAndSet(socket, null)
-            runCatching { socket.close() }
-            diagnostics.connectFinished(trace, error = error, cancelled = !running || generation.get() != myGeneration)
+            diagnostics.connectFinished(trace, error = error, cancelled = !isCurrent(myGeneration))
             null
         }
     }

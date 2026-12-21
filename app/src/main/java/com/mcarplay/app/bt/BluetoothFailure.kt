@@ -41,6 +41,7 @@ internal object BluetoothFailure {
         val messages = messages(causes)
         val lower = messages.lowercase(Locale.ROOT)
         return when {
+            error is RfcommDial.Timeout -> "CONNECT_DEADLINE"
             causes.any { it is SecurityException } -> "PERMISSION"
             "service discovery failed" in lower || "unable to start service discovery" in lower -> "SDP_FAILED"
             // Android 的这句同时包含 closed / timeout，不能把它当作确定的超时或对端拒绝。

@@ -46,6 +46,20 @@ class InboundWaitPolicyTest {
     }
 
     @Test
+    fun localConnectDeadlineBreaksConsecutiveFastReadFailures() {
+        fun failed(
+            reason: String,
+            elapsedMs: Long,
+        ) = policy.recordFailureAndShouldPrompt(ADDRESS, headUnitWithoutSignature, reason, elapsedMs)
+
+        repeat(2) { assertFalse(failed("READ_FAILED", 60)) }
+        assertFalse(failed(BluetoothFailure.reason(RfcommDial.Timeout()), 8_000))
+        repeat(2) { assertFalse(failed("READ_FAILED", 60)) }
+        assertFalse(policy.skipOutbound(ADDRESS))
+        assertTrue(failed("READ_FAILED", 60))
+    }
+
+    @Test
     fun slowOrOtherFailuresResetTheCount() {
         policy.failed(ADDRESS, headUnitWithoutSignature, "READ_FAILED", 60)
         policy.failed(ADDRESS, headUnitWithoutSignature, "READ_FAILED", 60)

@@ -96,6 +96,11 @@ still-redacted recent runtime history.
   The fixed summary omits exception text: only allowlisted exception classes,
   fixed reasons, `readRet`, numeric socket status, and known errno tokens survive. `READ_FAILED` does not
   distinguish a closed socket from a timeout when Android reports both possibilities.
+  For a confirmed Chery target, `phase=CONNECT outcome=FAILED reason=CONNECT_DEADLINE`
+  means the app requested closure of the outbound RFCOMM socket after eight seconds
+  in `connect()`. The logged duration also includes socket creation and the time
+  Android took to unblock. Incoming connections and the iAP2 handshake have separate
+  lifetimes. The local timeout does not count as a fast handshake closure.
   Local registration is **not** evidence that the head unit saw the SDP records;
   capability-port connections are not iAP2 handshakes, and a zero count does not
   prove that the head unit never queried SDP. Snapshots end with the process;
@@ -437,6 +442,8 @@ does not prove that attempt created the failing thread. Inspect the stack and ti
 网络写入的峰值可能来自不同帧。对比同一进程相邻 `MEDIA_SAMPLE` 的 GC 累计值可辅助排查。
 若 `debugLogDropped`、`debugLogWriteFailures` 或 `debugLogReadFailures` 大于零，请同时核对日志完整性。
 
+已确认的奇瑞目标主动拨号时，`connect()` 等待 8 秒后应用会请求关闭本次出站连接，记录 `reason=CONNECT_DEADLINE`。
+`elapsedMs` 还包含创建 socket 和系统解除阻塞的时间。此超时不计入握手快断，车机回连和已建立的会话仍按原策略处理。
 已确认的奇瑞目标连续两次在 iAP2 就绪前一秒内快断，手机暂停主动拨号 30 秒，仍接收车机回连。蓝牙上下线不缩短等待，
 用户可手动重试。`BT-RECOVERY result=REQUESTED` 表示系统受理了媒体重连。随后同一目标在观察窗内断开并恢复才记
 `acl=REBUILT`。`NO_REBUILD_OBSERVED` 表示未观察到完整过程，`UNKNOWN` 表示后续记录可能覆盖了结果。交接被接管时可能没有后续记录。

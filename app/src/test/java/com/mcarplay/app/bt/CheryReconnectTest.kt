@@ -59,6 +59,19 @@ class CheryReconnectTest {
     }
 
     @Test
+    fun onlyTheStillConfirmedTargetGetsAConnectDeadline() {
+        val observer = CheryReconnect(car, Mode.OBSERVE_ONLY) { now }
+        assertNull(observer.connectTimeoutMs(car) { true })
+        assertNull(plan.connectTimeoutMs(other) { true })
+        assertNull(plan.connectTimeoutMs(car) { false })
+        assertEquals(8_000L, plan.connectTimeoutMs(car.lowercase()) { true })
+        observer.confirmIfLearned(true)
+        assertEquals(8_000L, observer.connectTimeoutMs(car) { true })
+        assertFalse(observer.confirmedStall)
+        assertFalse(observer.waiting(car))
+    }
+
+    @Test
     fun unknownAutoOnlyObservesThreeConsecutiveFastHandshakeClosures() {
         for (automatic in listOf(true, false)) {
             val observer = CheryReconnect(car, Mode.OBSERVE_ONLY) { now }

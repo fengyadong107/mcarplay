@@ -97,6 +97,20 @@ class BluetoothDiagnosticsTest {
     }
 
     @Test
+    fun localDialDeadlineIsOneFailureEvenWhenAndroidReportsALateReadError() {
+        diagnostics.begin("1234abcd")
+        val attempt = diagnostics.connectStarted(diagnostics.epoch(), address, 12, target)
+        now += 8_000
+        diagnostics.connectFinished(attempt, error = RfcommDial.Timeout())
+        diagnostics.connectFinished(attempt, error = IOException("read failed, read ret: -1"))
+        val end = lines.single { "event=CONNECT_END" in it }
+        assertTrue(end.contains("phase=CONNECT outcome=FAILED elapsedMs=8000"))
+        assertTrue(end.contains("error=SocketTimeoutException reason=CONNECT_DEADLINE"))
+        assertFalse(end.contains(address))
+        assertTrue(diagnostics.summary().contains("outboundAttempts=1 outboundSuccess=0 outboundFailures=1 outboundCancelled=0"))
+    }
+
+    @Test
     fun sdpTimeoutNotStartedAndCompletedHaveDistinctEvidence() {
         diagnostics.begin("1234abcd")
         val epoch = diagnostics.epoch()
