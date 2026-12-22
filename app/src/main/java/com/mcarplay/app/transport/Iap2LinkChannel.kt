@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit
 class Iap2LinkChannel(
     private val stream: DuplexStream,
     name: String = "iap2-link",
+    private val bluetoothResponder: Boolean = false,
     private val log: (String) -> Unit = {},
 ) : Closeable {
     private val engine = Iap2LinkEngine()
@@ -22,7 +23,7 @@ class Iap2LinkChannel(
 
     /** 只护 socket 写：写不能持 [lock]（见 drainOutput 注释）。锁序固定 writeLock → lock。 */
     private val writeLock = Object()
-    private val controls = LinkedBlockingQueue<ByteArray?>()
+    private val controls = LinkedBlockingQueue<InboundControl>()
     private val readyLatch = CountDownLatch(1)
     private val terminatedLatch = CountDownLatch(1)
 
@@ -30,6 +31,35 @@ class Iap2LinkChannel(
     private var terminated = false
     private var readySignalled = false
     private val startedAt = nowMillis()
+
+    private class InboundControl(
+        val bytes: ByteArray,
+        val readAtMs: Long,
+    )
+
+    private var currentReadAtMs = -1L
+
+    @Volatile
+    private var deliveredReadAtMs = -1L
+
+    /** 最近一次 recvControl 返回非空载荷的 read 时刻，距链路创建的毫秒数。 */
+    internal val lastControlReadAtMs: Long get() = deliveredReadAtMs
+
+    /** 与整批入队共用锁，避免首帧出队时漏掉同一次 read 的后续帧。 */
+    internal val hasQueuedControl: Boolean
+        get() = synchronized(lock) { controls.peek()?.let { it !== POISON } == true }
+
+    /** 只跟踪 0x4300 末片，独立于引擎的重传与发送窗口。 */
+    private class Availability {
+        var ordinal: Long? = null
+        var written = false
+        var ackLog: String? = null
+    }
+
+    private val availability = ArrayList<Availability>()
+
+    @Volatile
+    private var writingThrough = 0L
 
     /** 仅在就绪前读到 EOF 或读取失败时记录。使用通道时间，排除建会话前查本机身份及关闭流的耗时。 */
     @Volatile
@@ -56,6 +86,8 @@ class Iap2LinkChannel(
     val isAlive: Boolean get() = !terminated
 
     init {
+        log("LINK handshake role=${if (bluetoothResponder) "responder" else "initiator"}")
+        engine.onPeerAck = ::observeAvailabilityAck
         engine.onPeerSynchronizationAdopted = { sync ->
             log(
                 "LINK: 采纳对端会话表 maxOutgoing=${sync.maxOutgoing} maxLen=${sync.maxLength} " +
@@ -113,15 +145,20 @@ class Iap2LinkChannel(
     /** 对端协商的最大控制载荷（已扣除帧头与校验和），协商前为 null。 */
     fun peerMaxControlPayload(): Int? = synchronized(lock) { engine.peerSynchronization?.maxLength?.minus(Iap2LinkEngine.HEADER_BYTES + 1) }
 
-    /** 排入一个完整控制载荷；链路已死返回 false。窗口满时内部积压，由 ACK 驱动发出。 */
+    /** 窗口满时内部积压，由 ACK 驱动发出。[trackAvailability] 只用于 0x4300 末片诊断。 */
     fun sendControl(
         bytes: ByteArray,
         awaitAck: Boolean = true,
+        trackAvailability: Boolean = false,
     ): Boolean {
         val accepted =
             synchronized(lock) {
                 if (terminated) return false
-                engine.sendControl(bytes, nowMillis(), awaitAck)
+                if (!trackAvailability) return@synchronized engine.sendControl(bytes, nowMillis(), awaitAck)
+                val request = Availability()
+                val queued = engine.sendControl(bytes, nowMillis(), awaitAck) { request.ordinal = it }
+                if (queued) availability += request
+                queued
             }
         drainOutput()
         return accepted
@@ -156,7 +193,9 @@ class Iap2LinkChannel(
                 Thread.currentThread().interrupt()
                 return null
             }
-        return if (polled === null || polled === POISON) null else polled
+        if (polled == null || polled === POISON) return null
+        deliveredReadAtMs = polled.readAtMs
+        return polled.bytes
     }
 
     override fun close() {
@@ -167,7 +206,9 @@ class Iap2LinkChannel(
 
     private fun runReader() {
         try {
-            synchronized(lock) { engine.start(nowMillis()) }
+            synchronized(lock) {
+                if (bluetoothResponder) engine.startBluetoothResponder() else engine.start(nowMillis())
+            }
             drainOutput()
             val buffer = ByteArray(4096)
             while (true) {
@@ -185,10 +226,14 @@ class Iap2LinkChannel(
                     return
                 }
                 if (count == 0) continue
+                val sentAtArrival = writingThrough
+                val readAtMs = nowMillis() - startedAt
                 synchronized(lock) {
                     if (terminated) return
-                    dumpInbound(buffer.copyOf(count))
-                    engine.feed(buffer.copyOf(count), nowMillis())
+                    currentReadAtMs = readAtMs
+                    val bytes = buffer.copyOf(count)
+                    dumpInbound(bytes)
+                    engine.feed(bytes, nowMillis(), sentAtArrival)
                     processEventsLocked()
                     signalReadyLocked()
                 }
@@ -252,7 +297,7 @@ class Iap2LinkChannel(
         while (true) {
             when (val event = engine.pollEvent() ?: return) {
                 is Iap2LinkEngine.Event.Control -> {
-                    if (!controls.offer(event.bytes)) {
+                    if (!controls.offer(InboundControl(event.bytes, currentReadAtMs))) {
                         engine.feedEof()
                         return
                     }
@@ -290,13 +335,56 @@ class Iap2LinkChannel(
         if (bytes.isEmpty()) return false
         dumpOutbound(bytes)
         try {
+            // 读线程可能在 write 返回前收到 ACK；先记录边界，成功返回后才报告写出与 ACK。
+            writingThrough = engine.takenThrough
             stream.write(bytes)
         } catch (error: IOException) {
             synchronized(lock) { finishLocked(error) }
             return false
         }
-        synchronized(lock) { signalReadyLocked() }
+        val writtenAt = nowMillis() - startedAt
+        synchronized(lock) {
+            reportAvailability(writingThrough, writtenAt)
+            signalReadyLocked()
+        }
         return true
+    }
+
+    private fun observeAvailabilityAck(
+        ack: Int,
+        sentAtArrival: Long,
+    ) {
+        for (request in availability) {
+            val ordinal = request.ordinal ?: continue
+            // 累计 ACK 必须落在末片到本次 read 时已交给 write 的区间内。超过半圈不再归因。
+            val span = sentAtArrival - ordinal
+            if (span !in 0L..127L || ((ack - ordinal.toInt()) and 0xFF) > span || request.ackLog != null) continue
+            request.ackLog = "LINK 0x4300 ACK seq=${ordinal and 0xFF} ack=$ack atMs=$currentReadAtMs"
+        }
+        reportAvailability()
+    }
+
+    /** 持 lock。写失败或关闭时，不能把已分配序号、未完成写入的请求算成写出。 */
+    private fun reportAvailability(
+        writtenThrough: Long = 0,
+        writtenAt: Long = 0,
+    ) {
+        availability.removeAll { request ->
+            val ordinal = request.ordinal
+            if (ordinal != null && ordinal <= writtenThrough && !request.written) {
+                request.written = true
+                log("LINK 0x4300 written seq=${ordinal and 0xFF} atMs=$writtenAt")
+            }
+            val ackLog = request.ackLog
+            when {
+                request.written && ackLog != null -> log(ackLog)
+                terminated && !request.written -> log("LINK 0x4300 write=unconfirmed ACK=unconfirmed")
+                terminated || (ordinal != null && writtenThrough - ordinal >= 128) ->
+                    log("LINK 0x4300 ACK=unconfirmed seq=${ordinal?.and(0xFF)}")
+                else -> return@removeAll false
+            }
+            true
+        }
     }
 
     private fun dumpOutbound(bytes: ByteArray) {
@@ -326,6 +414,7 @@ class Iap2LinkChannel(
         if (byPeer) closedByPeer = true
         if (readEnded && !readySignalled) readClosedBeforeReadyMs = nowMillis() - startedAt
         terminated = true
+        reportAvailability()
         controls.offer(POISON) // 哨兵：唤醒阻塞的接收方（LBQ 不接受 null）
         readyLatch.countDown()
         lock.notifyAll()
@@ -353,7 +442,7 @@ class Iap2LinkChannel(
         /** 逐帧摘要日志上限（每方向每连接）。 */
         const val FRAME_LOG_LIMIT = 40
 
-        /** 链路终结哨兵；真实控制载荷至少包含一段 CSM 帧，不会为空。 */
-        val POISON = ByteArray(0)
+        /** 链路终结哨兵，按对象身份区分。 */
+        val POISON = InboundControl(ByteArray(0), -1L)
     }
 }

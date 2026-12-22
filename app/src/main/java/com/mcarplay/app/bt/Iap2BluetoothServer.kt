@@ -48,6 +48,7 @@ class Iap2BluetoothServer(
     /** 目标车机（动态读取：拒绝非目标设备的连入；null=来者不拒）。 */
     private val targetProvider: () -> TargetDevicePrefs.Target? = { null },
     private val diagnostics: BluetoothDiagnostics = BluetoothDiagnostics({}),
+    private val prepareAvailabilityRetry: (String) -> (() -> Boolean)? = { null },
 ) {
     companion object {
         /**
@@ -317,6 +318,7 @@ class Iap2BluetoothServer(
                 onGeneration = { if (inbound.isCurrent) onGeneration(it) },
                 peerAddress = inbound.address,
                 observation = observation,
+                prepareAvailabilityRetry = prepareAvailabilityRetry,
                 onSession = { session ->
                     val published = inbound.publish { reason -> retireControlLink(session, reason) { channel.close() } }
                     if (!published) throw IOException("回连已退役")

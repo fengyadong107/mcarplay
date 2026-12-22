@@ -32,6 +32,9 @@ internal class DiscoveryStats(
     fun stoppedWithoutService(): Boolean = stoppedMs != null && startedMs >= 0 && !startFailed && found == 0
 
     @Synchronized
+    fun scanningWithoutService(): Boolean = stoppedMs == null && startedMs >= 0 && !startFailed && found == 0
+
+    @Synchronized
     fun startFailed(code: Int?) {
         if (stoppedMs != null) return
         startFailed = true

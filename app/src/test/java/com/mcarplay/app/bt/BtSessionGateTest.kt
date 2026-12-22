@@ -21,6 +21,23 @@ class BtSessionGateTest {
     ): BtSessionGate.Inbound = requireNotNull(inbounds.accept(inbounds.generation, address, closeSocket))
 
     @Test
+    fun olderHandshakeCannotClaimTheNextAvailabilityTrialAfterItsReplacementCloses() {
+        val old = requireNotNull(BtSessionGate.beginOutboundHandshake(ADDRESS))
+        val newer = accept(ADDRESS.lowercase())
+        newer.use {
+            assertFalse(old.claimIfLatest { error("已被同车回连取代") })
+            assertTrue(newer.handoff.claimIfLatest { true })
+        }
+        assertFalse(old.claimIfLatest { error("旧握手不能恢复资格") })
+        accept(ADDRESS).use { current ->
+            old.close()
+            assertTrue(current.handoff.claimIfLatest { true })
+            inbounds.detach()
+            assertFalse(current.handoff.claimIfLatest { error("用户已停止") })
+        }
+    }
+
+    @Test
     fun inboundDuringDialWinsBeforeOutboundHandshakeEvenBeforeWorkerStarts() {
         val dialing = CountDownLatch(1)
         val connected = CountDownLatch(1)

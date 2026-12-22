@@ -111,6 +111,9 @@ class CarPlayCtrlAdvertiser(
     /** 当前生效的注册监听器（每次 start 换新实例，避免 already-in-use）。 */
     private var activeListener: NsdManager.RegistrationListener? = null
 
+    @Volatile
+    private var handoffRetry: HandoffRetry? = null
+
     /** 本次注册时刻（force 冷却判定用）。 */
     @Volatile
     private var registeredAtMillis: Long = 0L
@@ -194,6 +197,120 @@ class CarPlayCtrlAdvertiser(
         return ok
     }
 
+    /** 早断补扫只复用本次绑定、监听端口和已有身份。不能重开监听、查询 shell 或等待注册重试。 */
+    @Synchronized
+    internal fun reannounceForHandoff(
+        ssid: String,
+        network: android.net.Network,
+        ready: () -> Boolean,
+    ): Boolean {
+        val socket = serverSocket ?: return false
+        if (socket.isClosed || ssid != registeredSsid || network != registeredNetwork) return false
+        if (registered && SystemClock.uptimeMillis() - registeredAtMillis < FORCE_COOLDOWN_MILLIS) return false
+        val mac = registeredWithMac ?: DeviceIdentity.cachedBluetoothMac() ?: return false
+        if (mac == DeviceIdentity.PLACEHOLDER_MAC) return false
+        val info = serviceInfo(socket.localPort, mac)
+        if (!ready()) return false
+        if (registered) unregisterServiceOnly()
+        val retry = HandoffRetry(ssid, network.networkHandle) { register(serviceInfo(socket.localPort, mac), mac) }
+        register(info, mac, retry)
+        return true
+    }
+
+    /** 只给交接补发留一次恢复机会。提交时抛错和异步注册失败都会使 registered 为 false。 */
+    internal class HandoffRetry(
+        private val ssid: String,
+        private val networkHandle: Long,
+        private val request: () -> Unit,
+    ) {
+        private var used = false
+        private var pending: (() -> Unit)? = null
+
+        /** 已提交但尚未收到回调时，只记住最新一次同网复用。成功或广播更替会丢弃整个对象。 */
+        fun onReuse(
+            ssid: String,
+            networkHandle: Long,
+            registered: Boolean,
+            recover: () -> Unit,
+        ): (() -> Unit)? {
+            if (used || this.ssid != ssid || this.networkHandle != networkHandle) return null
+            if (!registered) return recover
+            pending = recover
+            return null
+        }
+
+        fun takePending(): (() -> Unit)? = pending.also { pending = null }
+
+        fun restore(
+            registered: Boolean,
+            ready: Boolean,
+        ): Boolean? {
+            if (used || registered || !ready) return null
+            used = true
+            return try {
+                request()
+                true
+            } catch (_: RuntimeException) {
+                false
+            }
+        }
+    }
+
+    internal fun restoreFailedHandoff(
+        ssid: String,
+        network: android.net.Network,
+        ready: () -> Boolean,
+    ) {
+        val retry = handoffRetry ?: return
+
+        fun recover() {
+            if (handoffRetry !== retry || !ready()) return
+            val requested =
+                synchronized(this) {
+                    if (handoffRetry !== retry) return
+                    val available = serverSocket?.isClosed == false && registeredSsid == ssid && registeredNetwork == network
+                    retry.restore(registered, available)
+                } ?: return
+            log("$TAG: 复用热点恢复交接公告 ${if (requested) "requested" else "not_sent"}")
+        }
+        val immediate =
+            synchronized(this) {
+                if (handoffRetry !== retry) return
+                retry.onReuse(ssid, network.networkHandle, registered, ::recover)
+            }
+        immediate?.invoke()
+    }
+
+    private fun serviceInfo(
+        localPort: Int,
+        mac: String,
+    ): NsdServiceInfo =
+        NsdServiceInfo().apply {
+            serviceName = SERVICE_NAME
+            serviceType = SERVICE_TYPE
+            setPort(localPort)
+            // TXT id = 本机真实蓝牙 MAC（catplay CarPlayInviter 实证：车机按此
+            // 匹配待邀请的手机，占位值会导致车机永远不邀请 → 0x4301 永不到达）。
+            setAttribute("id", mac)
+            setAttribute("srcvers", SENDER_SRCVERS)
+        }
+
+    private fun register(
+        info: NsdServiceInfo,
+        mac: String,
+        retry: HandoffRetry? = null,
+    ) {
+        // 每次注册用全新 listener：unregisterService 是异步的，复用同一个 listener
+        // 会撞上 "listener already in use"（真车实测 10-11 卡住 ctrl 广播）
+        val freshListener = createListener()
+        activeListener = freshListener
+        handoffRetry = retry
+        nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, freshListener)
+        registered = true
+        registeredAtMillis = SystemClock.uptimeMillis()
+        registeredWithMac = mac
+    }
+
     @Synchronized
     fun start(): Boolean {
         if (registered) return true
@@ -218,24 +335,7 @@ class CarPlayCtrlAdvertiser(
                     "$TAG: 蓝牙 MAC 解析为占位值，已强制重试${if (mac == DeviceIdentity.PLACEHOLDER_MAC) "（仍未成功——车机可能不会邀请，请启动 Shizuku 或在「本机蓝牙地址」中手动填写）" else "成功"}",
                 )
             }
-            val info =
-                NsdServiceInfo().apply {
-                    serviceName = SERVICE_NAME
-                    serviceType = SERVICE_TYPE
-                    setPort(socket.localPort)
-                    // TXT id = 本机真实蓝牙 MAC（catplay CarPlayInviter 实证：车机按此
-                    // 匹配待邀请的手机，占位值会导致车机永远不邀请 → 0x4301 永不到达）。
-                    setAttribute("id", mac)
-                    setAttribute("srcvers", SENDER_SRCVERS)
-                }
-            // 每次注册用全新 listener：unregisterService 是异步的，复用同一个 listener
-            // 会撞上 "listener already in use"（真车实测 10-11 卡住 ctrl 广播）
-            val freshListener = createListener()
-            activeListener = freshListener
-            nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, freshListener)
-            registered = true
-            registeredAtMillis = SystemClock.uptimeMillis()
-            registeredWithMac = mac
+            register(serviceInfo(socket.localPort, mac), mac)
             // 车机在 WiFi 上唯一可见的手机身份就是这几个 TXT 字段：占位 MAC / 版本不符都会
             // 直接导致「不发 ctrl 探测、0x4301 永不到达」，而此前日志完全看不到它们
             // （2026-10-19 奥迪 0.1.7 排查时无法归因），故每次注册都打一行。
@@ -390,6 +490,7 @@ class CarPlayCtrlAdvertiser(
     @Synchronized
     private fun unregisterServiceOnly() {
         registered = false
+        handoffRetry = null
         advertisedAtMillis = 0L
         registeredWithMac = null
         activeListener?.let { runCatching { nsdManager.unregisterService(it) } }
@@ -412,7 +513,11 @@ class CarPlayCtrlAdvertiser(
         object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
                 // 只认当前这次注册：已被注销的旧注册迟到的回调不能把广播标成可见
-                if (activeListener === this) advertisedAtMillis = SystemClock.uptimeMillis()
+                synchronized(this@CarPlayCtrlAdvertiser) {
+                    if (activeListener !== this) return
+                    handoffRetry = null
+                    advertisedAtMillis = SystemClock.uptimeMillis()
+                }
                 log("$TAG: mDNS 注册成功 ${serviceInfo.serviceName}")
             }
 
@@ -420,9 +525,15 @@ class CarPlayCtrlAdvertiser(
                 serviceInfo: NsdServiceInfo,
                 errorCode: Int,
             ) {
-                // 重置状态：下一次 ensureForNetwork（新会话的 0x5703）会重新注册
-                registered = false
-                log("$TAG: mDNS 注册失败 code=$errorCode（下次会话自动重试）")
+                val recover =
+                    synchronized(this@CarPlayCtrlAdvertiser) {
+                        if (activeListener !== this) return
+                        registered = false
+                        advertisedAtMillis = 0L
+                        handoffRetry?.takePending()
+                    }
+                log("$TAG: mDNS 注册失败 code=$errorCode")
+                if (recover != null) Bg.run("ctrl-handoff-retry", recover)
             }
 
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit

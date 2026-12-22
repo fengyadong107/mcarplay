@@ -18,6 +18,34 @@ class WifiJoinCoordinatorTest {
     private val completions = mutableListOf<Boolean>()
 
     @Test
+    fun lateRegistrationFailureCanOnlyRetryTheSameUnclaimedJoin() {
+        fun reuse(onBound: ((Boolean) -> Unit)? = null): Any {
+            lateinit var token: Any
+            val task =
+                joins.prepare(joins.epoch, wifi, onBound) {
+                    networkHandle = 42L
+                    token = joinToken
+                    assertEquals(onBound == null, joins.ownsUnclaimedJoin(token))
+                    true
+                }!!
+            assertTrue(task())
+            return token
+        }
+
+        val first = reuse()
+        assertTrue(joins.ownsUnclaimedJoin(first))
+        val second = reuse()
+        assertFalse(joins.ownsUnclaimedJoin(first))
+        assertTrue(joins.ownsUnclaimedJoin(second))
+        selection++
+        assertFalse(joins.ownsUnclaimedJoin(second))
+        assertFalse(joins.ownsUnclaimedJoin(reuse(completions::add)))
+        val last = reuse()
+        joins.cancel()
+        assertFalse(joins.ownsUnclaimedJoin(last))
+    }
+
+    @Test
     fun startupFailureNeedsTheExactClaimedLinkAndCannotBeUsedForEarlyDiscovery() {
         fun join(link: Long): WifiJoinCoordinator.Binding {
             val task =
@@ -37,6 +65,7 @@ class WifiJoinCoordinatorTest {
         joins.recordFailedHandoff(first, "car")
         assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
         assertTrue(joins.recordFailedStartup(first, "CAR"))
+        assertFalse(joins.claimAvailabilityRetry("CAR", wifi.ssid, 42L))
         assertFalse(joins.recordFailedStartup(first, "other"))
         assertTrue(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
         assertFalse(joins.hasRecoveryEvidence("other", wifi.ssid, 42L))
@@ -83,6 +112,42 @@ class WifiJoinCoordinatorTest {
         assertTrue(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
         joins.cancel()
         assertFalse(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
+    }
+
+    @Test
+    fun availabilityTrialNeedsTwoEmptyScansOnTheSameBindingAndSharesOneBudgetAcrossLinks() {
+        fun failHandoff(
+            link: Long,
+            empty: Boolean,
+        ) {
+            val task =
+                joins.prepare(joins.epoch, wifi.copy(btLinkId = link)) {
+                    networkHandle = 42L
+                    true
+                }!!
+            assertTrue(task())
+            joins.recordFailedHandoff(requireNotNull(joins.awaitBinding(link, wifi.ssid, 0)), "CAR", emptyDiscovery = empty)
+        }
+
+        fun claim() = joins.claimAvailabilityRetry("car", wifi.ssid, 42L)
+        failHandoff(1, false)
+        assertFalse(claim())
+        failHandoff(2, true)
+        selection += 2
+        assertFalse(claim())
+        failHandoff(3, true)
+        assertFalse(joins.claimAvailabilityRetry("other", wifi.ssid, 42L))
+        assertFalse(joins.claimAvailabilityRetry("car", "different", 42L))
+        assertFalse(joins.claimAvailabilityRetry("car", wifi.ssid, 43L))
+        assertTrue(claim())
+        assertFalse(claim())
+        failHandoff(4, true)
+        assertFalse(claim())
+        assertTrue(joins.hasRecoveryEvidence("car", wifi.ssid, 42L))
+        joins.cancel()
+        assertFalse(claim())
+        failHandoff(5, true)
+        assertTrue(claim())
     }
 
     @Test

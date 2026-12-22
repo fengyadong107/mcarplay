@@ -36,6 +36,7 @@ internal fun Iap2LinkChannel.runSenderSession(
     onGeneration: (ReceiverProfile.LinkGeneration) -> Unit = {},
     peerAddress: String? = null,
     observation: ReceiverObservation? = ReceiverDetectionRuntime.observation(peerAddress),
+    prepareAvailabilityRetry: (String) -> (() -> Boolean)? = { null },
     /** 会话对象建好、开始 bring-up 之前回调；供退役链路时发 0xEA01（见 [retireControlLink]）。 */
     onSession: (Iap2SenderSession) -> Unit = {},
 ) {
@@ -58,6 +59,14 @@ internal fun Iap2LinkChannel.runSenderSession(
             context.applicationContext,
             receiverBinding = observation?.binding,
             rememberMfi = !ReceiverDetectionRuntime.collecting(observation),
+            claimAvailabilityRetry = {
+                peerAddress != null &&
+                    observation != null &&
+                    ReceiverDetectionRuntime.isCurrent(observation) &&
+                    !ReceiverDetectionRuntime.collecting(observation) &&
+                    TargetDevicePrefs.learnedChery450(context, peerAddress) == true &&
+                    prepareAvailabilityRetry(peerAddress)?.let(handoff::claimIfLatest) == true
+            },
             onMilestone = { milestone ->
                 if (ReceiverDetectionRuntime.isCurrent(observation)) ConnectionDiagnostics.milestoneCurrent(milestone)
             },

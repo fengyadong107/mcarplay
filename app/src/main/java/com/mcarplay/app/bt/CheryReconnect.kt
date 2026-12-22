@@ -5,11 +5,12 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 奇瑞的出站 RFCOMM 会连上，但 iAP2 协商约 500 ms 即结束。给已选车机留出反向连接的机会。
- * 每个客户端工作线程持有一份，不延长 ACL 生命周期或探测预算，也不持有蓝牙资源。
+ * 每个客户端工作线程持有一份，服务可登记首轮退避内需等回连的 ACL 断开。不延长探测预算。
  */
 internal class CheryReconnect(
     private val address: String,
     private var mode: Mode = Mode.CONFIRMED,
+    manualStart: Boolean = false,
     private val now: () -> Long,
 ) {
     enum class Mode(
@@ -34,6 +35,23 @@ internal class CheryReconnect(
         }
     }
 
+    private class ListenerWindow(
+        val from: Long,
+        val until: Long,
+        val inbound: Long,
+        val signal: CountDownLatch?,
+    ) {
+        @Volatile
+        var guardedDownSince: Long? = null
+    }
+
+    private val selection = TargetDevicePrefs.selectionRevision
+    private var listenerDeadline = if (manualStart) now() + OutboundProbePolicy.USER_WINDOW_MILLIS else 0L
+
+    @Volatile
+    private var listenerWindow: ListenerWindow? = null
+
+    private var responderUsed = false
     private var attempted = false
     private var fastCloses = 0
     private var lastInbound = BtSessionGate.inboundRevision
@@ -48,6 +66,48 @@ internal class CheryReconnect(
         peer: String,
         stillConfirmed: () -> Boolean,
     ): Long? = if (mode == Mode.CONFIRMED && address.equals(peer, true) && stillConfirmed()) CONNECT_TIMEOUT_MS else null
+
+    /** 仅在一次真实快断后的正常拨通时领取。重置连续计数、ACL 唤醒均不补发机会。 */
+    fun claimResponder(
+        peer: String,
+        learnedAndBonded: () -> Boolean,
+    ): Boolean {
+        if (responderUsed || mode != Mode.CONFIRMED || fastCloses != 1 || !address.equals(peer, true)) return false
+        if (selection != TargetDevicePrefs.selectionRevision || lastInbound != BtSessionGate.inboundRevision || !learnedAndBonded()) {
+            return false
+        }
+        responderUsed = true
+        return true
+    }
+
+    /** 只补足手动启动的首次退避。不重新打开出站探测，不因新的 ACL 广播或后续快断延期。 */
+    fun listenerGraceMs(
+        peer: String,
+        lossMs: Long,
+    ): Long {
+        val window = listenerWindow ?: return 0
+        if (!address.equals(peer, true) || lossMs !in window.from until window.until || window.signal?.count == 0L) return 0
+        if (selection != TargetDevicePrefs.selectionRevision || window.inbound != BtSessionGate.inboundRevision) return 0
+        return (window.until - now()).coerceAtLeast(0)
+    }
+
+    /** 服务决定延后下车判定时，只保留监听。即使这次掉线落在自发操作尾窗，也不能在到期时抢先重拨。 */
+    fun guardAclLoss(lossMs: Long) {
+        val loss = BtAclTracker.observe(address) ?: return
+        if (loss.atMillis == lossMs && !loss.connected) listenerWindow?.guardedDownSince = loss.downSince
+    }
+
+    fun listenerOnly(
+        peer: String,
+        acl: BtAclTracker.Observation?,
+    ): Boolean {
+        val downSince = acl?.downSince ?: return false
+        val window = listenerWindow ?: return false
+        return address.equals(peer, true) &&
+            selection == TargetDevicePrefs.selectionRevision &&
+            window.signal?.count != 0L &&
+            window.guardedDownSince == downSince
+    }
 
     /** 退避休眠期间一条回连可能已完整地开始又结束，不能跨过它累计快断；已开始的退避照常等完。 */
     fun observeInbound(revision: Long) {
@@ -127,6 +187,25 @@ internal class CheryReconnect(
         return 0
     }
 
+    private fun backoff(
+        delay: Long,
+        signal: CountDownLatch?,
+    ) {
+        val start = now()
+        nextDialAt = start + delay
+        retrySignal = signal
+        if (mode == Mode.CONFIRMED && start < listenerDeadline) {
+            listenerWindow = ListenerWindow(start, minOf(nextDialAt, listenerDeadline), lastInbound, signal)
+            listenerDeadline = 0L
+        }
+    }
+
+    /** 对端没发起握手时仍让出 RFCOMM，但本机超时不能算第二次早断或触发普通蓝牙恢复。 */
+    fun responderTimedOut(signal: CountDownLatch) {
+        fastCloses = 0
+        backoff(SLOW_RETRY_MS, signal)
+    }
+
     /** 只统计本轮目标真正开始协商后的快速关链。拨通 RFCOMM 不能清空这个计数。 */
     fun finished(
         peer: String,
@@ -144,8 +223,7 @@ internal class CheryReconnect(
         val retries = fastCloses - mode.threshold
         val shortRetries = if (mode == Mode.OBSERVE_ONLY) SHORT_RETRIES else 0
         val delay = if (retries < shortRetries) RETRY_MS else SLOW_RETRY_MS
-        nextDialAt = now() + delay
-        retrySignal = signal
+        backoff(delay, signal)
         // 观察模式保留原 ACL 唤醒逻辑，拨号本身拉起的 ACL 不算新的唤醒事件。
         BtAclTracker.observe(peer)?.takeIf { it.connected }?.let { lastAcl = it }
         if (retries == 0 || retries == shortRetries) {
@@ -160,6 +238,7 @@ internal class CheryReconnect(
     }
 
     fun reset() {
+        listenerWindow = null
         nextDialAt = 0
         fastCloses = 0
         retrySignal = null

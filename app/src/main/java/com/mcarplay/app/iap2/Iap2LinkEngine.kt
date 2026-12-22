@@ -6,7 +6,7 @@ import java.io.ByteArrayOutputStream
 private const val PHONE_DECLARED_MAX_OUTGOING = 0x7F
 
 /**
- * iAP2 链路引擎（发送端实现；链路层协议对称，本实现按「发起方」工作）。
+ * iAP2 链路引擎（默认发起方，RFCOMM 可通过 [startBluetoothResponder] 等待对端发起）。
  *
  * 握手（无线模式，手机为发起方——DiPlay/xcertplay 的 openWireless 以
  * initiateNegotiation=false 等待手机发起）：
@@ -104,6 +104,7 @@ class Iap2LinkEngine(
         var retransmissions: Int = 0,
         var deadlineMillis: Long = 0,
         val awaitAck: Boolean = true,
+        val onOutput: ((Long) -> Unit)? = null,
     )
 
     var state: State = State.IDLE
@@ -111,7 +112,12 @@ class Iap2LinkEngine(
     var peerSynchronization: SynchronizationPayload? = null
         private set
 
-    private var sentSequence = INITIAL_SEQUENCE
+    // 仅在首次输出时递增，线上仍为低 8 位。诊断时可区分同一序号的不同轮次。
+    private var sendOrdinal = INITIAL_SEQUENCE.toLong()
+    private val sentSequence: Int get() = sendOrdinal.toInt() and 0xFF
+    internal var takenThrough = 0L
+        private set
+    internal var onPeerAck: ((ack: Int, sentAtArrival: Long) -> Unit)? = null
     private var lastSentAcknowledged: Int? = null
     private var lastReceivedInOrder = 0
 
@@ -176,6 +182,7 @@ class Iap2LinkEngine(
 
     /** 本引擎是否发起过 SYN（start=发起方；enterNegotiating/startResponder=响应方）。 */
     private var originatedSyn = false
+    private var bluetoothResponder = false
 
     /**
      * **本方声明的发送窗口**（LSP maxOutgoing 语义 = 声明方自己的未确认包上限）：
@@ -252,9 +259,17 @@ class Iap2LinkEngine(
         state = State.NEGOTIATING
     }
 
+    /** RFCOMM 响应方先等车机探测，再等 SYN 与最终 ACK。等待预算由上层控制。 */
+    fun startBluetoothResponder() {
+        if (state != State.IDLE) return
+        bluetoothResponder = true
+        enterNegotiating()
+    }
+
     fun feed(
         bytes: ByteArray,
         nowMillis: Long,
+        sentAtArrival: Long = takenThrough,
     ) {
         if (state == State.DEAD) return
         var offset = 0
@@ -265,7 +280,7 @@ class Iap2LinkEngine(
                 return
             }
             val count = minOf(room, bytes.size - offset)
-            receive.append(bytes, offset, count)
+            receive.append(bytes, offset, count, sentAtArrival)
             offset += count
             while (parseAvailable(nowMillis) && state != State.DEAD) {
                 // 排空所有完整帧
@@ -277,6 +292,7 @@ class Iap2LinkEngine(
 
     fun takeOutput(): ByteArray {
         val bytes = output.toByteArray()
+        if (bytes.isNotEmpty()) takenThrough = sendOrdinal
         output.reset()
         return bytes
     }
@@ -322,11 +338,13 @@ class Iap2LinkEngine(
      * [awaitAck]=false：发后不管——不计入未确认清单、不重传，**链路不会因它未被 ACK
      * 而死亡**。用于 Audi 实测中「接受但从不 ACK」的消息（0x4E0E 传输标识：车机对
      * 其他包毫秒级 ACK、唯独不认它，重传看门狗曾据此在 +20s 杀掉整条蓝牙链路）。
+     * [onOutput] 只记录首次进入输出缓冲的序号，不代表底层流已写成功。
      */
     fun sendControl(
         bytes: ByteArray,
         nowMillis: Long,
         awaitAck: Boolean = true,
+        onOutput: ((Long) -> Unit)? = null,
     ): Boolean {
         if (state == State.DEAD) return false
         val limit = (peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1
@@ -334,7 +352,7 @@ class Iap2LinkEngine(
             die("control payload ${bytes.size} exceeds negotiated limit $limit")
             return false
         }
-        sendBacklog += Packet(0, bytes.copyOf(), awaitAck = awaitAck)
+        sendBacklog += Packet(0, bytes.copyOf(), awaitAck = awaitAck, onOutput = onOutput)
         drainSendWindow(nowMillis)
         return true
     }
@@ -342,10 +360,19 @@ class Iap2LinkEngine(
     // ---- 接收解析 ----
 
     private fun parseAvailable(nowMillis: Long): Boolean {
-        // 丢弃帧头前的杂字节（含对端 marker FF55…）
+        // 仅 RFCOMM 响应方在协商时回显完整的 FF55 marker，保留跨 read 的前缀。
         while (receive.size >= 2 &&
             !(receive[0] == 0xFF.toByte() && receive[1] == 0x5A.toByte())
         ) {
+            if (bluetoothResponder && state == State.NEGOTIATING && receive[0] == MARKER[0]) {
+                val available = minOf(receive.size, MARKER.size)
+                if ((0 until available).all { receive[it] == MARKER[it] }) {
+                    if (available < MARKER.size) return false
+                    receive.discard(MARKER.size)
+                    appendOutput(MARKER)
+                    continue
+                }
+            }
             receive.discard(1)
         }
         if (receive.size < HEADER_BYTES) return false
@@ -360,6 +387,7 @@ class Iap2LinkEngine(
             return true
         }
         if (receive.size < length) return false
+        val sentAtArrival = receive.sentAtFrameStart
         val frame = receive.take(length)
         val payloadWithChecksum = frame.copyOfRange(HEADER_BYTES, length)
         if (payloadWithChecksum.isNotEmpty() && !checksumValid(payloadWithChecksum)) {
@@ -381,6 +409,7 @@ class Iap2LinkEngine(
             sessionId = u8(frame[7]),
             payload = payload,
             nowMillis = nowMillis,
+            sentAtArrival = sentAtArrival,
         )
         return true
     }
@@ -392,6 +421,7 @@ class Iap2LinkEngine(
         sessionId: Int,
         payload: ByteArray?,
         nowMillis: Long,
+        sentAtArrival: Long,
     ) {
         onFrameReceived?.invoke(control, sequence, ack, sessionId, payload?.size ?: 0)
         if (control and CONTROL_RESET != 0) {
@@ -432,12 +462,11 @@ class Iap2LinkEngine(
                 // 一次 0x1D00 都没走到（日志：133 条 SYN / 0 条 ACK）。
                 sendSynchronizationEcho(sync, sequence)
                 if (firstAdoption) onPeerSynchronizationAdopted?.invoke(sync)
-                // 响应方（未发过 SYN）回显即视为协商完成：对端见到 SYN|ACK 后即认为
-                // 链路可用（MIB3 真机 iPhone 发完 SYN|ACK 立即发 0x1D00，不等 ACK）；
-                // 发起方仍等对端 ACK/数据（原语义）
-                if (echoFirst || !originatedSyn) completeNegotiationIfPending(nowMillis)
+                // 只有虚拟链路可在回显后立即就绪，RFCOMM 响应方必须收到最终 ACK。
+                if (!bluetoothResponder && (echoFirst || !originatedSyn)) completeNegotiationIfPending(nowMillis)
             } else if (sync != null &&
                 !isPureSyn &&
+                !bluetoothResponder &&
                 adoptedSynchronization == null &&
                 state == State.NEGOTIATING
             ) {
@@ -458,6 +487,17 @@ class Iap2LinkEngine(
                 completeNegotiationIfPending(nowMillis)
             }
         }
+        if (bluetoothResponder && state == State.NEGOTIATING) {
+            // 同批输入中的 ACK 不可能确认刚生成、尚未交给传输层的 SYN|ACK。
+            if (control != CONTROL_ACKNOWLEDGEMENT ||
+                lastEchoPeerSequence == null ||
+                ack != lastEchoOwnSequence ||
+                sentAtArrival < sendOrdinal
+            ) {
+                return
+            }
+        }
+        if (control == CONTROL_ACKNOWLEDGEMENT && state == State.NORMAL) onPeerAck?.invoke(ack, sentAtArrival)
         if (control and CONTROL_ACKNOWLEDGEMENT != 0) {
             handleAcknowledgement(ack, nowMillis)
         }
@@ -534,7 +574,8 @@ class Iap2LinkEngine(
             onSynchronizationEchoSent?.invoke()
             return
         }
-        val ownSequence = nextSequence(sentSequence).also { sentSequence = it }
+        sendOrdinal++
+        val ownSequence = sentSequence
         writePacket(ownSyncOf(sync).encode(), ownSequence, CONTROL_SYNCHRONIZE or CONTROL_ACKNOWLEDGEMENT, 0)
         lastEchoPeerSequence = peerSequence
         lastEchoOwnSequence = ownSequence
@@ -588,10 +629,11 @@ class Iap2LinkEngine(
                 return
             }
             sendBacklog.removeFirst()
-            sentSequence = nextSequence(sentSequence)
+            sendOrdinal++
             packet.sequence = sentSequence
             packet.deadlineMillis = nowMillis + retransmissionTimeoutMillis
             writePacket(packet.payload, packet.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
+            packet.onOutput?.invoke(sendOrdinal)
             if (!packet.awaitAck) continue // 发后不管：不追踪、不重传（见 sendControl 注释）
             if (peer == null || peer.maxRetransmissions > 0) {
                 unacknowledged += packet
@@ -692,6 +734,12 @@ class Iap2LinkEngine(
         private val bytes = ByteArray(0xFFFF + 8)
         private var head = 0
         private var tail = 0
+        private var newBytesStart = 0
+        private var previousSent = 0L
+        private var currentSent = 0L
+
+        // 每次追加前最多剩一个未解析完的帧。拆包 ACK 沿用帧首到达时的发送进度。
+        val sentAtFrameStart: Long get() = if (head < newBytesStart) previousSent else currentSent
 
         val size: Int get() = tail - head
 
@@ -706,7 +754,11 @@ class Iap2LinkEngine(
             source: ByteArray,
             offset: Int,
             count: Int,
+            sentAtArrival: Long,
         ) {
+            previousSent = sentAtFrameStart
+            newBytesStart = tail
+            currentSent = sentAtArrival
             source.copyInto(bytes, tail, offset, offset + count)
             tail += count
         }
@@ -730,6 +782,7 @@ class Iap2LinkEngine(
         private fun compact() {
             if (head == 0) return
             if (head < tail) bytes.copyInto(bytes, 0, head, tail)
+            newBytesStart = (newBytesStart - head).coerceAtLeast(0)
             tail -= head
             head = 0
         }
@@ -759,8 +812,6 @@ class Iap2LinkEngine(
             sequence: Int,
             previous: Int,
         ): Int = (sequence - previous) and 0xFF
-
-        private fun nextSequence(sequence: Int): Int = (sequence + 1) and 0xFF
 
         private fun checksumValid(bytes: ByteArray): Boolean {
             var sum = 0

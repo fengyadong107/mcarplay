@@ -37,7 +37,7 @@ internal class AclLossGuard(
     private fun stillDisconnected(): Boolean =
         loss?.connected != true && BtAclTracker.observe(address) === loss && ConnectionDiagnostics.timeline.snapshot()?.id == attempt
 
-    /** 仅匹配刚发起的本车配置文件重连。真实下车在宽限结束后仍会收口。 */
+    /** 仅补足本车配置文件重连或手动启动首轮退避的剩余时间。到期仍须复查本次断开。 */
     fun profileRecoveryGraceMs(): Long {
         val at = loss?.atMillis ?: return 0
         return if (stillDisconnected()) SessionController.profileRecoveryGraceMs(address, at) else 0
@@ -124,7 +124,10 @@ class CarPlayService : Service() {
                 Bg.run("acl-flap-guard") {
                     Thread.sleep(ACL_FLAP_GUARD_MS)
                     val recoveryGrace = guard.profileRecoveryGraceMs()
-                    if (recoveryGrace > 0) Thread.sleep(recoveryGrace)
+                    if (recoveryGrace > 0) {
+                        fileLog("AUTO: 蓝牙恢复窗口内保留回连监听，${recoveryGrace}ms 后复查")
+                        Thread.sleep(recoveryGrace)
+                    }
                     if (guard.shouldEndSession()) {
                         endSessionForParkedCar()
                     } else {

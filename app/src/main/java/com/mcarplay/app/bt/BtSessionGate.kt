@@ -43,6 +43,12 @@ object BtSessionGate {
                     false
                 }
 
+        /** 仅最新同车握手能消费上一条链路留下的时序试验。锁内只做内存判断，不查偏好或收发数据。 */
+        fun claimIfLatest(claim: () -> Boolean): Boolean =
+            synchronized(BtSessionGate) {
+                linkId == null && handoffs[address] === this && !sessionActive && claim()
+            }
+
         /** 在撤销入站登记前保护同车出站。控制器同步认领后，异步任务负责最终释放。 */
         fun offer(
             id: Long,

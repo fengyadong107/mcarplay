@@ -873,6 +873,17 @@ object SessionController {
             val targetProvider: () -> TargetDevicePrefs.Target? = {
                 appContext?.let { TargetDevicePrefs.get(it) }
             }
+
+            // 双向握手共用一次时序试验，手选车型或启动阶段的失败不能作为试验依据。
+            fun prepareAvailabilityRetry(peer: String): (() -> Boolean)? {
+                // currentNetwork 要查系统网络状态，在蓝牙互斥区外完成。领取时再核对本车、绑定和最新链路。
+                val handle = wifiConnector?.currentNetwork?.networkHandle ?: return null
+                return {
+                    waitingForCarBluetooth() &&
+                        (VehiclePresetRuntime.current == VehiclePreset.AUTO || VehiclePresetRuntime.current == VehiclePreset.CHERY) &&
+                        wifiJoins.claimAvailabilityRetry(peer, boundCarSsid, handle)
+                }
+            }
             bluetoothServer =
                 Iap2BluetoothServer(
                     context,
@@ -888,6 +899,7 @@ object SessionController {
                     },
                     targetProvider = targetProvider,
                     diagnostics = bluetoothDiagnostics,
+                    prepareAvailabilityRetry = ::prepareAvailabilityRetry,
                 )
             bluetoothClient =
                 Iap2BluetoothClient(
@@ -904,6 +916,7 @@ object SessionController {
                     },
                     targetProvider = targetProvider,
                     diagnostics = bluetoothDiagnostics,
+                    prepareAvailabilityRetry = ::prepareAvailabilityRetry,
                     onAdapterStateChanged = { state -> bluetoothServer?.onAdapterStateChanged(state) },
                     // 上一轮配对断链会置 connectCancelled，但监听仍在接收新连接。用户停止则会关闭监听。
                     canAwaitReturn = { !isDisconnecting() && bluetoothServer?.isRunning == true },
@@ -1696,6 +1709,20 @@ object SessionController {
                 if (boundCarSsid == wifi.ssid && existing != null) {
                     networkHandle = existing.networkHandle
                     appendLog("WIFI: 车机热点已绑定，复用网络通道")
+                    if (onBound == null && wifi.btLinkId != null) {
+                        val token = joinToken
+                        val ssid = wifi.ssid
+                        ctrlAdvertiser?.restoreFailedHandoff(ssid, existing) {
+                            !isDisconnecting() &&
+                                isSessionRunning() &&
+                                !sessionStarting.get() &&
+                                videoSender?.isRunning != true &&
+                                wifiConnector === connector &&
+                                connector.currentNetwork == existing &&
+                                boundCarSsid == ssid &&
+                                wifiJoins.ownsUnclaimedJoin(token)
+                        }
+                    }
                     return@prepare true
                 }
                 if (videoSender?.isRunning == true || !wifiJoins.publish(this) { boundCarSsid = null }) return@prepare false
@@ -3821,8 +3848,24 @@ object SessionController {
                 )
             }
         }
+        val ctrl =
+            ctrlAdvertiser?.let { advertiser ->
+                CheryDiscovery.Ctrl(advertiser::lastInviteAtMillis, advertiser::advertisedAtMillis) { ready ->
+                    advertiser.reannounceForHandoff(endpoint.ssid, network) {
+                        ctrlAdvertiser === advertiser && !BtSessionGate.outboundPaused && ready()
+                    }
+                }
+            }
+        var bothScansEmpty = false
         val browser =
-            CheryDiscovery.discover(id, ENDPOINT_RESOLVE_WAIT_MS, ::current, ::appendLog) {
+            CheryDiscovery.discover(
+                id,
+                ENDPOINT_RESOLVE_WAIT_MS,
+                ::current,
+                ::appendLog,
+                ctrl,
+                onBothScansEmpty = { bothScansEmpty = true },
+            ) {
                 CarPlayServiceBrowser(
                     context,
                     log = {},
@@ -3835,7 +3878,13 @@ object SessionController {
         if (!current()) return note("superseded")
         val matched = browser.awaitEndpoint(0)
         if (matched == null) {
-            wifiJoins.recordFailedHandoff(binding, target.address)
+            val recorded =
+                synchronized(BtSessionGate) {
+                    if (!handoff.isCurrent) return@synchronized false
+                    wifiJoins.recordFailedHandoff(binding, target.address, emptyDiscovery = bothScansEmpty)
+                    true
+                }
+            if (!recorded) return note("superseded")
             val reason =
                 if (browser.discoverySummary().startsWith("nsd=accept_pending")) {
                     "accept_pending"

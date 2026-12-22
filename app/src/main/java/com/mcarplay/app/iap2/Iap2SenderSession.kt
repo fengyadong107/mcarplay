@@ -76,6 +76,8 @@ class Iap2SenderSession(
     private val receiverBinding: String? = null,
     /** 检测草稿不修改自动兼容记忆。 */
     private val rememberMfi: Boolean = true,
+    /** 只有上次早断后仍绑定同一台已识别车机，且当前链路声明完整时才尝试一次。 */
+    private val claimAvailabilityRetry: () -> Boolean = { false },
     /** 链路就绪、识别接受、认证完成三个里程碑（诊断用，不影响协议流程）。 */
     private val onMilestone: (ConnectionMilestone) -> Unit = {},
 ) {
@@ -140,6 +142,7 @@ class Iap2SenderSession(
 
     /** 0x4301 原始体是否已记录（每轮会话一次，避免周期补发刷屏）。 */
     private var startSessionRawLogged = false
+    private var firstStartSessionSeen = false
 
     /** 最近一次晚到 0x4301 的端点指纹（车机周期重发相同内容时不重复打详情）。 */
     private var lastLateStartSessionSignature: Int? = null
@@ -386,18 +389,39 @@ class Iap2SenderSession(
                     "（清单不完整不能反证「不支持」；车机对未声明消息通常照常处理）",
             )
         }
+        // 首连保持原顺序。奇瑞同时声明两组交换，只有本轮同车双空扫后的下一条合格链路可试提前通知。
+        val earlyAvailability =
+            legacyWifiExchange &&
+                mfiResponded &&
+                eaProtocols.isEmpty() &&
+                receiverSignals.manufacturer?.trim().equals("CHERY", ignoreCase = true) &&
+                declaresReceiveWifi == true &&
+                declaresSendWifi == true &&
+                accessoryDeclaresReceive(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER) == true &&
+                accessoryDeclaresReceive(Iap2MessageIds.CARPLAY_AVAILABILITY) == true &&
+                accessoryDeclaresSend(Iap2MessageIds.CARPLAY_START_SESSION) == true &&
+                !firstStartSessionSeen &&
+                !channel.hasQueuedControl &&
+                channel.isAlive &&
+                claimAvailabilityRetry()
+        var earlyQueued: Boolean? = null
         val wifiFromExchange: WifiConfiguration? =
             if (!legacyWifiExchange) {
                 null
             } else {
+                if (earlyAvailability) {
+                    log("iap2 CHERY availability=early_transport")
+                    sendFireAndForget(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER, Iap2Csm.string(0, bluetoothMac))
+                }
                 send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
+                if (earlyAvailability) earlyQueued = sendAvailability()
                 // 0x5703 分段等待：先重发问候、再重发 0x5702，最后才放弃走 0x4300/0x4301。
                 var wifiConfiguration =
                     expectOrNull(
                         Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION,
                         wifiRescueDeadline(deadline, 1_500L),
                     )
-                if (wifiConfiguration == null) {
+                if (wifiConfiguration == null && !(earlyAvailability && preferPendingStartWithWifi())) {
                     sendDeviceStateGreetings(force = true)
                     log("iap2 0x5703 1.5s 未到——重发设备状态问候，继续等待")
                     wifiConfiguration =
@@ -406,7 +430,7 @@ class Iap2SenderSession(
                             wifiRescueDeadline(deadline, 1_300L),
                         )
                 }
-                if (wifiConfiguration == null) {
+                if (wifiConfiguration == null && !(earlyAvailability && preferPendingStartWithWifi())) {
                     send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                     log("iap2 0x5702 重发一次（首次仅链路 ACK）")
                     // 分片等待并检查 ctrl 邀请：帕萨特 2025（2026-10-31 23:50）入网后 26 秒即发邀请，
@@ -418,21 +442,24 @@ class Iap2SenderSession(
                                 Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION,
                                 wifiRescueDeadline(deadline, INVITE_POLL_MILLIS),
                             )
-                        if (wifiConfiguration == null && receiverInvited?.invoke() == true) {
-                            log("iap2 0x5703 未到但车机已在 WiFi 上发 ctrl 邀请——停止等待凭据，转入兜底")
-                            break
-                        }
-                        if (wifiConfiguration == null && hasPendingMessage(Iap2MessageIds.CARPLAY_START_SESSION)) {
+                        if (wifiConfiguration == null &&
+                            hasPendingMessage(Iap2MessageIds.CARPLAY_START_SESSION) &&
+                            (!earlyAvailability || preferPendingStartWithWifi())
+                        ) {
                             // StartHID 窗口内早到的 0x4301 自带 AP 信息：不必再等 0x5703，
                             // 否则要空等到整轮 deadline 才用得上这个端点（奔驰 MBUX 2026-11-19）。
                             log("iap2 0x4301 已到（早于 0x5703）——停止等待旧协议凭据，改用 0x4301 自带 AP 信息")
+                            break
+                        }
+                        if (wifiConfiguration == null && receiverInvited?.invoke() == true) {
+                            log("iap2 0x5703 未到但车机已在 WiFi 上发 ctrl 邀请——停止等待凭据，转入兜底")
                             break
                         }
                         if (!channel.isAlive) break
                     }
                 }
                 if (wifiConfiguration == null) {
-                    log("iap2 0x5703 三段救援（问候/0x5702 重发）后仍未到达——改走 0x4300/0x4301（新版协议自带 AP 信息）")
+                    log("iap2 0x5703 未到，改用 0x4301 自带 AP 信息（如有）")
                     null
                 } else {
                     // 显式断言：上面按分段等待赋值过 3 次，避免依赖 var 的智能转换
@@ -462,11 +489,7 @@ class Iap2SenderSession(
         //    超时返回无端点的 CarPlayEndpoint，由主控 mDNS 合成。
         // 0x4300 同样发后不管：2026-10-11 12:52 轮实测车机曾对它停止 ACK
         // （事件通道 SYN 洪水把它打懵的时段），链路看门狗险些再次自杀。
-        val availabilityQueuedWhileAlive =
-            sendFireAndForget(
-                Iap2MessageIds.CARPLAY_AVAILABILITY,
-                Iap2Csm.group(1, Iap2Csm.u8(0, 1), Iap2Csm.string(1, bluetoothMac)),
-            )
+        val availabilityQueuedWhileAlive = earlyQueued ?: sendAvailability()
         // 车机声明里没有 0x4301 就直接跳过等待（Audi 实测每轮白等 10s）：
         // 真 iPhone 对这类车机也不等——AirPlay 端点经 mDNS/网关合成。
         val declaresStartSession = accessoryDeclaresSend(Iap2MessageIds.CARPLAY_START_SESSION)
@@ -599,16 +622,20 @@ class Iap2SenderSession(
         // 真机顺序：0x4301 之后回 0x4E0E（传输标识确认）。
         // Audi 实测：车机对该消息**接受但从不 ACK**（其余包毫秒级 ACK）——必须发后不管，
         // 否则重传看门狗在 +20s 把整条蓝牙链路杀掉（EA 会话/触摸载体随之丢失）。
-        sendFireAndForget(
-            Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
-            Iap2Csm.string(0, bluetoothMac),
-            allowClosedLink = canRediscover,
-        )
+        if (!earlyAvailability) {
+            sendFireAndForget(
+                Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER,
+                Iap2Csm.string(0, bluetoothMac),
+                allowClosedLink = canRediscover,
+            )
+        } else if (!canRediscover && !channel.isAlive) {
+            throw IOException("iAP2 链路在提前通知后关闭")
+        }
         if (canRediscover && !channel.isAlive) {
             if (hasQueuedStartSession() || Thread.currentThread().isInterrupted) {
-                throw IOException("iAP2 链路在发送 0x4e0e 时关闭")
+                throw IOException("iAP2 链路关闭时仍有待处理的端点或会话已取消")
             }
-            log("iap2 CHERY 0x4300 入队时链路存活（写出和 ACK 未核实），随后断链且未收到 0x4301，交由主控核对本轮热点并重新发现")
+            log("iap2 CHERY 0x4300 入队后断链且未收到 0x4301，交由主控核对本轮热点并重新发现")
             return endpoint.copy(receiverSignals = receiverSignals, closedBeforeEndpoint = true)
         }
         log("iap2 0x4e0d/0x4e0e/0x4300 —— Phase 1 完成：拿到热点凭据与（可能的）AirPlay 端点")
@@ -1017,6 +1044,29 @@ class Iap2SenderSession(
             }
         }
 
+    private fun sendAvailability(): Boolean =
+        sendFireAndForget(
+            Iap2MessageIds.CARPLAY_AVAILABILITY,
+            Iap2Csm.group(1, Iap2Csm.u8(0, 1), Iap2Csm.string(1, bluetoothMac)),
+        )
+
+    /** 提前通知后，只有地址的 0x4301 仍要等 0x5703。后续若补齐 AP，淘汰旧端点，保留订阅和后续更新。 */
+    private fun preferPendingStartWithWifi(): Boolean {
+        val id = Iap2MessageIds.CARPLAY_START_SESSION
+        val complete =
+            pendingFrames.indexOfFirst { frame ->
+                if (frame.messageId != id) return@indexOfFirst false
+                val group = Iap2Csm.parseParams(frame.body).lastOrNull { it.id == 1 } ?: return@indexOfFirst false
+                val wifi = parseWirelessAp(Iap2Csm.parseParams(group.value)) ?: return@indexOfFirst false
+                wifi.ssid.isNotBlank() && wifi.passphrase.isNotBlank()
+            }
+        if (complete < 0) return false
+        for (index in complete - 1 downTo 0) {
+            if (pendingFrames[index].messageId == id) pendingFrames.removeAt(index)
+        }
+        return true
+    }
+
     /**
      * [send] 的发后不管变体。true 表示所有分片已入队且检查时链路存活。窗口满时分片仍可能排队，
      * 无法据此确认实际写出或对端 ACK。只有最后一帧允许将已确认的断链交给调用方处理。
@@ -1031,7 +1081,8 @@ class Iap2SenderSession(
         var offset = 0
         while (offset < frame.size) {
             val end = minOf(offset + limit, frame.size)
-            if (!channel.sendControl(frame.copyOfRange(offset, end), awaitAck = false)) {
+            val track = messageId == Iap2MessageIds.CARPLAY_AVAILABILITY && end == frame.size
+            if (!channel.sendControl(frame.copyOfRange(offset, end), awaitAck = false, trackAvailability = track)) {
                 if (allowClosedLink && !channel.isAlive) return false
                 throw IOException("iAP2 链路在发送 0x${messageId.toString(16)} 时关闭")
             }
@@ -1150,6 +1201,10 @@ class Iap2SenderSession(
         val bytes = channel.recvControl(timeoutMillis) ?: return null
         val frames = parser.offer(bytes)
         if (frames.isEmpty()) return null
+        if (!firstStartSessionSeen && frames.any { it.messageId == Iap2MessageIds.CARPLAY_START_SESSION }) {
+            firstStartSessionSeen = true
+            log("iap2 first_4301 atMs=${channel.lastControlReadAtMs}")
+        }
         frames.forEachIndexed { index, frame -> if (index > 0) receivedFrames += frame }
         return frames.first()
     }

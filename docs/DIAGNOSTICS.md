@@ -142,6 +142,22 @@ still-redacted recent runtime history.
   a full three-second `round=1` with `nsd=no_service`. Both scans share the
   original Wi-Fi binding and 12-second handoff deadline. An incoming session
   takes priority. Discovery errors and rejected candidates do not trigger a second scan.
+  During the second scan, `ctrl=requested` records one registration request for the
+  phone's control service. It does not confirm service visibility or a receiver invitation.
+  After two empty scans on the same bound network, `availability=early_transport`
+  identifies a single retry on a previously recognized Chery 450.14. This moves
+  the transport identifier before the Wi-Fi request and sends availability before
+  waiting for credentials. An address-only reply still needs Wi-Fi credentials.
+- `LINK handshake role=responder` marks a phone-initiated RFCOMM connection
+  waiting up to 1.5 seconds for the paired receiver to start iAP2 after a fast close.
+  A silent timeout pauses dialing for 30 seconds and does not count as a peer close.
+  For manual starts, the first pause can keep the listener open after ACL loss
+  until the original pause expires. It does not extend the outbound probe window.
+  Compare `LINK 0x4300 written`, `LINK 0x4300 ACK` and `iap2 first_4301` within
+  the same link. Their `atMs` values measure time since channel creation. They
+  record completion of the last fragment's write, receipt of a cumulative ACK,
+  and the read completing the first endpoint message. A link ACK alone cannot
+  establish that the receiver started CarPlay. Missing evidence is marked `unconfirmed`.
 - `CARWITH-ENTRY waiting_foreground` indicates that the public CarWith entry
   was requested in the background and the first local port (7240) kept
   refusing connections. Unlock the phone and open mcarplay from the existing
@@ -448,6 +464,14 @@ does not prove that attempt created the failing thread. Inspect the stack and ti
 用户可手动重试。`BT-RECOVERY result=REQUESTED` 表示系统受理了媒体重连。随后同一目标在观察窗内断开并恢复才记
 `acl=REBUILT`。`NO_REBUILD_OBSERVED` 表示未观察到完整过程，`UNKNOWN` 表示后续记录可能覆盖了结果。交接被接管时可能没有后续记录。
 同一 `HANDOFF link` 首轮发现正常运行满 3 秒且 `nsd=no_service` 时，`round=2` 最多补扫 1.5 秒，共用原 12 秒交接期限。
+补扫期间 `ctrl=requested` 只表示请求重新注册手机的控制服务。仍需检查注册结果和车机邀请。
+已识别的奇瑞 450.14 在同一热点两轮均未发现服务后，可在下一条满足声明条件的链路上试一次
+`availability=early_transport`，先发传输标识和热点请求，随即发可用性通知。仅收到地址时仍继续等热点凭据。
+
+`LINK handshake role=responder` 表示手机主动拨通后等待已配对的车机发起协商，最多试一次、等待 1.5 秒。
+静默超时会退避 30 秒，不计作对端断链。手动启动后的首次退避可将回连监听保留至原退避到期，不延长主动探测窗口。
+同一链路的 `LINK 0x4300 written`、`LINK 0x4300 ACK`、`iap2 first_4301` 分别记录末片写出完成、链路累计确认、
+读到首条完整端点消息。三者的 `atMs` 都从通道创建起算。链路确认不能证明车机已开启投屏，`unconfirmed` 表示缺少确认。
 
 自动或奇瑞预设识别到 450.14 时，切回主屏后新流写出首个 IDR 前的重复请求可合并。新流发布满 3 秒或车机再次接管即解除等待。
 结合 `screenOutput`、`lastMedia` 与 `AUDIO: mediaSignal` 的 `mainAudio` 归属，分别核对视频写出、音乐暂停与音频归属。

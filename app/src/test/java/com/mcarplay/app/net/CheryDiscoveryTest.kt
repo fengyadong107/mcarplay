@@ -13,12 +13,20 @@ class CheryDiscoveryTest {
     private var matched = false
     private val scans = mutableListOf<DiscoveryStats>()
     private val logs = mutableListOf<String>()
+    private val uptime get() = 100_000L + now
+    private var lastInviteAt = 0L
+    private var advertisedAt = 0L
+    private val announcements = mutableListOf<Long>()
+    private var bothEmpty = 0
 
     private fun discover(
         start: DiscoveryStats.() -> Unit = { started() },
         afterSleep: () -> Unit = {},
         beforeStop: DiscoveryStats.() -> Unit = {},
         beforeCreate: () -> Unit = {},
+        beforeReannounce: () -> Unit = {},
+        reannounce: () -> Boolean = { true },
+        stopped: () -> Boolean = { true },
     ): DiscoveryStats? =
         CheryDiscovery.run(
             linkId = 7L,
@@ -30,6 +38,14 @@ class CheryDiscoveryTest {
                 now += it
                 afterSleep()
             },
+            ctrl =
+                CheryDiscovery.Ctrl({ lastInviteAt }, { advertisedAt }, { uptime }) { ready ->
+                    beforeReannounce()
+                    if (!ready()) return@Ctrl false
+                    announcements.add(now)
+                    reannounce()
+                },
+            onBothScansEmpty = { bothEmpty++ },
         ) {
             beforeCreate()
             val stats = DiscoveryStats { now }
@@ -38,10 +54,11 @@ class CheryDiscoveryTest {
                 stats,
                 start = { stats.start() },
                 matched = { matched },
+                scanningWithoutService = stats::scanningWithoutService,
                 stopAndCheckNoService = {
                     stats.beforeStop()
                     stats.stop()
-                    stats.stoppedWithoutService()
+                    stopped() && stats.stoppedWithoutService()
                 },
                 summary = stats::summary,
             )
@@ -53,7 +70,10 @@ class CheryDiscoveryTest {
         assertEquals(4_500L, now)
         assertEquals(2, scans.size)
         assertSame(scans.last(), result)
-        assertEquals(2, logs.size)
+        assertEquals(listOf(3_000L), announcements)
+        assertEquals(1, bothEmpty)
+        assertEquals(3, logs.size)
+        assertEquals("HANDOFF: link=7 ctrl=requested round=2", logs[1])
         assertTrue(logs.first().startsWith("HANDOFF: link=7 nsd=no_service nsdMs=3000 "))
         assertTrue(logs.first().endsWith(" round=1"))
         assertTrue(logs.last().startsWith("HANDOFF: link=7 nsd=no_service nsdMs=1500 "))
@@ -74,7 +94,94 @@ class CheryDiscoveryTest {
             })
         assertEquals(3_000L, now)
         assertSame(scans[1], result)
+        assertTrue(announcements.isEmpty())
+        assertEquals(0, bothEmpty)
         assertTrue(logs.last().startsWith("HANDOFF: link=7 nsd=accepted "))
+    }
+
+    @Test
+    fun visibleAdvertGetsFullGraceAndStaleInviteCannotSupplyEndpoint() {
+        lastInviteAt = uptime - 42_000L
+        discover(afterSleep = { if (now == 800L) advertisedAt = uptime })
+        assertEquals(listOf(3_800L), announcements)
+        assertEquals(4_500L, now)
+        assertEquals(1, bothEmpty)
+        assertFalse(matched)
+    }
+
+    @Test
+    fun recentVisibilityOrFreshInvitePreventsReannounceButStillScans() {
+        discover(afterSleep = { if (now == 2_900L) advertisedAt = uptime })
+        assertEquals(4_500L, now)
+        advertisedAt = 0L
+        lastInviteAt = uptime
+        discover()
+        assertEquals(9_000L, now)
+        assertEquals(2, bothEmpty)
+        assertTrue(announcements.isEmpty())
+        assertFalse(matched)
+    }
+
+    @Test
+    fun failedOrThrowingReannounceNeverRestartsOrAbortsRetry() {
+        discover(reannounce = {
+            now += 180L
+            false
+        })
+        assertEquals(4_500L, now)
+        assertEquals(1, bothEmpty)
+        val result =
+            discover(
+                reannounce = { throw IllegalStateException("sensitive") },
+                afterSleep = {
+                    if (now == 7_600L) {
+                        val stats = scans.last()
+                        assertTrue(stats.found())
+                        assertTrue(stats.resolved())
+                        matched = stats.validated(null)
+                    }
+                },
+            )
+        assertSame(scans.last(), result)
+        assertTrue(matched)
+        assertEquals(listOf(3_000L, 7_500L), announcements)
+        assertEquals(1, bothEmpty)
+        assertEquals(2, logs.count { it == "HANDOFF: link=7 ctrl=not_sent round=2" })
+        assertFalse(logs.any { "sensitive" in it })
+    }
+
+    @Test
+    fun losingOwnershipOrReceivingInviteAtRegistrationSkipsReannounce() {
+        assertNull(discover(beforeReannounce = { current = false }))
+        assertEquals(3_000L, now)
+        assertEquals(0, bothEmpty)
+        current = true
+        discover(beforeReannounce = { lastInviteAt = uptime })
+        assertEquals(7_500L, now)
+        assertEquals(1, bothEmpty)
+        assertTrue(announcements.isEmpty())
+    }
+
+    @Test
+    fun secondScanMustHaveStartedAndStillBeEmptyAtRegistration() {
+        discover(start = { if (scans.size == 1) started() })
+        discover(start = {
+            started()
+            if (scans.size == 4) found()
+        })
+        discover(beforeReannounce = { scans.last().found() })
+        assertEquals(6, scans.size)
+        assertTrue(announcements.isEmpty())
+        assertEquals(0, bothEmpty)
+    }
+
+    @Test
+    fun failedStopOrExpirationDuringSecondStopCannotReportTwoEmptyScans() {
+        discover(stopped = { scans.size == 1 })
+        assertEquals(2, scans.size)
+        assertNull(discover(beforeStop = { if (scans.size == 4) current = false }))
+        assertEquals(4, scans.size)
+        assertEquals(0, bothEmpty)
     }
 
     @Test
@@ -122,6 +229,8 @@ class CheryDiscoveryTest {
             val result = discover(start)
             assertSame(scans.single(), result)
         }
+        assertTrue(announcements.isEmpty())
+        assertEquals(0, bothEmpty)
     }
 
     @Test
@@ -147,6 +256,8 @@ class CheryDiscoveryTest {
     fun realInboundAtStopPreventsCreatingSecondBrowser() {
         assertNull(discover(beforeStop = { current = false }))
         assertEquals(1, scans.size)
+        assertTrue(announcements.isEmpty())
+        assertEquals(0, bothEmpty)
         assertTrue(scans.single().stoppedWithoutService())
     }
 
@@ -156,6 +267,7 @@ class CheryDiscoveryTest {
         assertNull(result)
         assertEquals(3_100L, now)
         assertEquals(2, scans.size)
+        assertEquals(0, bothEmpty)
         assertTrue(scans.last().stoppedWithoutService())
     }
 

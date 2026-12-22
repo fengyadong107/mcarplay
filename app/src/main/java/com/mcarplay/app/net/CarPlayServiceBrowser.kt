@@ -31,6 +31,9 @@ class CarPlayServiceBrowser(
     @Synchronized
     fun discoverySummary(): String = discoveryStats?.summary() ?: "nsd=idle"
 
+    @Synchronized
+    internal fun scanningWithoutService(): Boolean = discoveryStats?.scanningWithoutService() == true
+
     /** 本轮最后一次已完成的拒绝，尚未提交的验收不计入。 */
     @Synchronized
     fun lastRejection(): String? = discoveryStats?.lastRejection()

@@ -15,17 +15,20 @@ internal class WifiJoinCoordinator(
     private var active: Attempt? = null
     private val declinedByLink = mutableMapOf<Long, String>()
     private var lastBinding: Binding? = null
+    private var availabilityRetried = false
 
     /** 只保留本次凭据任务成功绑定的网络身份，不保存密码。新任务即使同名也使旧观察失效。 */
     internal class Binding(
         val linkId: Long,
         val ssid: String,
         val networkHandle: Long,
+        val joinToken: Any,
         val endpointClaimed: Boolean = false,
         val selection: Long = 0L,
     ) {
         // 仅在协调器锁内访问。替换凭据或取消本轮时，随 lastBinding 一起失效。
         internal var recoveryPeer: String? = null
+        internal var emptyDiscovery = false
     }
 
     @Volatile
@@ -38,6 +41,7 @@ internal class WifiJoinCoordinator(
         val selection: Long,
     ) {
         private val stopped = CountDownLatch(1)
+        val joinToken = Any()
         var networkHandle: Long? = null
         val cancelled: Boolean get() = stopped.count == 0L
 
@@ -69,12 +73,35 @@ internal class WifiJoinCoordinator(
         networkHandle: Long?,
     ): Boolean = lastBinding === binding && binding.networkHandle == networkHandle
 
+    /** NSD 回调可晚于凭据任务正常退出。只携带本次任务标识，不让回调持有热点密码。 */
+    @Synchronized
+    fun ownsUnclaimedJoin(token: Any): Boolean {
+        active?.let { return it.joinToken === token && it.continuation == null && it.selection == selectionRevision() }
+        val binding = lastBinding ?: return false
+        return binding.joinToken === token && !binding.endpointClaimed && binding.selection == selectionRevision()
+    }
+
     @Synchronized
     fun recordFailedHandoff(
         binding: Binding,
         peer: String,
+        emptyDiscovery: Boolean = false,
     ) {
-        if (lastBinding === binding && !binding.endpointClaimed) binding.recoveryPeer = peer
+        if (lastBinding !== binding || binding.endpointClaimed) return
+        binding.recoveryPeer = peer
+        binding.emptyDiscovery = emptyDiscovery
+    }
+
+    /** 只有旧链路早断、同一热点两次空扫才允许下一条链路改变时序。换凭据不能反复重置预算。 */
+    @Synchronized
+    fun claimAvailabilityRetry(
+        peer: String,
+        ssid: String?,
+        networkHandle: Long?,
+    ): Boolean {
+        if (availabilityRetried || lastBinding?.emptyDiscovery != true || !hasRecoveryEvidence(peer, ssid, networkHandle)) return false
+        availabilityRetried = true
+        return true
     }
 
     /** 真实 0x4301 消费了入网结果。它不能再参与早断发现，只能给同一轮的启动失败留凭据。 */
@@ -199,6 +226,7 @@ internal class WifiJoinCoordinator(
                                         linkId,
                                         attempt.wifi.ssid,
                                         network,
+                                        attempt.joinToken,
                                         endpointClaimed = attempt.continuation != null,
                                         selection = attempt.selection,
                                     )
@@ -233,6 +261,7 @@ internal class WifiJoinCoordinator(
     @Synchronized
     fun cancel() {
         ++epoch
+        availabilityRetried = false
         lastBinding = null
         declinedByLink.clear()
         active?.cancel()

@@ -1,6 +1,7 @@
 package com.mcarplay.app.net
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -17,6 +18,75 @@ import org.junit.Test
  * （真机报 `The port is missing`），而它是未验证收益的附加广播，失败反而制造噪音。
  */
 class CarPlayCtrlAdvertiserTest {
+    @Test
+    fun onlyFailedHandoffOnSameLiveBindingCanRetryOnce() {
+        var requests = 0
+        val retry = CarPlayCtrlAdvertiser.HandoffRetry("car", 42L) { requests++ }
+        assertNull(retry.restore(registered = true, ready = true))
+        assertNull(retry.onReuse("other", 42L, registered = false) { error("other ssid") })
+        assertNull(retry.onReuse("car", 43L, registered = false) { error("other network") })
+        assertNull(retry.restore(registered = false, ready = false))
+        assertEquals(0, requests)
+        val immediate =
+            retry.onReuse("car", 42L, registered = false) {
+                assertEquals(true, retry.restore(registered = false, ready = true))
+            }
+        requireNotNull(immediate).invoke()
+        // 恢复请求被系统接受后又异步失败，也不继续重试。
+        assertNull(retry.restore(registered = false, ready = true))
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun bindingReusedBeforeLateFailureRecoversOnlyOnceFromLatestSameNetwork() {
+        var requests = 0
+        val retry = CarPlayCtrlAdvertiser.HandoffRetry("car", 42L) { requests++ }
+        assertNull(retry.onReuse("car", 42L, registered = true) { error("superseded") })
+        assertNull(retry.onReuse("car", 42L, registered = true) { retry.restore(registered = false, ready = true) })
+        assertNull(retry.onReuse("other", 42L, registered = true) { error("other ssid") })
+        assertNull(retry.onReuse("car", 43L, registered = true) { error("other network") })
+        assertEquals(0, requests)
+        val recover = requireNotNull(retry.takePending())
+        assertNull(retry.takePending())
+        recover()
+        recover()
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun delayedRecoveryChecksBindingAgainAndDoesNotReplaceHealthyRegistration() {
+        var requests = 0
+        val retry = CarPlayCtrlAdvertiser.HandoffRetry("car", 42L) { requests++ }
+        var ready = true
+        var registered = false
+
+        fun reuse() = retry.onReuse("car", 42L, registered = true) { retry.restore(registered, ready) }
+        assertNull(reuse())
+        val expired = requireNotNull(retry.takePending())
+        ready = false
+        expired()
+        assertNull(retry.takePending())
+        ready = true
+        assertNull(reuse())
+        val stale = requireNotNull(retry.takePending())
+        registered = true
+        stale()
+        assertEquals(0, requests)
+    }
+
+    @Test
+    fun registrationExceptionConsumesRetryWithoutFailingWifiReuse() {
+        var requests = 0
+        val retry =
+            CarPlayCtrlAdvertiser.HandoffRetry("car", 42L) {
+                requests++
+                throw IllegalStateException("sensitive")
+            }
+        assertEquals(false, retry.restore(registered = false, ready = true))
+        assertNull(retry.restore(registered = false, ready = true))
+        assertEquals(1, requests)
+    }
+
     @Test
     fun ctrlTxtKeepsValuesVerifiedOnAudi() {
         val srcvers = CarPlayCtrlAdvertiser.advertisedSrcversForTest()
