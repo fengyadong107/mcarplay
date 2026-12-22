@@ -1,5 +1,6 @@
 package com.mcarplay.app.net
 
+import com.mcarplay.app.bt.CheryExperiments
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -18,6 +19,9 @@ class CheryDiscoveryTest {
     private var advertisedAt = 0L
     private val announcements = mutableListOf<Long>()
     private var bothEmpty = 0
+    private var learnedChery450 = false
+    private var ctrlReannounce = CheryExperiments.CTRL_REANNOUNCE
+    private var earlyTransport = CheryExperiments.EARLY_TRANSPORT
 
     private fun discover(
         start: DiscoveryStats.() -> Unit = { started() },
@@ -45,7 +49,10 @@ class CheryDiscoveryTest {
                     announcements.add(now)
                     reannounce()
                 },
+            learnedChery450 = learnedChery450,
             onBothScansEmpty = { bothEmpty++ },
+            ctrlReannounce = ctrlReannounce,
+            earlyTransport = earlyTransport,
         ) {
             beforeCreate()
             val stats = DiscoveryStats { now }
@@ -65,7 +72,42 @@ class CheryDiscoveryTest {
         }
 
     @Test
-    fun emptyScanGetsOnlyOneShortFreshScan() {
+    fun learned450StopsAfterOneFullEmptyScanByDefault() {
+        learnedChery450 = true
+        val result = discover()
+        assertEquals(3_000L, now)
+        assertSame(scans.single(), result)
+        assertTrue(scans.single().stoppedWithoutService())
+        assertTrue(logs.single().endsWith(" round=1"))
+        assertTrue(announcements.isEmpty())
+        assertEquals(0, bothEmpty)
+    }
+
+    @Test
+    fun unlearnedReceiverKeepsSecondScanWithoutReannounceByDefault() {
+        val result = discover()
+        assertEquals(4_500L, now)
+        assertSame(scans[1], result)
+        assertEquals(2, logs.size)
+        assertTrue(announcements.isEmpty())
+        assertEquals(1, bothEmpty)
+    }
+
+    @Test
+    fun earlyTransportAloneRequiresTwoEmptyScansWithoutReannounce() {
+        learnedChery450 = true
+        earlyTransport = true
+        val result = discover()
+        assertEquals(4_500L, now)
+        assertSame(scans[1], result)
+        assertTrue(announcements.isEmpty())
+        assertEquals(1, bothEmpty)
+    }
+
+    @Test
+    fun ctrlReannounceAloneGetsOnlyOneShortFreshScan() {
+        learnedChery450 = true
+        ctrlReannounce = true
         val result = discover()
         assertEquals(4_500L, now)
         assertEquals(2, scans.size)
@@ -101,6 +143,7 @@ class CheryDiscoveryTest {
 
     @Test
     fun visibleAdvertGetsFullGraceAndStaleInviteCannotSupplyEndpoint() {
+        ctrlReannounce = true
         lastInviteAt = uptime - 42_000L
         discover(afterSleep = { if (now == 800L) advertisedAt = uptime })
         assertEquals(listOf(3_800L), announcements)
@@ -111,6 +154,7 @@ class CheryDiscoveryTest {
 
     @Test
     fun recentVisibilityOrFreshInvitePreventsReannounceButStillScans() {
+        ctrlReannounce = true
         discover(afterSleep = { if (now == 2_900L) advertisedAt = uptime })
         assertEquals(4_500L, now)
         advertisedAt = 0L
@@ -124,6 +168,7 @@ class CheryDiscoveryTest {
 
     @Test
     fun failedOrThrowingReannounceNeverRestartsOrAbortsRetry() {
+        ctrlReannounce = true
         discover(reannounce = {
             now += 180L
             false
@@ -152,6 +197,7 @@ class CheryDiscoveryTest {
 
     @Test
     fun losingOwnershipOrReceivingInviteAtRegistrationSkipsReannounce() {
+        ctrlReannounce = true
         assertNull(discover(beforeReannounce = { current = false }))
         assertEquals(3_000L, now)
         assertEquals(0, bothEmpty)
@@ -164,6 +210,7 @@ class CheryDiscoveryTest {
 
     @Test
     fun secondScanMustHaveStartedAndStillBeEmptyAtRegistration() {
+        ctrlReannounce = true
         discover(start = { if (scans.size == 1) started() })
         discover(start = {
             started()
@@ -181,6 +228,22 @@ class CheryDiscoveryTest {
         assertEquals(2, scans.size)
         assertNull(discover(beforeStop = { if (scans.size == 4) current = false }))
         assertEquals(4, scans.size)
+        assertEquals(0, bothEmpty)
+    }
+
+    @Test
+    fun learned450StillReturnsFirstMatchImmediately() {
+        learnedChery450 = true
+        val result =
+            discover(afterSleep = {
+                val stats = scans.single()
+                assertTrue(stats.found())
+                assertTrue(stats.resolved())
+                matched = stats.validated(null)
+            })
+        assertEquals(100L, now)
+        assertSame(scans.single(), result)
+        assertTrue(matched)
         assertEquals(0, bothEmpty)
     }
 
@@ -250,6 +313,16 @@ class CheryDiscoveryTest {
         assertSame(scans.single(), result)
         assertTrue(logs.last().startsWith("HANDOFF: link=7 nsd=no_service "))
         assertEquals(0L, now)
+    }
+
+    @Test
+    fun realInboundPreemptsLearned450DuringFirstScan() {
+        learnedChery450 = true
+        assertNull(discover(afterSleep = { current = now < 400L }))
+        assertEquals(400L, now)
+        assertTrue(scans.single().stoppedWithoutService())
+        assertTrue(announcements.isEmpty())
+        assertEquals(0, bothEmpty)
     }
 
     @Test

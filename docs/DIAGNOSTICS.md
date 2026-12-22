@@ -138,17 +138,20 @@ still-redacted recent runtime history.
   `accept_pending` means validation was still in progress at the cutoff.
   Timing fields are milliseconds from the discovery request, with -1 for
   events that did not occur. The summary omits names, addresses and TXT data.
-  On a Chery handoff, `round=2` is a fresh scan of up to 1.5 seconds after
+  A recognized Chery 450.14 stops after three seconds of empty discovery by default.
+  Other eligible Chery handoffs retain `round=2`, a fresh scan of up to 1.5 seconds after
   a full three-second `round=1` with `nsd=no_service`. Both scans share the
   original Wi-Fi binding and 12-second handoff deadline. An incoming session
   takes priority. Discovery errors and rejected candidates do not trigger a second scan.
-  During the second scan, `ctrl=requested` records one registration request for the
+  Three experiments in `CheryExperiments` default to off. The control announcement
+  and early notification experiments each restore the second scan when enabled.
+  During this scan, `ctrl=requested` records one registration request for the
   phone's control service. It does not confirm service visibility or a receiver invitation.
   After two empty scans on the same bound network, `availability=early_transport`
   identifies a single retry on a previously recognized Chery 450.14. This moves
   the transport identifier before the Wi-Fi request and sends availability before
   waiting for credentials. An address-only reply still needs Wi-Fi credentials.
-- `LINK handshake role=responder` marks a phone-initiated RFCOMM connection
+- The optional `LINK handshake role=responder` experiment marks a phone-initiated RFCOMM connection
   waiting up to 1.5 seconds for the paired receiver to start iAP2 after a fast close.
   A silent timeout pauses dialing for 30 seconds and does not count as a peer close.
   For manual starts, the first pause can keep the listener open after ACL loss
@@ -169,17 +172,18 @@ still-redacted recent runtime history.
   `FIRST_CARWITH_VIDEO` to confirm that CarWith actually started. The screen
   channel or network may close before the user returns. Self-test sessions
   keep the original timeout.
-- `BT-RECOVERY` tracks recovery of the selected car's Bluetooth media
-  profile (A2DP). Automatic retry requires a previously identified Chery
-  450.14 or a manually confirmed Chery trial target and two consecutive
-  outbound read closures within one second each before iAP2 became ready.
-  It also requires failure evidence on the same still-bound hotspot. This
-  can be failed discovery or, for a confirmed 450.14 endpoint after RECORD,
-  a session ending with CarWith's first port still refusing connections
-  (`evidence=carwith_startup`). An incoming connection breaks the streak.
-  In confirmed mode, the second consecutive fast close starts a 30-second
-  outbound pause. ACL changes do not shorten it. A manual action can wake
-  the worker and incoming connections remain available. Observation mode
+- After two consecutive outbound iAP2 failures within one second of each connection,
+  a recognized Chery 450.14 pauses regular dialing and listens for the receiver.
+  A pre-ready broken pipe counts toward this pause only. ACL changes and the end
+  of the 30-second listener grace period do not restart regular dialing.
+  **Retry CarPlay only** requests a single outbound probe and leaves audio profiles alone.
+  `BLOCKED_AT BLUETOOTH:CARPLAY_ACTIVATION` indicates hotspot details arrived
+  and the phone is waiting for the CarPlay endpoint.
+- `BT-RECOVERY` tracks Bluetooth media (A2DP) recovery. The recognized 450.14
+  requires explicit confirmation to interrupt Bluetooth audio. The older automatic
+  path for a manually confirmed trial target still requires two pre-ready read
+  closures within one second each and failure evidence on the same bound hotspot.
+  An incoming connection breaks the streak. Observation mode
   keeps its 6, 6, then 30 second delays starting with the third fast close.
   Each client worker gets at most one automatic attempt. A confirmed manual retry can
   also run during backoff after repeated fast closures without a hotspot.
@@ -414,6 +418,7 @@ vehicle compatibility; the affected user's phone/head unit must still be reteste
 | `PAIRING_FAILED` | AirPlay pairing responses and receiver state. |
 | `SETUP_FAILED` | SETUP status and advertised capabilities. |
 | `CARWITH_FAILED` | Component versions, entry, original permissions, handshake and source video. |
+| `CARWITH_HANDSHAKE_FAILED` | A command-channel decryption failure interrupted startup. An eligible foreground session may reopen the public entry once before video initialization. Check `HANDSHAKE_RETRY` and the first frame. |
 | `CARWITH_ENTRY_BLOCKED` | CarWith's seven listeners never appeared and the entry was requested while mcarplay was not in the foreground. Android/MIUI can drop such a background activity start without an error; on Xiaomi allow "Display pop-up windows while running in the background" (后台弹出界面) or keep mcarplay in front, then reconnect. When the Xiaomi permission is denied, mcarplay offers a shortcut to it before connecting. |
 | `CARWITH_ENTRY_NOT_OBSERVED` | The notification listener was bound, no CarWith notification was observed during the wait, and the seven ports stayed closed. This is not proof that CarWith's code never ran, but it points to entry/activation rather than the later protocol. Keep mcarplay in front and start Baidu CarLife wireless connection from CarWith settings. |
 | `CARWITH_ENTRY_STATUS_UNKNOWN` | The seven ports stayed closed and no notification listener was bound. The report cannot decide whether the CarWith entry ran. Use the CarWith settings entry manually; allowing notification access improves only future diagnostics. |
@@ -460,10 +465,13 @@ does not prove that attempt created the failing thread. Inspect the stack and ti
 
 已确认的奇瑞目标主动拨号时，`connect()` 等待 8 秒后应用会请求关闭本次出站连接，记录 `reason=CONNECT_DEADLINE`。
 `elapsedMs` 还包含创建 socket 和系统解除阻塞的时间。此超时不计入握手快断，车机回连和已建立的会话仍按原策略处理。
-已确认的奇瑞目标连续两次在 iAP2 就绪前一秒内快断，手机暂停主动拨号 30 秒，仍接收车机回连。蓝牙上下线不缩短等待，
-用户可手动重试。`BT-RECOVERY result=REQUESTED` 表示系统受理了媒体重连。随后同一目标在观察窗内断开并恢复才记
+已识别的奇瑞 450.14 连续两次出站协商未就绪且在一秒内断开，手机暂停常规拨号并保留回连监听。写端断管仅计入暂停，
+不授权断开媒体音频。手动启动首次退避的 ACL 掉线保护最多 30 秒，到期不会自动恢复拨号。「仅重试 CarPlay」只探测一次。
+收到热点凭据仍在等待地址时，报告记 `BLOCKED_AT BLUETOOTH:CARPLAY_ACTIVATION`。确认热点已绑定且等待满 5 秒，或确认停拨后，
+按首页提示点车机蓝牙列表中本手机旁的 CarPlay 图标。`BT-RECOVERY result=REQUESTED` 表示系统受理了媒体重连。随后同一目标在观察窗内断开并恢复才记
 `acl=REBUILT`。`NO_REBUILD_OBSERVED` 表示未观察到完整过程，`UNKNOWN` 表示后续记录可能覆盖了结果。交接被接管时可能没有后续记录。
-同一 `HANDOFF link` 首轮发现正常运行满 3 秒且 `nsd=no_service` 时，`round=2` 最多补扫 1.5 秒，共用原 12 秒交接期限。
+已识别的 450.14 在交接首轮正常运行满 3 秒且 `nsd=no_service` 时停止扫描。其他符合条件的交接保留最长 1.5 秒的第二轮扫描。
+响应方握手、提前通知、补发控制服务公告默认关闭。后两项任一开启时恢复第二轮扫描，共用原 12 秒交接期限。
 补扫期间 `ctrl=requested` 只表示请求重新注册手机的控制服务。仍需检查注册结果和车机邀请。
 已识别的奇瑞 450.14 在同一热点两轮均未发现服务后，可在下一条满足声明条件的链路上试一次
 `availability=early_transport`，先发传输标识和热点请求，随即发可用性通知。仅收到地址时仍继续等热点凭据。
@@ -472,6 +480,11 @@ does not prove that attempt created the failing thread. Inspect the stack and ti
 静默超时会退避 30 秒，不计作对端断链。手动启动后的首次退避可将回连监听保留至原退避到期，不延长主动探测窗口。
 同一链路的 `LINK 0x4300 written`、`LINK 0x4300 ACK`、`iap2 first_4301` 分别记录末片写出完成、链路累计确认、
 读到首条完整端点消息。三者的 `atMs` 都从通道创建起算。链路确认不能证明车机已开启投屏，`unconfirmed` 表示缺少确认。
+
+正式投屏在视频初始化前明确遇到命令通道解密失败时，旧七路退出、会话仍有效且应用在前台才可重试一次公开入口。
+`HANDSHAKE_RETRY` 记录入口请求结果。重试时七路连接和命令握手各有 5 秒等待预算。若仍报 `CARWITH_HANDSHAKE_FAILED`，
+请在前台重连，必要时执行 CarWith 自检。RECORD 后首帧写出前失败的 END 行包含 `recordToEndMs` 与 `firstEndSource`，
+分别表示距首次 RECORD 的毫秒数和最先报告结束的本机组件，不能据此认定车机主动关口。
 
 自动或奇瑞预设识别到 450.14 时，切回主屏后新流写出首个 IDR 前的重复请求可合并。新流发布满 3 秒或车机再次接管即解除等待。
 结合 `screenOutput`、`lastMedia` 与 `AUDIO: mediaSignal` 的 `mainAudio` 归属，分别核对视频写出、音乐暂停与音频归属。

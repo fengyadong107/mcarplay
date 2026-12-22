@@ -39,6 +39,10 @@ CODE_ADVICE: dict[str, tuple[str, str]] = {
         "CarWith 没有完成出流。",
         "核对 CarWith / 小米 CarLife 组件版本、原厂连接开关和授权；先用应用内「CarWith 自检」确认能单独出画面。",
     ),
+    "CARWITH_HANDSHAKE_FAILED": (
+        "CarWith 命令通道握手失败，尚未收到画面。",
+        "保持 mcarplay 在前台并重新连接。若仍失败，请运行 CarWith 自检并导出诊断报告。",
+    ),
     "CARWITH_ENTRY_BLOCKED": (
         "应用在后台时系统拦截了 CarWith 入口，CarWith 的监听端口一直没有出现。",
         "小米手机请在应用权限里允许「后台弹出界面」，或连接时保持 mcarplay 在前台，然后重连。",

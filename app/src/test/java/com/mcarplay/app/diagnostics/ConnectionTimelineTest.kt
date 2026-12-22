@@ -210,6 +210,32 @@ class ConnectionTimelineTest {
     }
 
     @Test
+    fun failureAfterRecordKeepsTheFirstEndSourceAndDoesNotLeakAcrossAttempts() {
+        val first = timeline.begin("car")
+        now = 100
+        timeline.milestone(first, ConnectionMilestone.RECORD)
+        now += 852
+        timeline.videoEnded(first)
+        timeline.finish(first, DiagnosticCode.CARWITH_FAILED, true, source = ConnectionTimeline.EndSource.CARLIFE)
+        val video = JSONObject(records.last())
+        assertEquals("VIDEO_SENDER", video.getString("firstEndSource"))
+        assertEquals(852L, video.getLong("recordToEndMs"))
+
+        val second = timeline.begin("car")
+        timeline.milestone(second, ConnectionMilestone.RECORD)
+        timeline.finish(second, DiagnosticCode.CARWITH_HANDSHAKE_FAILED, true, source = ConnectionTimeline.EndSource.CARLIFE)
+        timeline.videoEnded(second)
+        val local = JSONObject(records.last())
+        assertEquals("CARLIFE", local.getString("firstEndSource"))
+        assertEquals("CARWITH_HANDSHAKE_FAILED", local.getString("code"))
+
+        val stopped = timeline.begin("manual")
+        timeline.milestone(stopped, ConnectionMilestone.RECORD)
+        timeline.finish(stopped, DiagnosticCode.USER_STOP, false)
+        assertFalse(JSONObject(records.last()).has("recordToEndMs"))
+    }
+
+    @Test
     fun videoEndAfterStreamingIsNormalButEndBeforeAnyFrameIsFailure() {
         val streamed = timeline.begin("receiver")
         timeline.media(streamed, true, 100)

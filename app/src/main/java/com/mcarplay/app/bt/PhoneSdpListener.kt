@@ -13,6 +13,11 @@ internal class PhoneSdpListener<T : Closeable>(
     private var recoveryAttempts = 0
     private var records: T? = null
 
+    /** 页面轮询不等待蓝牙系统调用。恢复次数用尽或权限异常导致恢复提前结束时提示用户。 */
+    @Volatile
+    var recoveryExhausted = false
+        private set
+
     val isRunning: Boolean
         @Synchronized get() = records != null
 
@@ -25,6 +30,7 @@ internal class PhoneSdpListener<T : Closeable>(
         requested = true
         generation++
         recoveryAttempts = 0
+        recoveryExhausted = false
         return openIfNeeded()
     }
 
@@ -33,6 +39,7 @@ internal class PhoneSdpListener<T : Closeable>(
     fun adapterUnavailable() {
         generation++
         recoveryAttempts = 0
+        recoveryExhausted = false
         closeRecords()
     }
 
@@ -46,6 +53,7 @@ internal class PhoneSdpListener<T : Closeable>(
         generation++
         beforeClose()
         closeRecords()
+        recoveryExhausted = recoveryAttempts >= MAX_RECOVERY_ATTEMPTS
         return recoveryToken()
     }
 
@@ -57,13 +65,23 @@ internal class PhoneSdpListener<T : Closeable>(
     fun recover(token: Long): Boolean {
         if (!requested || token != generation || records != null || recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) return false
         recoveryAttempts++
-        return openIfNeeded()
+        var permissionDenied = false
+        return try {
+            openIfNeeded()
+        } catch (error: SecurityException) {
+            // 服务会立即退出恢复循环。保留剩余次数，允许后续蓝牙开启事件恢复。
+            permissionDenied = true
+            throw error
+        } finally {
+            recoveryExhausted = requested && records == null && (permissionDenied || recoveryAttempts >= MAX_RECOVERY_ATTEMPTS)
+        }
     }
 
     @Synchronized
     fun stop() {
         requested = false
         generation++
+        recoveryExhausted = false
         closeRecords()
     }
 

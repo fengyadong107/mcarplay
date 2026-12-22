@@ -7,6 +7,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class CheryProfileRetryTest {
     private val car = "ab:cd:ef"
@@ -21,6 +24,102 @@ class CheryProfileRetryTest {
         incoming = BtSessionGate.inboundRevision
         assertTrue(retry.stalled(incoming, allowAutomatic = true))
         assertEquals(Trigger.AUTO, retry.begin())
+    }
+
+    @Test
+    fun activationPauseOnlyAllowsOneExplicitProbeOrConfirmedRecoveryAtATime() {
+        assertFalse(retry.requestLight())
+        assertFalse(retry.stalled(incoming, allowAutomatic = true, pauseDial = true))
+        assertTrue(retry.awaitingActivation())
+        assertNull(retry.begin())
+        now += 180_000
+        assertFalse(retry.beginDial())
+        repeat(2) {
+            assertTrue(retry.requestLight())
+            assertFalse(retry.requestLight())
+            assertFalse(retry.request())
+            assertEquals(Trigger.LIGHT, retry.begin())
+            assertNull(retry.begin())
+            assertFalse(retry.requestLight())
+            assertFalse(retry.beginDial())
+            retry.disconnectAccepted(now)
+            retry.complete()
+            assertEquals(0L, retry.graceMs(car, now))
+            assertTrue(retry.awaitingActivation())
+            assertFalse(retry.stalled(incoming, allowAutomatic = true))
+            assertNull(retry.begin())
+        }
+        assertTrue(retry.request())
+        assertFalse(retry.requestLight())
+        assertEquals(Trigger.MANUAL, retry.begin())
+        retry.disconnectAccepted(now)
+        retry.complete()
+        assertFalse(retry.requestLight())
+        now += 8_000
+        assertFalse(retry.beginDial())
+        assertTrue(retry.requestLight())
+    }
+
+    @Test
+    fun newAclLossRejectsTheLightProbeEvenIfTheExplicitRestartWasAlreadyDequeued() {
+        retry.stalled(incoming, allowAutomatic = false, pauseDial = true)
+        assertTrue(retry.requestLight())
+        BtAclTracker.record(car, false, ++now)
+        assertNull(retry.begin())
+        assertFalse(retry.requestLight())
+        assertTrue(retry.requestLight(restart = true))
+        assertEquals(Trigger.LIGHT, retry.begin())
+        assertTrue(retry.canProbeOnce())
+        BtAclTracker.record("other", false, ++now)
+        assertTrue(retry.canProbeOnce())
+        BtAclTracker.record(car, true, ++now)
+        BtAclTracker.record(car, false, ++now)
+        assertFalse(retry.canProbeOnce())
+        retry.complete()
+        assertTrue(retry.awaitingActivation())
+    }
+
+    @Test(timeout = 5_000)
+    fun simultaneousLightAndForceTapsOnlyQueueTheWinningAction() {
+        retry.stalled(incoming, allowAutomatic = false, pauseDial = true)
+        val start = CountDownLatch(1)
+        val taps =
+            listOf(Trigger.LIGHT, Trigger.MANUAL).map { trigger ->
+                FutureTask {
+                    start.await()
+                    val accepted = if (trigger == Trigger.LIGHT) retry.requestLight() else retry.request()
+                    trigger.takeIf { accepted }
+                }.also { Thread(it).start() }
+            }
+        start.countDown()
+        val winner = taps.mapNotNull { it.get(2, TimeUnit.SECONDS) }.single()
+        assertEquals(winner, retry.begin())
+        assertNull(retry.begin())
+    }
+
+    @Test
+    fun staleExpiredCancelledOrSupersededLightProbeNeverRuns() {
+        retry.stalled(incoming, allowAutomatic = false, pauseDial = true)
+        assertTrue(retry.requestLight())
+        now += 5_000
+        assertNull(retry.begin())
+        assertTrue(retry.requestLight())
+        incoming++
+        assertNull(retry.begin())
+        assertFalse(retry.awaitingActivation())
+        assertTrue(retry.beginDial())
+        retry.stalled(incoming, allowAutomatic = false, pauseDial = true)
+        assertTrue(retry.requestLight())
+        assertEquals(Trigger.LIGHT, retry.begin())
+        assertTrue(retry.isCurrent())
+        incoming++
+        assertFalse(retry.isCurrent())
+        retry.complete()
+        retry.stalled(incoming, allowAutomatic = false, pauseDial = true)
+        assertTrue(retry.requestLight())
+        retry.clearStall()
+        assertNull(retry.begin())
+        assertFalse(retry.requestLight())
     }
 
     @Test

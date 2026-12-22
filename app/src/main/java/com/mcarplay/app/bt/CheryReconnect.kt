@@ -54,12 +54,16 @@ internal class CheryReconnect(
     private var responderUsed = false
     private var attempted = false
     private var fastCloses = 0
+    private var activationCloses = 0
     private var lastInbound = BtSessionGate.inboundRevision
     private var nextDialAt = 0L
     private var prompted = false
     private var lastAcl = BtAclTracker.observe(address)
 
     val confirmedStall: Boolean get() = mode == Mode.CONFIRMED && fastCloses >= mode.threshold
+
+    /** 仅已学习的目标使用。试验车型仍走原退避；写端快断只累计到此处。 */
+    val activationRequired: Boolean get() = activationCloses >= Mode.CONFIRMED.threshold
 
     /** 拨号时复核当前目标和车型，避免沿用旧绑定或观察期的结论。 */
     fun connectTimeoutMs(
@@ -113,6 +117,7 @@ internal class CheryReconnect(
     fun observeInbound(revision: Long) {
         if (revision != lastInbound) {
             fastCloses = 0
+            activationCloses = 0
             // 观察模式的旧信号也会被 ACL 释放，回连后不能再用它缩短已开始的等待。
             if (mode == Mode.OBSERVE_ONLY) retrySignal = null
         }
@@ -203,6 +208,7 @@ internal class CheryReconnect(
     /** 对端没发起握手时仍让出 RFCOMM，但本机超时不能算第二次早断或触发普通蓝牙恢复。 */
     fun responderTimedOut(signal: CountDownLatch) {
         fastCloses = 0
+        activationCloses = 0
         backoff(SLOW_RETRY_MS, signal)
     }
 
@@ -212,14 +218,31 @@ internal class CheryReconnect(
         readClosedBeforeReadyMs: Long?,
         signal: CountDownLatch? = null,
         log: (String) -> Unit = {},
+        learned450: Boolean = false,
+        brokenPipeBeforeReadyMs: Long? = null,
     ): Boolean {
         if (!address.equals(peer, true)) return false
-        if (readClosedBeforeReadyMs == null || readClosedBeforeReadyMs !in 0 until FAST_CLOSE_MS) {
+        val learned = learned450 && mode == Mode.CONFIRMED
+        val readClosed = readClosedBeforeReadyMs != null && readClosedBeforeReadyMs in 0 until FAST_CLOSE_MS
+        val brokenPipe = learned && brokenPipeBeforeReadyMs != null && brokenPipeBeforeReadyMs in 0 until FAST_CLOSE_MS
+        if ((!readClosed && !brokenPipe) ||
+            selection != TargetDevicePrefs.selectionRevision ||
+            lastInbound != BtSessionGate.inboundRevision
+        ) {
             reset()
             return false
         }
-        if (++fastCloses < mode.threshold) return false
-        // 已确认的奇瑞连续两次快断后直接让出 RFCOMM。未知车型仍保留前两次短重试。
+        // 学习前的读失败不能跨过车型确认，EPIPE 也不能授权响应方试验或自动断媒体。
+        if (learned != (activationCloses > 0)) fastCloses = 0
+        fastCloses = if (readClosed) fastCloses + 1 else 0
+        activationCloses = if (learned) activationCloses + 1 else 0
+        if (activationRequired) {
+            // 首次 30 秒只保护 ACL 掉线后的监听。到期不重新放行常规拨号。
+            backoff(SLOW_RETRY_MS, signal)
+            log("BT-CHERY: 连续两次出站 iAP2 就绪前在 1 秒内断开，暂停本轮主动拨号，等待车机启动 CarPlay")
+            return true
+        }
+        if (fastCloses < mode.threshold) return false
         val retries = fastCloses - mode.threshold
         val shortRetries = if (mode == Mode.OBSERVE_ONLY) SHORT_RETRIES else 0
         val delay = if (retries < shortRetries) RETRY_MS else SLOW_RETRY_MS
@@ -241,6 +264,7 @@ internal class CheryReconnect(
         listenerWindow = null
         nextDialAt = 0
         fastCloses = 0
+        activationCloses = 0
         retrySignal = null
         lastAcl = BtAclTracker.observe(address)
     }

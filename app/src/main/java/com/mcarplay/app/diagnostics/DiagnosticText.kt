@@ -25,6 +25,7 @@ object DiagnosticText {
                 DiagnosticCode.PAIRING_FAILED -> R.string.dc_pairing_failed
                 DiagnosticCode.SETUP_FAILED -> R.string.dc_setup_failed
                 DiagnosticCode.CARWITH_FAILED -> R.string.dc_carwith_failed
+                DiagnosticCode.CARWITH_HANDSHAKE_FAILED -> R.string.dc_carwith_handshake_failed
                 DiagnosticCode.CARWITH_ENTRY_BLOCKED -> R.string.dc_carwith_entry_blocked
                 DiagnosticCode.CARWITH_ENTRY_NOT_OBSERVED -> R.string.dc_carwith_entry_not_observed
                 DiagnosticCode.CARWITH_ENTRY_STATUS_UNKNOWN -> R.string.dc_carwith_entry_status_unknown
@@ -109,6 +110,7 @@ object DiagnosticText {
                 ConnectionProgress.Blocker.BT_LINK -> R.string.blocker_bt_link
                 ConnectionProgress.Blocker.IAP2_AUTH -> R.string.blocker_iap2_auth
                 ConnectionProgress.Blocker.WIFI_INFO -> R.string.blocker_wifi_info
+                ConnectionProgress.Blocker.CARPLAY_ACTIVATION -> R.string.blocker_carplay_activation
                 ConnectionProgress.Blocker.WIFI_JOIN -> R.string.blocker_wifi_join
                 ConnectionProgress.Blocker.RECEIVER_DISCOVERY -> R.string.blocker_receiver_discovery
                 ConnectionProgress.Blocker.RECEIVER_ADDRESS -> R.string.blocker_receiver_address
@@ -154,7 +156,10 @@ object DiagnosticText {
                     blocker(context, it),
                 )
             }
-        val window = context.getString(R.string.progress_head_unit_window).takeIf { progress.pastHeadUnitWindow }
+        val window =
+            context.getString(R.string.progress_head_unit_window).takeIf {
+                progress.pastHeadUnitWindow && progress.blocker != ConnectionProgress.Blocker.CARPLAY_ACTIVATION
+            }
         return listOfNotNull(latest, blocked, window).joinToString("\n")
     }
 

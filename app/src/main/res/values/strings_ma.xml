@@ -3,6 +3,10 @@
     <string name="ma_connecting_hint">蓝牙 iAP2 握手 → 加入车机热点 → 建立 CarPlay 会话</string>
     <string name="ma_carwith_waiting_title">等待连接 CarWith</string>
     <string name="ma_carwith_waiting_hint">解锁手机并打开 mcarplay，连接将自动继续。</string>
+    <string name="ma_carplay_waiting_title">等待车机启动 CarPlay</string>
+    <string name="ma_listener_stopped">手机蓝牙监听已停止</string>
+    <string name="ma_listener_restart">请确认手机蓝牙已开启且已授予蓝牙权限，然后取消本次连接并重新连接。</string>
+    <string name="ma_carplay_waiting_hint">请在车机蓝牙列表中点本手机旁的 CarPlay 图标。若仍未连接，请先打开车机上的 CarPlay 应用，再点一次图标。</string>
     <string name="ma_audio_video_only">仅视频（更流畅）</string>
     <string name="ma_audio_enable">开启声音</string>
     <string name="action_cancel">取消</string>
@@ -19,6 +23,10 @@
     <string name="ma_keep_connecting">继续连接</string>
     <string name="ma_cancel_connect">取消连接</string>
     <string name="ma_reconnect">重新连接</string>
+    <string name="ma_retry_carplay">仅重试 CarPlay</string>
+    <string name="ma_retry_carplay_requested">已请求重试 CarPlay，保留蓝牙音频连接</string>
+    <string name="ma_reconnect_audio">断开并重连蓝牙音频</string>
+    <string name="ma_reconnect_choices">建议先仅重试 CarPlay，保留蓝牙音频连接。若需重连蓝牙音频，播放会短暂中断。</string>
     <string name="ma_reconnect_title">重新连接车机？</string>
     <string name="ma_reconnect_body">将短暂断开所选车机的蓝牙音频，再尝试连接 CarPlay。应用不会主动断开 Wi-Fi。通话期间不会重连。</string>
     <string name="ma_reconnect_requested">已请求重新连接车机</string>

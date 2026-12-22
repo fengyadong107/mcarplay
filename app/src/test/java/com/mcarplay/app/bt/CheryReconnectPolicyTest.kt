@@ -203,6 +203,116 @@ class CheryReconnectPolicyTest {
         }
     }
 
+    private fun pause(client: Iap2BluetoothClient): CheryProfileRetry {
+        val wake = client.field("retrySignals").get(client) as CheryReconnect.Signals
+        val retry = client.field("profileRetry").get(client) as CheryProfileRetry
+        assertFalse(plan.finished(car, 509, learned450 = true))
+        assertTrue(plan.finished(car, null, wake.backoff(plan), learned450 = true, brokenPipeBeforeReadyMs = 480))
+        assertFalse(retry.stalled(BtSessionGate.inboundRevision, allowAutomatic = true, pauseDial = plan.activationRequired))
+        return retry
+    }
+
+    @Test
+    fun pausedWithoutCredentialsKeepsTheOriginalParkingGraceAndIgnoresRepeatedAclWakes() {
+        withManualListener { client, _ ->
+            assertFalse(client.awaitingCarPlayActivation())
+            val retry = pause(client)
+            assertTrue(client.awaitingCarPlayActivation())
+            BtAclTracker.record(car, false, now)
+            val guard = AclLossGuard(car)
+            now += 4_000
+            assertEquals(26_000L, guard.profileRecoveryGraceMs())
+            assertFalse(client.canRetryCarLightly())
+            assertFalse(client.retryCarLightly())
+            assertFalse(client.canRetryCarConnection())
+            now += 26_000
+            assertEquals(0L, guard.profileRecoveryGraceMs())
+            assertTrue(guard.shouldEndSession())
+            repeat(3) {
+                now += 30_000
+                BtAclTracker.record(car, true, now)
+                BtAclTracker.record(other, true, now)
+                assertTrue(client.start(automatic = true))
+                assertFalse(client.probeAllowed(car, now))
+                assertTrue(client.probeAllowed(other, now))
+                assertTrue(client.canRetryCarLightly())
+                assertTrue(client.canRetryCarConnection())
+                assertFalse(retry.beginDial())
+                assertNull(retry.begin())
+            }
+            assertTrue(client.start(automatic = false))
+            assertEquals(CheryProfileRetry.Trigger.LIGHT, retry.begin())
+            assertFalse(client.retryCarLightly())
+            retry.complete()
+            assertFalse(client.probeAllowed(car, now))
+            assertTrue(client.retryCarLightly())
+            assertFalse(client.retryCarConnection())
+            client.stop()
+            assertNull(retry.begin())
+            assertFalse(client.awaitingCarPlayActivation())
+            assertFalse(client.retryCarLightly())
+        }
+    }
+
+    @Test
+    fun failedLightProbeHandoffOrPairingCannotRestartPeriodicDials() {
+        withManualListener { client, _ ->
+            val retry = pause(client)
+            assertTrue(client.retryCarLightly())
+            assertFalse(client.holdForActivation(retry))
+            assertEquals(CheryProfileRetry.Trigger.LIGHT, retry.begin())
+            val link = checkNotNull(BtSessionGate.beginOutboundHandshake(car))
+            link.offer(7, now = { now }) {
+                checkNotNull(BtSessionGate.takeHandoff(7, car)).use {
+                    retry.complete()
+                    assertTrue(BtSessionGate.dialBlocked(car))
+                    assertTrue(client.holdForActivation(retry))
+                    assertFalse(client.retryCarLightly())
+                }
+            }
+            try {
+                BtSessionGate.sessionActive = true
+                assertTrue(client.holdForActivation(retry))
+            } finally {
+                BtSessionGate.sessionActive = false
+            }
+            now += 180_000
+            assertTrue(client.holdForActivation(retry))
+            assertTrue(client.canRetryCarLightly())
+            assertFalse(retry.beginDial())
+            client.armAfterSessionEnd()
+            assertFalse(client.holdForActivation(retry))
+            assertTrue(retry.beginDial())
+        }
+    }
+
+    @Test
+    fun awaitingActivationRequiresCurrentLearningAndYieldsEvenToBriefInboundTakeover() {
+        withManualListener { client, values ->
+            val retry = pause(client)
+            for (preset in VehiclePreset.entries) {
+                VehiclePresetRuntime.current = preset
+                assertEquals(preset == VehiclePreset.AUTO || preset == VehiclePreset.CHERY, client.canRetryCarLightly())
+            }
+            VehiclePresetRuntime.current = VehiclePreset.CHERY
+            values.remove("chery_450")
+            values["chery_trial"] = true
+            assertFalse(client.awaitingCarPlayActivation())
+            assertFalse(client.retryCarLightly())
+            values["chery_450"] = true
+            assertTrue(client.retryCarLightly())
+            val server = BtSessionGate.Inbounds()
+            checkNotNull(server.accept(server.generation, car) {}).use {
+                assertFalse(client.awaitingCarPlayActivation())
+                assertFalse(client.holdForActivation(retry))
+                assertFalse(client.retryCarConnection())
+            }
+            assertNull(retry.begin())
+            assertFalse(client.retryCarLightly())
+            assertTrue(retry.beginDial())
+        }
+    }
+
     @Test
     fun december22AclGuardProtectsOnlyTheCurrentManualListenerThenRechecksParking() {
         withManualListener { client, values ->

@@ -6,10 +6,18 @@ import com.mcarplay.app.diagnostics.DiagnosticCode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.ConnectException
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -154,6 +162,220 @@ class CarLifeSessionTest {
     fun newSessionHasNoFailureCode() {
         val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
         assertNull(session.endDiagnosticCode)
+    }
+
+    @Test
+    fun commandFailureRetriesOnceWithFreshChannelsAndReportsOnlyFinalFailure() {
+        val run = HandshakeRun()
+        run.connect()
+        assertEquals(2, run.requests)
+        assertEquals(2, run.connections)
+        assertEquals(2, run.logs.count { "TX 0x18001" in it })
+        assertEquals(DiagnosticCode.CARWITH_HANDSHAKE_FAILED, run.session.endDiagnosticCode)
+        assertEquals(1, run.ended.size)
+        assertTrue((run.logs + run.ended + run.session.diagnosticSummary()).none { "private-input" in it })
+    }
+
+    @Test
+    fun retryStillRejectsInvalidProtocolOrderAndNeverFallsBackToLegacyEntry() {
+        val run = HandshakeRun()
+        run.protocolErrorAt = 2
+        run.connect()
+        assertEquals(2, run.requests)
+        assertEquals(DiagnosticCode.CARWITH_FAILED, run.session.endDiagnosticCode)
+        val denied = HandshakeRun()
+        denied.retryResult = CarLifeLauncher.EntryLaunchResult.PERMISSION_DENIED
+        denied.connect()
+        assertEquals(2, denied.requests)
+        assertEquals(1, denied.connections)
+        assertEquals(DiagnosticCode.CARWITH_HANDSHAKE_FAILED, denied.session.endDiagnosticCode)
+    }
+
+    @Test
+    fun commandFailureAfterVideoOrUnrelatedProtocolErrorDoesNotRetry() {
+        val streaming = HandshakeRun()
+        (field("stats").get(streaming.session) as CarLifeVideoStats).record(
+            CarLifeVideoAccessUnit(1L, byteArrayOf(1), true, null, null),
+        )
+        val invalid = HandshakeRun()
+        invalid.protocolErrorAt = 1
+        for (run in listOf(streaming, invalid)) {
+            run.connect()
+            assertEquals(1, run.requests)
+            assertEquals(1, run.connections)
+            assertEquals(DiagnosticCode.CARWITH_FAILED, run.session.endDiagnosticCode)
+        }
+    }
+
+    @Test
+    fun retryRequiresCurrentForegroundFormalSessionEvenAfterOldReadersStop() {
+        val replaced = HandshakeRun()
+        replaced.onClose = { replaced.current = false }
+        val background = HandshakeRun()
+        background.foreground = false
+        val selfTest = HandshakeRun()
+        selfTest.session.entryRecovery = null
+        val initialized = HandshakeRun()
+        CarLifeStateMachine::class.java
+            .getDeclaredField("videoFormat")
+            .apply { isAccessible = true }
+            .set(field("stateMachine").get(initialized.session), CarLifeProtocol.VideoFormat(1280, 720, 30))
+        for (run in listOf(replaced, background, selfTest, initialized)) {
+            run.connect()
+            assertEquals(1, run.requests)
+            assertEquals(1, run.connections)
+            assertEquals(DiagnosticCode.CARWITH_HANDSHAKE_FAILED, run.session.endDiagnosticCode)
+        }
+    }
+
+    @Test
+    fun stoppingDuringPublicRetryPreventsNewSocketsAndFailureCallback() {
+        val run = HandshakeRun()
+        run.onRetry = { run.session.stop() }
+        run.connect()
+        assertEquals(2, run.requests)
+        assertEquals(1, run.connections)
+        assertTrue(run.ended.isEmpty())
+        assertNull(run.session.endDiagnosticCode)
+    }
+
+    @Test
+    fun retryShortReadsShareOneDeadlineAndRejectTheLateFinalBytes() {
+        var now = 0L
+        val timeouts = mutableListOf<Int>()
+        val socket =
+            object : Socket() {
+                override fun setSoTimeout(timeout: Int) {
+                    timeouts += timeout
+                }
+            }
+        val command = CarLifeProtocol.encodeCommand(CarLifeProtocol.VIDEO_ENCODER_INIT_DONE, byteArrayOf(1, 2))
+        val chunks =
+            object : ByteArrayInputStream(command) {
+                override fun read(
+                    buffer: ByteArray,
+                    offset: Int,
+                    length: Int,
+                ): Int {
+                    now += 2_000L
+                    return super.read(buffer, offset, minOf(length, 4))
+                }
+            }
+        val input = CarLifeSession.RetryHandshakeInput(chunks, socket) { now }
+        assertThrows(SocketTimeoutException::class.java) { readCarLifeSocket(input, CarLifeChannel.COMMAND.port) }
+        assertEquals(listOf(5_000, 3_000, 1_000), timeouts)
+    }
+
+    @Test
+    fun retryReadTimeoutDoesNotExposeExceptionOrStartAnotherAttempt() {
+        val run = HandshakeRun()
+        run.timeoutOnRetry = true
+        run.connect()
+        assertEquals(2, run.connections)
+        assertEquals(1, run.ended.size)
+        assertEquals(DiagnosticCode.CARWITH_HANDSHAKE_FAILED, run.session.endDiagnosticCode)
+        assertTrue((run.logs + run.ended).none { "private-input" in it })
+    }
+
+    /** 仅用内存套接字。非命令通道一直阻塞到 close，用于检验旧读线程退出时的 EOF 隔离。 */
+    private inner class HandshakeRun {
+        var connections = 0
+        var requests = 0
+        var foreground = true
+        var current = true
+        var protocolErrorAt = 0
+        var timeoutOnRetry = false
+        var retryResult = CarLifeLauncher.EntryLaunchResult.REQUESTED
+        var onClose: () -> Unit = {}
+        var onRetry: () -> Unit = {}
+        val logs = CopyOnWriteArrayList<String>()
+        val ended = CopyOnWriteArrayList<String>()
+        private val sockets = mutableListOf<Socket>()
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = { ended.add(it) },
+                log = { logs.add(it) },
+                isAppInForeground = { foreground },
+                connectorFactory = { _, _ -> connector() },
+                requestPublicEntry = {
+                    requests++
+                    if (requests == 1) {
+                        CarLifeLauncher.EntryLaunchResult.REQUESTED
+                    } else {
+                        assertTrue(sockets.all { it.isClosed })
+                        onRetry()
+                        retryResult
+                    }
+                },
+                requestLegacyEntry = { error("unexpected legacy entry") },
+                requestSettingsEntry = { error("unexpected settings entry") },
+            ).also {
+                it.entryRecovery = CarWithEntryRecovery({ current }, { true }, { foreground }, {}, {}, { 0L })
+            }
+
+        fun connect() {
+            (field("running").get(session) as AtomicBoolean).set(true)
+            CarLifeSession::class.java
+                .getDeclaredMethod("connectAndRead")
+                .apply { isAccessible = true }
+                .invoke(session)
+            assertFalse(session.isRunning)
+            assertTrue(sockets.all { it.isClosed })
+        }
+
+        private fun connector(): CarLifeChannelConnector {
+            connections++
+            var refused = false
+            return CarLifeChannelConnector(
+                connect = { port ->
+                    if (!refused) {
+                        refused = true
+                        throw ConnectException("connection refused")
+                    }
+                    MemorySocket(port).also { sockets.add(it) }
+                },
+                sleep = {},
+            )
+        }
+
+        private inner class MemorySocket(
+            private val port: Int,
+        ) : Socket() {
+            private val closed = CountDownLatch(1)
+
+            override fun close() {
+                super.close()
+                closed.countDown()
+                onClose()
+            }
+
+            override fun getOutputStream() = ByteArrayOutputStream()
+
+            override fun getInputStream(): InputStream {
+                if (port != CarLifeChannel.COMMAND.port) {
+                    return object : InputStream() {
+                        override fun read(): Int {
+                            closed.await(2, TimeUnit.SECONDS)
+                            return -1
+                        }
+                    }
+                }
+                val machine = field("stateMachine").get(session) as CarLifeStateMachine
+                assertEquals(CarLifeStateMachine.State.VERSION_SENT, machine.state)
+                assertNull(machine.payloadCipher)
+                if (connections == 2 && timeoutOnRetry) throw SocketTimeoutException("private-input")
+                if (connections == protocolErrorAt) return CarLifeProtocol.encodeCommand(CarLifeProtocol.MD_AUTH_RESULT).inputStream()
+                CarLifeStateMachine::class.java
+                    .getDeclaredField("payloadCipher")
+                    .apply { isAccessible = true }
+                    .set(machine, CarLifePayloadCipher(ByteArray(16)))
+                val match = CarLifeProtocol.encodeCommand(CarLifeProtocol.MD_PROTOCOL_MATCH)
+                val invalid = CarLifeProtocol.encodeCommand(CarLifeProtocol.MD_ENCRYPT_READY, "private-input".toByteArray())
+                return (match + invalid).inputStream()
+            }
+        }
     }
 
     @Test

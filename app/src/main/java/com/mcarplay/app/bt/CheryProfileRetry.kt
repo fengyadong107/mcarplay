@@ -9,14 +9,17 @@ internal class CheryProfileRetry(
     private val now: () -> Long,
     private val incoming: () -> Long,
 ) {
-    enum class Trigger { AUTO, MANUAL }
+    enum class Trigger { AUTO, MANUAL, LIGHT }
 
     class Request(
         val trigger: Trigger,
         val queuedAt: Long,
+        val previousLoss: BtAclTracker.Observation? = null,
     )
 
+    private val selection = TargetDevicePrefs.selectionRevision
     private var observed: Long? = null
+    private var dialPaused = false
     private var automaticUsed = false
     private var queued: Request? = null
     private var running = false
@@ -29,9 +32,15 @@ internal class CheryProfileRetry(
     fun stalled(
         revision: Long,
         allowAutomatic: Boolean,
+        pauseDial: Boolean = false,
     ): Boolean {
-        if (revision != incoming() || running || queued != null) return false
+        if (selection != TargetDevicePrefs.selectionRevision || revision != incoming() || running || queued != null) return false
         observed = revision
+        if (pauseDial) {
+            dialPaused = true
+            // 即使后来获得热点证据或用户只要求探测，也不能补做自动断媒体。
+            automaticUsed = true
+        }
         if (automaticUsed || !allowAutomatic) return false
         queued = Request(Trigger.AUTO, now())
         return true
@@ -40,6 +49,7 @@ internal class CheryProfileRetry(
     @Synchronized
     fun clearStall() {
         observed = null
+        dialPaused = false
         queued = null
         aclTrigger = null
     }
@@ -53,15 +63,21 @@ internal class CheryProfileRetry(
         if (queued === beforeProbe || BtAclTracker.observe(address)?.connected == false) queued = null
     }
 
+    private fun sameAttempt() = selection == TargetDevicePrefs.selectionRevision && observed == incoming()
+
+    @Synchronized
+    fun awaitingActivation() = dialPaused && sameAttempt()
+
     @Synchronized
     fun available() =
-        observed == incoming() && !running && queued == null && now() >= quietUntil && BtAclTracker.observe(address)?.connected != false
+        sameAttempt() && !running && queued == null && now() >= quietUntil && BtAclTracker.observe(address)?.connected != false
 
     /** 和 UI 投递互斥。已经接下的请求优先于拨号，进入拨号后只由下次快断重新开放。 */
     @Synchronized
     fun beginDial(): Boolean {
-        if (running || queued != null || remainingMs() > 0) return false
+        if (running || queued != null || remainingMs() > 0 || awaitingActivation()) return false
         observed = null
+        dialPaused = false
         aclTrigger = null
         return true
     }
@@ -73,21 +89,40 @@ internal class CheryProfileRetry(
         return true
     }
 
+    /** 显式重新启动允许覆盖已有的离线记录。与强制恢复共用队列，只能领取一次。 */
+    @Synchronized
+    fun requestLight(restart: Boolean = false): Boolean {
+        if (!awaitingActivation() || running || queued != null || now() < quietUntil) return false
+        val loss = BtAclTracker.observe(address)?.takeUnless { it.connected }
+        if (!restart && loss != null) return false
+        queued = Request(Trigger.LIGHT, now(), loss)
+        return true
+    }
+
     @Synchronized
     fun begin(): Trigger? {
         val request = queued ?: return null
         queued = null
-        if (observed != incoming() || now() - request.queuedAt >= QUEUE_TIMEOUT_MS) return null
+        if (!sameAttempt() || now() - request.queuedAt >= QUEUE_TIMEOUT_MS) return null
+        val acl = BtAclTracker.observe(address)
+        if (request.trigger == Trigger.LIGHT && acl?.connected == false && acl !== request.previousLoss) return null
         automaticUsed = true
         running = true
         disconnectedAt = null
-        beforeRecovery = BtAclTracker.observe(address)
-        aclTrigger = request.trigger
+        beforeRecovery = acl
+        aclTrigger = request.trigger.takeUnless { it == Trigger.LIGHT }
         return request.trigger
     }
 
     @Synchronized
-    fun isCurrent() = running && observed == incoming()
+    fun isCurrent() = running && sameAttempt()
+
+    /** 重新点连接可以越过点击之前的离线快照，不能越过之后出现的新下车事件。 */
+    @Synchronized
+    fun canProbeOnce(): Boolean {
+        val acl = BtAclTracker.observe(address)
+        return isCurrent() && awaitingActivation() && aclTrigger == null && (acl?.connected != false || acl === beforeRecovery)
+    }
 
     /** 热点证据只授权断开。车机在断开后撤热点时，同一轮仍应尝试恢复原先在线的媒体。 */
     @Synchronized
@@ -95,7 +130,7 @@ internal class CheryProfileRetry(
 
     @Synchronized
     fun disconnectAccepted(commandAt: Long) {
-        if (running) disconnectedAt = commandAt
+        if (running && aclTrigger != null) disconnectedAt = commandAt
     }
 
     @Synchronized

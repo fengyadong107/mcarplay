@@ -31,6 +31,7 @@ enum class DiagnosticCode(
     PAIRING_FAILED("未完成 AirPlay 配对，请检查接收端提示，必要时重启接收端后重试"),
     SETUP_FAILED("CarPlay 会话未建立，请提供诊断报告核对接收端响应"),
     CARWITH_FAILED("CarWith 未完成出流，请检查组件版本、原厂连接开关和授权"),
+    CARWITH_HANDSHAKE_FAILED("CarWith 命令通道握手失败，请保持应用在前台并重新连接。若仍失败，请运行 CarWith 自检"),
     CARWITH_ENTRY_BLOCKED("应用在后台时未能打开 CarWith 入口；小米请在应用权限中允许「后台弹出界面」，或保持 mcarplay 在前台后重连"),
     CARWITH_ENTRY_NOT_OBSERVED(
         "等待七路连接期间未观察到 CarWith 通知，端口也未就绪；请保持 mcarplay 在前台，" +
@@ -220,7 +221,11 @@ class ConnectionTimeline(
         reason: DiagnosticCode,
         failed: Boolean,
         detail: String = "",
-    ) = mutate { end(attempt, reason, failed, detail) }
+        source: EndSource = EndSource.SESSION,
+    ) = mutate { end(attempt, reason, failed, detail, source) }
+
+    /** 首个报告结束的本机组件，不能据此推断车机关机或对端看门狗。 */
+    enum class EndSource { SESSION, CARLIFE, VIDEO_SENDER }
 
     /**
      * Ends an attempt that stopped before streaming, on every exit path (join failure, exception, cleanup).
@@ -253,7 +258,7 @@ class ConnectionTimeline(
      */
     fun videoEnded(attempt: String) =
         mutate {
-            if (id == attempt && active()) end(attempt, DiagnosticCode.VIDEO_CLOSED, frames == 0L, "")
+            if (id == attempt && active()) end(attempt, DiagnosticCode.VIDEO_CLOSED, frames == 0L, "", EndSource.VIDEO_SENDER)
         }
 
     fun media(
@@ -376,12 +381,13 @@ class ConnectionTimeline(
         reason: DiagnosticCode,
         failed: Boolean,
         detail: String,
+        source: EndSource = EndSource.SESSION,
     ) {
         if (id != attempt || !active()) return
         code = reason
         status = if (failed) "failed" else "stopped"
         endedAt = elapsedTime()
-        emit("END", detail)
+        emit("END", detail, endSource = source)
     }
 
     /** Called under [lock]: queues the record; [deliver] writes it once the lock is released. */
@@ -389,6 +395,7 @@ class ConnectionTimeline(
         event: String,
         detail: String = "",
         milestone: ConnectionMilestone? = null,
+        endSource: EndSource? = null,
     ) {
         val state = state() ?: return
         val record =
@@ -411,6 +418,11 @@ class ConnectionTimeline(
                 .put("sourceVideoFrames", state.sourceFrames)
                 .put("audioPacketsSent", state.audioPackets)
         milestone?.let { record.put("milestone", it.name) }
+        val recorded = state.milestones[ConnectionMilestone.RECORD]
+        if (endSource != null && recorded != null && state.videoFrames == 0L && state.status == "failed") {
+            record.put("recordToEndMs", (state.elapsedMs - recorded).coerceAtLeast(0))
+            record.put("firstEndSource", endSource.name)
+        }
         outbox.addLast(Pending(record, detail))
     }
 

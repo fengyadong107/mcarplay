@@ -41,6 +41,7 @@ object ConnectionProgress {
         BT_LINK,
         IAP2_AUTH,
         WIFI_INFO,
+        CARPLAY_ACTIVATION,
         WIFI_JOIN,
         RECEIVER_DISCOVERY,
         RECEIVER_ADDRESS,
@@ -97,6 +98,21 @@ object ConnectionProgress {
         )
     }
 
+    /** 正常回包给车机留五秒。确认快断进入监听时无需再等，也不要求本轮先有热点凭据。 */
+    internal fun shouldGuideActivation(
+        snapshot: ConnectionTimeline.Snapshot?,
+        listeningOnly: Boolean,
+    ): Boolean {
+        // 视频结束后蓝牙服务仍可在等回连。下一个端点到达前，时间线可能仍显示上一轮的终态。
+        if (snapshot?.code == DiagnosticCode.USER_STOP) return false
+        if (snapshot == null || snapshot.status == "failed" || snapshot.status == "stopped") return listeningOnly
+        if (snapshot.status != "waiting" || snapshot.stage != ConnectionStage.BLUETOOTH) return false
+        if (ConnectionMilestone.RECEIVER_RESOLVED in snapshot.milestones) return false
+        if (listeningOnly) return true
+        val received = snapshot.milestones[ConnectionMilestone.WIFI_CREDENTIALS] ?: return false
+        return snapshot.elapsedMs - received >= 5_000L
+    }
+
     private fun blocker(
         stage: ConnectionStage,
         reached: Set<ConnectionMilestone>,
@@ -107,6 +123,7 @@ object ConnectionProgress {
                     ConnectionMilestone.BT_LINK !in reached -> Blocker.BT_LINK
                     ConnectionMilestone.IAP2_AUTHENTICATED !in reached -> Blocker.IAP2_AUTH
                     ConnectionMilestone.WIFI_CREDENTIALS !in reached -> Blocker.WIFI_INFO
+                    ConnectionMilestone.RECEIVER_RESOLVED !in reached -> Blocker.CARPLAY_ACTIVATION
                     else -> null
                 }
             ConnectionStage.WIFI -> Blocker.WIFI_JOIN.takeIf { ConnectionMilestone.WIFI_JOINED !in reached }

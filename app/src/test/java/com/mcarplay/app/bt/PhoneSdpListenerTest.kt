@@ -155,6 +155,35 @@ class PhoneSdpListenerTest {
     }
 
     @Test
+    fun permissionLossEndsTheRecoveryLoopButDoesNotConsumeRemainingAttempts() {
+        var allowed = true
+        val registration =
+            PhoneSdpListener(
+                open = {
+                    if (!allowed) throw SecurityException("BLUETOOTH_CONNECT")
+                    Record()
+                },
+                onOpened = {},
+                onClosed = {},
+            )
+        assertTrue(registration.start())
+        registration.adapterUnavailable()
+        allowed = false
+        try {
+            registration.recover(registration.recoveryToken()!!)
+            fail("missing permission should stop recovery")
+        } catch (_: SecurityException) {
+            assertTrue(registration.recoveryExhausted)
+            assertFalse(registration.isRunning)
+        }
+        allowed = true
+        assertTrue(registration.recover(registration.recoveryToken()!!))
+        assertFalse(registration.recoveryExhausted)
+        assertTrue(registration.isRunning)
+        registration.stop()
+    }
+
+    @Test
     fun persistentRegistrationFailureStopsAfterThreeAutomaticAttempts() {
         var attempts = 0
         val registration =
@@ -174,6 +203,7 @@ class PhoneSdpListenerTest {
         }
         val token = registration.recoveryToken()!!
         repeat(3) {
+            assertFalse(registration.recoveryExhausted)
             try {
                 registration.recover(token)
                 fail("recovery should fail")
@@ -183,9 +213,11 @@ class PhoneSdpListenerTest {
         }
         assertEquals(4, attempts)
         assertNull(registration.recoveryToken())
+        assertTrue(registration.recoveryExhausted)
         assertFalse(registration.recover(token))
         assertEquals(4, attempts)
         registration.adapterUnavailable()
+        assertFalse(registration.recoveryExhausted)
         assertTrue(registration.recoveryToken() != null)
         registration.stop()
         assertNull(registration.recoveryToken())
@@ -199,11 +231,13 @@ class PhoneSdpListenerTest {
             assertTrue(listener.recover(token))
         }
         assertNull(listener.failed(opened.last()))
+        assertTrue(listener.recoveryExhausted)
         assertEquals(4, opened.size)
         assertFalse(listener.isRunning)
         assertNull(listener.recoveryToken())
         assertTrue(opened.all { it.iap2.closes == 1 && it.carPlay.closes == 1 })
         assertTrue(listener.start()) // 显式用户重试才能重新打开恢复窗口。
+        assertFalse(listener.recoveryExhausted)
         assertEquals(5, opened.size)
     }
 

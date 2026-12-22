@@ -28,6 +28,58 @@ class CheryReconnectTest {
     fun clearAcl() = BtAclTracker.clear()
 
     @Test
+    fun learned450AcceptsMixedFastClosesForPauseOnly() {
+        for (firstPipe in listOf(false, true)) {
+            for (secondPipe in listOf(false, true)) {
+                val attempt = CheryReconnect(car) { now }
+
+                fun closed(pipe: Boolean) =
+                    attempt.finished(
+                        car,
+                        if (pipe) null else 999L,
+                        learned450 = true,
+                        brokenPipeBeforeReadyMs = if (pipe) 0L else null,
+                    )
+
+                assertFalse(closed(firstPipe))
+                assertFalse(attempt.activationRequired)
+                if (firstPipe) assertFalse(attempt.claimResponder(car) { true })
+                assertTrue(closed(secondPipe))
+                assertTrue(attempt.activationRequired)
+                if (firstPipe || secondPipe) assertFalse(attempt.confirmedStall)
+                attempt.reset()
+                assertFalse(attempt.activationRequired)
+            }
+        }
+    }
+
+    @Test
+    fun unlearnedTrialObserverSlowClosesAndOrdinaryFailuresDoNotAuthorizeActivationPause() {
+        for (mode in Mode.entries) {
+            val attempt = CheryReconnect(car, mode) { now }
+            repeat(3) { assertFalse(attempt.finished(car, null, brokenPipeBeforeReadyMs = 490)) }
+            repeat(3) { attempt.finished(car, 490) }
+            assertFalse(attempt.activationRequired)
+            assertTrue(attempt.waiting(car))
+        }
+        assertFalse(plan.finished(car, 490))
+        assertFalse(plan.finished(car, 490, learned450 = true))
+        for (duration in listOf(-1L, 1_000L, null)) {
+            assertFalse(plan.finished(car, duration, learned450 = true))
+            assertFalse(plan.finished(car, 499, learned450 = true))
+            assertFalse(plan.finished(car, null, learned450 = true, brokenPipeBeforeReadyMs = duration))
+            assertFalse(plan.finished(car, 499, learned450 = true))
+        }
+        assertFalse(plan.activationRequired)
+        val server = BtSessionGate.Inbounds()
+        checkNotNull(server.accept(server.generation, car) {}).close()
+        assertFalse(plan.finished(car, 499, learned450 = true))
+        plan.observeInbound(BtSessionGate.inboundRevision)
+        assertFalse(plan.finished(car, 499, learned450 = true))
+        assertTrue(plan.finished(car, 499, learned450 = true))
+    }
+
+    @Test
     fun onlyConfirmedOrExplicitlyApprovedCarsGetProfileRequestsAndAnInitialWait() {
         fun mode(
             preset: VehiclePreset,

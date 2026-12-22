@@ -19,6 +19,7 @@ import com.mcarplay.app.bt.AutoConnectPrefs
 import com.mcarplay.app.bt.BluetoothDiagnostics
 import com.mcarplay.app.bt.BtProfiles
 import com.mcarplay.app.bt.BtSessionGate
+import com.mcarplay.app.bt.CheryExperiments
 import com.mcarplay.app.bt.Iap2BluetoothClient
 import com.mcarplay.app.bt.Iap2BluetoothServer
 import com.mcarplay.app.bt.TargetDevicePrefs
@@ -43,7 +44,9 @@ import com.mcarplay.app.compat.VehiclePreset
 import com.mcarplay.app.compat.VehiclePresetRuntime
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.ConnectionMilestone
+import com.mcarplay.app.diagnostics.ConnectionProgress
 import com.mcarplay.app.diagnostics.ConnectionStage
+import com.mcarplay.app.diagnostics.ConnectionTimeline
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.diagnostics.StreamEnvironment
 import com.mcarplay.app.i18n.AppLanguage
@@ -672,7 +675,30 @@ object SessionController {
     private fun callAudioBusy(): Boolean =
         (appContext?.getSystemService(AudioManager::class.java)?.mode ?: AudioManager.MODE_NORMAL) != AudioManager.MODE_NORMAL
 
-    internal fun canRetryCarConnection(): Boolean = !callAudioBusy() && bluetoothClient?.canRetryCarConnection() == true
+    internal fun canRetryCarConnection(): Boolean = bluetoothClient?.canRetryCarConnection() == true && !callAudioBusy()
+
+    internal fun needsListenerRestart(): Boolean =
+        bluetoothServer?.recoveryExhausted == true &&
+            waitingForCarBluetooth() &&
+            bluetoothClient?.pausedForActivation() == true &&
+            !wifiJoins.joining()
+
+    internal fun shouldGuideCarPlayActivation(snapshot: ConnectionTimeline.Snapshot?): Boolean {
+        // 加入热点时优先保留系统确认、WLAN 设置等已有操作提示。
+        if (!waitingForCarBluetooth() || wifiJoins.joining()) return false
+        if (snapshot?.status == "waiting" &&
+            ConnectionMilestone.WIFI_CREDENTIALS in snapshot.milestones &&
+            boundCarSsid == null
+        ) {
+            return false
+        }
+        return ConnectionProgress.shouldGuideActivation(snapshot, bluetoothClient?.awaitingCarPlayActivation() == true)
+    }
+
+    internal fun canRetryCarLightly(): Boolean =
+        waitingForCarBluetooth() && bluetoothClient?.canRetryCarLightly() == true && !callAudioBusy()
+
+    internal fun retryCarLightly(): Boolean = waitingForCarBluetooth() && !callAudioBusy() && bluetoothClient?.retryCarLightly() == true
 
     /** 只唤醒当前连接线程，保留本轮 Wi-Fi、ctrl 公告和手机端 iAP2 监听。 */
     internal fun retryCarConnection(): Boolean = !callAudioBusy() && bluetoothClient?.retryCarConnection() == true
@@ -695,7 +721,10 @@ object SessionController {
                 Iap2BluetoothClient.RecoveryState.MEDIA_ACTIVE -> R.string.sc_bt_media_busy
                 Iap2BluetoothClient.RecoveryState.UNAVAILABLE -> R.string.sc_bt_retry_unavailable
             }
-        phaseHint = t(text)
+        val message = t(text)
+        phaseHint = message
+        // 等待激活的主提示可能覆盖阶段文案，重连失败仍须即时反馈给用户。
+        if (state != Iap2BluetoothClient.RecoveryState.WAITING) uiHintSink?.invoke(message)
         val bound = boundCarSsid != null && wifiConnector?.currentNetwork != null
         appendLog("BT-RECOVERY state=$state wifiBound=$bound")
     }
@@ -1114,6 +1143,7 @@ object SessionController {
                             session.endDiagnosticCode ?: DiagnosticCode.VIDEO_CLOSED,
                             true,
                             reason,
+                            source = ConnectionTimeline.EndSource.CARLIFE,
                         )
                         appendLog("CARLIFE: 会话结束 - $reason")
                         nativeAudioBridge?.stop()
@@ -1709,7 +1739,7 @@ object SessionController {
                 if (boundCarSsid == wifi.ssid && existing != null) {
                     networkHandle = existing.networkHandle
                     appendLog("WIFI: 车机热点已绑定，复用网络通道")
-                    if (onBound == null && wifi.btLinkId != null) {
+                    if (CheryExperiments.CTRL_REANNOUNCE && onBound == null && wifi.btLinkId != null) {
                         val token = joinToken
                         val ssid = wifi.ssid
                         ctrlAdvertiser?.restoreFailedHandoff(ssid, existing) {
@@ -2906,15 +2936,10 @@ object SessionController {
             }
             return
         }
-        // 链路看门狗守卫（2026-10-23 车主 0.1.17 日志定谳）：MIB3 布防了但控制会话
-        // 没完成就被拆 = 车机 ~10s 链路看门狗（RECORD 后 10.18s，与 0.1.9 的 10.17s
-        // 同款），与音频档位无关。不守卫的话 t102/media 档被误记「不兼容」，下一轮
-        // 自动换到 compatibility 档——那条通路车机根本不接（AGENTS 音频三条硬约束），
-        // 从此永远没声。跑满探测窗后仍未完成控制协商（如奇瑞 EVENT_LINK 虚拟链路
-        // 早死）不是看门狗形态，照常记档位。
+        // 控制会话未完成且音频未跑满探测窗时不能据此判定车机拒绝音频档位或触发看门狗。
         currentClient?.let { client ->
             if (mib3WatchdogTeardown(client.mib3LinkArmed, client.mib3ControlSessionDone, lived)) {
-                appendLog("AUDIO: 会话在链路协商完成前被车机拆掉（~10s 看门狗形态）——不记音频档位")
+                appendLog("AUDIO: 控制会话未完成，音频存活 ${lived}ms 未满探测窗口，保留原有档位记忆")
                 activeAudioProfile = null
                 activeAudioStartedAt = 0L
                 return
@@ -3864,6 +3889,7 @@ object SessionController {
                 ::current,
                 ::appendLog,
                 ctrl,
+                learnedChery450 = TargetDevicePrefs.learnedChery450(context, target.address) == true,
                 onBothScansEmpty = { bothScansEmpty = true },
             ) {
                 CarPlayServiceBrowser(

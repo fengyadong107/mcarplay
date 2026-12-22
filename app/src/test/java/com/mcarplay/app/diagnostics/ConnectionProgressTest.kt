@@ -147,7 +147,8 @@ class ConnectionProgressTest {
         assertEquals(Blocker.BT_LINK, blocker(ConnectionStage.BLUETOOTH))
         assertEquals(Blocker.IAP2_AUTH, blocker(ConnectionStage.BLUETOOTH, M.BT_LINK, M.IAP2_IDENTIFIED))
         assertEquals(Blocker.WIFI_INFO, blocker(ConnectionStage.BLUETOOTH, M.BT_LINK, M.IAP2_AUTHENTICATED))
-        assertNull(blocker(ConnectionStage.BLUETOOTH, M.BT_LINK, M.IAP2_AUTHENTICATED, M.WIFI_CREDENTIALS))
+        assertEquals(Blocker.CARPLAY_ACTIVATION, blocker(ConnectionStage.BLUETOOTH, M.BT_LINK, M.IAP2_AUTHENTICATED, M.WIFI_CREDENTIALS))
+        assertNull(blocker(ConnectionStage.BLUETOOTH, M.BT_LINK, M.IAP2_AUTHENTICATED, M.WIFI_CREDENTIALS, M.RECEIVER_RESOLVED))
         assertEquals(Blocker.WIFI_JOIN, blocker(ConnectionStage.WIFI, M.WIFI_CREDENTIALS))
         assertNull(blocker(ConnectionStage.WIFI, M.WIFI_JOINED))
         assertEquals(Blocker.RECEIVER_DISCOVERY, blocker(ConnectionStage.DISCOVERY, M.WIFI_JOINED))
@@ -171,6 +172,40 @@ class ConnectionProgressTest {
         assertEquals("9.9s", ConnectionProgress.formatDuration(9_999))
         assertEquals("10s", ConnectionProgress.formatDuration(10_000))
         assertEquals("12s", ConnectionProgress.formatDuration(12_345))
+    }
+
+    @Test
+    fun activationGuideFollowsCredentialsOrConfirmedPauseAndClearsOnProgress() {
+        val id = timeline.begin("manual")
+        timeline.stage(id, ConnectionStage.BLUETOOTH)
+        assertTrue(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), true))
+        assertFalse(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), false))
+        now = 2623
+        timeline.milestone(id, M.WIFI_CREDENTIALS)
+        now += 4999
+        assertFalse(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), false))
+        now++
+        assertTrue(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), false))
+        now += 72_000
+        assertTrue(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), false))
+        timeline.stage(id, ConnectionStage.WIFI)
+        assertFalse(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), true))
+        timeline.stage(id, ConnectionStage.BLUETOOTH)
+        timeline.finish(id, DiagnosticCode.USER_STOP, false)
+        assertFalse(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), false))
+        assertFalse(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), true))
+    }
+
+    @Test
+    fun currentListenerCanGuideWhileThePreviousAttemptStillShowsItsFailure() {
+        val id = timeline.begin("receiver")
+        timeline.milestone(id, M.WIFI_CREDENTIALS)
+        timeline.milestone(id, M.RECEIVER_RESOLVED)
+        timeline.stage(id, ConnectionStage.CARWITH)
+        timeline.videoEnded(id)
+        assertFalse(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), false))
+        assertTrue(ConnectionProgress.shouldGuideActivation(timeline.snapshot(), true))
+        assertEquals(DiagnosticCode.VIDEO_CLOSED, timeline.snapshot()!!.code)
     }
 
     @Test

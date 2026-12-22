@@ -70,6 +70,7 @@ class Iap2BluetoothServer(
     private val inbounds = BtSessionGate.Inbounds()
 
     val isRunning: Boolean get() = listener.isRunning
+    internal val recoveryExhausted: Boolean get() = listener.recoveryExhausted
 
     fun hasPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==

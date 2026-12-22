@@ -16,6 +16,7 @@ class CarLifeCommandRouter(
         val encryptionReady: Boolean = false,
         /** 用户点了「返回车机」：应把主屏与主音频交还车机。 */
         val returnToCar: Boolean = false,
+        val commandDecryptionFailed: Boolean = false,
     )
 
     /** 只在命令读取线程上访问。 */
@@ -31,7 +32,7 @@ class CarLifeCommandRouter(
                 if (cipher == null || frame.payload.isEmpty()) frame else frame.copy(payload = cipher.decrypt(frame.payload))
             } catch (_: Exception) {
                 stateMachine.fail()
-                return Result(log = "CARLIFE: 命令通道解密失败", failed = true)
+                return Result(log = "CARLIFE: 命令通道解密失败", failed = true, commandDecryptionFailed = true)
             }
         return routeDecoded(decoded)
     }

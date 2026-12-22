@@ -429,11 +429,33 @@ class Iap2BluetoothClient(
         }
         val preset = VehiclePresetRuntime.current
         if (preset != VehiclePreset.AUTO && preset != VehiclePreset.CHERY) return false
-        return recoveryAllowed(
-            preset,
-            TargetDevicePrefs.learnedChery450(context, retry.address),
-            TargetDevicePrefs.cheryTrialConfirmed(context, retry.address),
-        )
+        val learned = TargetDevicePrefs.learnedChery450(context, retry.address)
+        if (retry.awaitingActivation()) return learned == true
+        return recoveryAllowed(preset, learned, TargetDevicePrefs.cheryTrialConfirmed(context, retry.address))
+    }
+
+    private fun activationRetry() = profileRetry?.takeIf { it.awaitingActivation() && retryAllowed(it) }
+
+    /** 同一探测的热点交接或配对可能以失败结束。只有实际回连、推流结束或更换目标才撤销这次停拨。 */
+    internal fun holdForActivation(retry: CheryProfileRetry): Boolean {
+        if (!retry.awaitingActivation()) return false
+        if (BtSessionGate.dialBlocked(retry.address)) return true
+        val preset = VehiclePresetRuntime.current
+        return retry.queuedRequest() == null &&
+            (preset == VehiclePreset.AUTO || preset == VehiclePreset.CHERY) &&
+            TargetDevicePrefs.learnedChery450(context, retry.address) == true
+    }
+
+    internal fun awaitingCarPlayActivation(): Boolean = activationRetry() != null
+
+    internal fun pausedForActivation(): Boolean = profileRetry?.awaitingActivation() == true
+
+    internal fun canRetryCarLightly(): Boolean = activationRetry()?.available() == true
+
+    internal fun retryCarLightly(): Boolean {
+        if (activationRetry()?.requestLight() != true) return false
+        retrySignals.wake(automatic = false)
+        return true
     }
 
     private fun manualRetry(): CheryProfileRetry? = profileRetry?.takeIf { it.available() && retryAllowed(it) }
@@ -472,6 +494,7 @@ class Iap2BluetoothClient(
      */
     fun armAfterSessionEnd() {
         startupPlan = null
+        profileRetry?.clearStall()
         probePolicy.arm(SystemClock.elapsedRealtime(), OutboundProbePolicy.SESSION_END_GRACE_MILLIS)
     }
 
@@ -484,6 +507,8 @@ class Iap2BluetoothClient(
         nowMillis: Long,
     ): Boolean {
         val acl = BtAclTracker.observe(address)
+        val retry = profileRetry
+        if (retry != null && retry.address.equals(address, true) && retry.awaitingActivation()) return false
         if (startupPlan?.listenerOnly(address, acl) == true) return false
         if (probePolicy.shouldProbe(acl, nowMillis)) return true
         if (acl != null) return false
@@ -524,6 +549,11 @@ class Iap2BluetoothClient(
             PackageManager.PERMISSION_GRANTED
 
     fun start(automatic: Boolean = false): Boolean {
+        if (running && profileRetry?.awaitingActivation() == true) {
+            // ACL 广播不解锁本轮拨号。显式再点连接仅放行一次，不重开三分钟探测窗口。
+            if (!automatic && activationRetry()?.requestLight(restart = true) == true) retrySignals.wake(automatic = false)
+            return true
+        }
         // 用户点连接 / ACL 自动拉起：都打开一次探测窗口（客户端可能正处于暂停探测状态）
         probePolicy.arm(SystemClock.elapsedRealtime(), OutboundProbePolicy.USER_WINDOW_MILLIS)
         if (running) {
@@ -627,6 +657,51 @@ class Iap2BluetoothClient(
         }
     }
 
+    /** 已经暂停的目标仅按用户请求探测一次。失败不经过常规重拨或普通蓝牙恢复。 */
+    @SuppressLint("MissingPermission")
+    private fun probeOnce(
+        retry: CheryProfileRetry,
+        plan: CheryReconnect,
+        device: BluetoothDevice,
+        myGeneration: Long,
+        diagnosticEpoch: Long,
+        current: () -> Boolean,
+    ) {
+        val inbound = BtSessionGate.inboundRevision
+
+        fun eligible() =
+            retry.canProbeOnce() &&
+                current() &&
+                retryAllowed(retry) &&
+                device.address.equals(retry.address, true) &&
+                runCatching { device.bondState }.getOrNull() == BluetoothDevice.BOND_BONDED
+
+        try {
+            val timeout = plan.connectTimeoutMs(device.address, ::eligible) ?: return
+            log("BT-CHERY: 用户轻量再试，仅探测一次 RFCOMM，保留普通蓝牙")
+            val socket =
+                selfLinkChange {
+                    tryConnect(device, device.address, myGeneration, diagnosticEpoch, timeout, ::eligible)
+                } ?: return
+            try {
+                if (eligible()) runSession(socket, responder = false, expectedInbound = inbound)
+            } finally {
+                releaseSocket(socket)
+            }
+        } catch (error: IOException) {
+            log("BT-CHERY: 轻量再试打开 RFCOMM 流失败 - ${error.message}")
+        } finally {
+            // 暂停由 retry 保持；下次真实会话结束后要从零统计连续快断。
+            plan.reset()
+            retry.complete()
+        }
+    }
+
+    private fun releaseSocket(socket: BluetoothSocket) {
+        currentSocket.compareAndSet(socket, null)
+        runCatching { socket.close() }
+    }
+
     @SuppressLint("MissingPermission")
     private fun recoverProfiles(
         retry: CheryProfileRetry,
@@ -639,7 +714,8 @@ class Iap2BluetoothClient(
         val manual = trigger == CheryProfileRetry.Trigger.MANUAL
 
         fun eligible() =
-            retry.isCurrent() &&
+            trigger != CheryProfileRetry.Trigger.LIGHT &&
+                retry.isCurrent() &&
                 current() &&
                 device.address.equals(retry.address, true) &&
                 retryAllowed(retry) &&
@@ -715,6 +791,12 @@ class Iap2BluetoothClient(
 
         while (isCurrent(myGeneration)) {
             retry?.takeAclReport()?.let(::publishAclReport)
+            val wake = if (chery != null) retrySignals.paused() else null
+            if (retry != null && holdForActivation(retry)) {
+                // 暂停期间不轮询系统配对设备或普通蓝牙。手动请求与停止均会唤醒此等待。
+                sleepQuietly(PROBE_IDLE_POLL_MILLIS, wake)
+                continue
+            }
             // 静默降噪（2026-10-10 用户实测后启用）——会话期间完全静默，不产生任何连接尝试/日志：
             //  - 已接受回连：接收端正在连我们（两条 RFCOMM 会互相踩；Audi 实测双会话混乱）
             //  - sessionActive：CarPlay 会话已建立（已拿到端点）——与其它接收端的连接尝试全部暂停
@@ -733,7 +815,7 @@ class Iap2BluetoothClient(
                 if (initial && device != null && canAwaitReturn()) ReceiverDetectionRuntime.awaitBluetoothPolicy()
                 val candidate = device?.takeIf { currentTarget() }
                 val learned = candidate?.let { TargetDevicePrefs.learnedChery450(context, it.address) }
-                if (candidate == null || learned == false) {
+                if (candidate == null || learned == false || (learned == null && retry?.awaitingActivation() == true)) {
                     retry?.clearStall()
                     chery = plan.probe(null, null)
                 } else if (chery == null) {
@@ -753,10 +835,10 @@ class Iap2BluetoothClient(
             }
             // 车机 ACL 已断开且没有会话时不再主动连（2026-11-03/04 奇瑞整夜每分钟探测一次）。
             // 车机重新上电时 ACL 连上，CarBluetoothReceiver 会重新拉起会话。
-            val wake = if (chery != null) retrySignals.paused() else null
             val beforeProbe = retry?.queuedRequest()
+            val awaiting = chery != null && retry?.awaitingActivation() == true
             val now = SystemClock.elapsedRealtime()
-            val candidates = bonded.filter { probeAllowed(it.address, now) }
+            val candidates = if (awaiting) bonded else bonded.filter { probeAllowed(it.address, now) }
             if (candidates.isEmpty()) {
                 retry?.pauseProbes(beforeProbe)
                 if (!probePaused) {
@@ -781,9 +863,14 @@ class Iap2BluetoothClient(
                 // 仅在同一出站线程、且上一条 RFCOMM 已关闭后操作普通蓝牙。ACL 唤醒不能抢跑。
                 val trigger = retry?.begin()
                 if (trigger != null) {
-                    recoverProfiles(retry, trigger, candidates.single(), ::current)
+                    if (trigger == CheryProfileRetry.Trigger.LIGHT) {
+                        probeOnce(retry, chery, candidates.single(), myGeneration, diagnosticEpoch, ::currentTarget)
+                    } else {
+                        recoverProfiles(retry, trigger, candidates.single(), ::current)
+                    }
                     continue
                 }
+                if (awaiting) continue
                 val remaining = chery.remainingMillis(candidates.single().address)
                 if (remaining > 0) {
                     // 最长 3 秒复核 ACL，保留下车守卫原有的 4 秒间隔。回连在独立线程直接接管。
@@ -922,11 +1009,12 @@ class Iap2BluetoothClient(
                 if (currentSocket.get() === connected) {
                     val device = connected.remoteDevice
                     val responder =
-                        chery?.claimResponder(device.address) {
-                            currentTarget() &&
-                                TargetDevicePrefs.learnedChery450(context, device.address) == true &&
-                                runCatching { device.bondState }.getOrNull() == BluetoothDevice.BOND_BONDED
-                        } == true
+                        CheryExperiments.RESPONDER &&
+                            chery?.claimResponder(device.address) {
+                                currentTarget() &&
+                                    TargetDevicePrefs.learnedChery450(context, device.address) == true &&
+                                    runCatching { device.bondState }.getOrNull() == BluetoothDevice.BOND_BONDED
+                            } == true
                     val failure = runSession(connected, responder)
                     if (chery != null &&
                         selected != null &&
@@ -941,15 +1029,26 @@ class Iap2BluetoothClient(
                                 chery.responderTimedOut(signal)
                                 false
                             } else {
-                                chery.finished(device.address, earlyClose, signal, log)
+                                chery.finished(
+                                    device.address,
+                                    earlyClose,
+                                    signal,
+                                    log,
+                                    learned450 = TargetDevicePrefs.learnedChery450(context, device.address) == true,
+                                    brokenPipeBeforeReadyMs = (failure as? HandshakeFailure.BrokenPipe)?.elapsedMs,
+                                )
                             }
-                        if (chery.confirmedStall && retry != null && retryAllowed(retry)) {
+                        if (chery.activationRequired) {
+                            retry?.stalled(inboundBeforeDial, allowAutomatic = false, pauseDial = true)
+                        } else if (chery.confirmedStall && retry != null && retryAllowed(retry)) {
                             recovering = retry.stalled(inboundBeforeDial, canAutoRecover(retry.address))
                             if (recovering) log("BT-RECOVERY phase=stall earlyCloseMs=$earlyClose")
                         } else {
                             retry?.clearStall()
                         }
-                        if (prompt && !recovering && current()) onAwaitingReceiverTap(selected.name)
+                        if (prompt && !recovering && current() && inboundBeforeDial == BtSessionGate.inboundRevision) {
+                            onAwaitingReceiverTap(selected.name)
+                        }
                     } else {
                         chery?.reset()
                         retry?.clearStall()
@@ -961,8 +1060,7 @@ class Iap2BluetoothClient(
                 log("BT-C: 打开 RFCOMM 流失败 - ${error.message}")
             } finally {
                 // 只回收此轮拨通的 socket，包括让出握手、打开流失败和用户重启的情况。
-                currentSocket.compareAndSet(connected, null)
-                runCatching { connected.close() }
+                releaseSocket(connected)
             }
             if (!recovering) sleepQuietly(RETRY_DELAY_MILLIS, chery?.retrySignal)
         }
@@ -1019,7 +1117,10 @@ class Iap2BluetoothClient(
         myGeneration: Long,
         diagnosticEpoch: Long,
         timeoutMs: Long?,
+        lightProbeAllowed: (() -> Boolean)? = null,
     ): BluetoothSocket? {
+        fun active() = isCurrent(myGeneration) && lightProbeAllowed?.invoke() != false
+
         val target = targetProvider()
         val trace =
             diagnostics.connectStarted(
@@ -1057,24 +1158,25 @@ class Iap2BluetoothClient(
         // 连接前就登记：connect() 是阻塞调用（SDP 查询 + 建链最长可达数十秒），
         // stop() 只有能拿到 socket 引用才能 close() 打断它，否则线程会滞留。
         // 创建 socket 期间可能已重启或收到回连。旧轮不能覆盖新轮登记的 socket。
-        if (!currentSocket.compareAndSet(null, socket) || !isCurrent(myGeneration) || BtSessionGate.dialBlocked(device.address)) {
-            currentSocket.compareAndSet(socket, null)
-            runCatching { socket.close() }
+        if (!currentSocket.compareAndSet(null, socket) || !active() || BtSessionGate.dialBlocked(device.address)) {
+            releaseSocket(socket)
             diagnostics.connectFinished(trace, cancelled = true)
             return null
         }
         val connectStartedAt = SystemClock.elapsedRealtime()
         return try {
-            val connected = RfcommDial.connect(socket, currentSocket, timeoutMs, { isCurrent(myGeneration) }) { socket.connect() }
+            val connected = RfcommDial.connect(socket, currentSocket, timeoutMs, ::active) { socket.connect() }
             diagnostics.connectFinished(trace, cancelled = !connected)
             if (!connected) return null
             inboundWait.connected(device.address)
             socket
         } catch (error: IOException) {
-            val cancelled = !isCurrent(myGeneration)
+            val cancelled = !active()
             diagnostics.connectFinished(trace, error = error, cancelled = cancelled)
             // 本机超时也要打断此前连续的快速 READ_FAILED 计数。
-            if (!cancelled) noteConnectFailure(device, name, error, SystemClock.elapsedRealtime() - connectStartedAt)
+            if (!cancelled && lightProbeAllowed == null) {
+                noteConnectFailure(device, name, error, SystemClock.elapsedRealtime() - connectStartedAt)
+            }
             null
         } catch (error: SecurityException) {
             diagnostics.connectFinished(trace, error = error, cancelled = !isCurrent(myGeneration))
@@ -1104,12 +1206,17 @@ class Iap2BluetoothClient(
             val elapsedMs: Long,
         ) : HandshakeFailure
 
+        class BrokenPipe(
+            val elapsedMs: Long,
+        ) : HandshakeFailure
+
         object ResponderTimeout : HandshakeFailure
     }
 
     private fun runSession(
         socket: BluetoothSocket,
         responder: Boolean,
+        expectedInbound: Long? = null,
     ): HandshakeFailure? {
         val peerAddress = socket.remoteDevice?.address
         val stream =
@@ -1120,6 +1227,7 @@ class Iap2BluetoothClient(
         val handoff =
             synchronized(BtSessionGate) {
                 if (currentSocket.get() !== socket) return null
+                if (expectedInbound != null && expectedInbound != BtSessionGate.inboundRevision) return null
                 BtSessionGate.beginOutboundHandshake(peerAddress)
             }
         if (handoff == null) {
@@ -1161,8 +1269,9 @@ class Iap2BluetoothClient(
             return null
         } catch (error: IOException) {
             log("BT-C: SESSION 失败 - ${error.message}")
-            if (error !is LinkClosedBeforeReady || activeChannel.get() !== channel || currentSocket.get() !== socket) return null
-            return HandshakeFailure.ReadClosed(error.elapsedMs)
+            if (activeChannel.get() !== channel || currentSocket.get() !== socket) return null
+            if (error is LinkClosedBeforeReady) return HandshakeFailure.ReadClosed(error.elapsedMs)
+            return channel.brokenPipeBeforeReadyMs?.let { HandshakeFailure.BrokenPipe(it) }
         } finally {
             handoff.releaseIfIdle()
             activeChannel.compareAndSet(channel, null)
@@ -1195,6 +1304,7 @@ class Iap2BluetoothClient(
 
     fun stop() {
         running = false
+        profileRetry?.clearStall()
         profileRetry = null
         startupPlan = null
         // 递增世代：即便有线程卡在 connect()，事后也会因世代不符自杀，不会在下次启动时复活

@@ -28,6 +28,9 @@ internal class CarWithEntryRecovery(
     private var retriedAt: Long? = null
     private var closed = false
 
+    /** 首口一通即 disarm；握手重试仍须核对同一会话，且不能和回前台补请求叠加。 */
+    fun handshakeRetryActive(): Boolean = retriedAt == null && !Thread.currentThread().isInterrupted && current() && transportOpen()
+
     private fun canResume(): Boolean {
         if (!current()) {
             disarm()

@@ -344,27 +344,52 @@ class MainActivity : AppCompatActivity() {
 
     private fun promptRetryCarConnection() {
         if (retryCarDialog?.isShowing == true) return
-        if (!SessionController.canRetryCarConnection()) {
+        val light = SessionController.canRetryCarLightly()
+        val audio = SessionController.canRetryCarConnection()
+        if (!light && !audio) {
             snack(getString(R.string.ma_reconnect_unavailable))
             tickHero()
             return
         }
+        if (!audio) {
+            retryCarLightly()
+            return
+        }
+        val actions =
+            buildList {
+                if (light) {
+                    add(
+                        DarkMessageDialog.Action(
+                            getString(R.string.ma_retry_carplay),
+                            DarkMessageDialog.Emphasis.PRIMARY,
+                        ) { retryCarLightly() },
+                    )
+                }
+                add(DarkMessageDialog.Action(getString(R.string.action_not_now)) {})
+                val label = if (light) R.string.ma_reconnect_audio else R.string.ma_reconnect
+                val emphasis = if (light) DarkMessageDialog.Emphasis.TEXT else DarkMessageDialog.Emphasis.PRIMARY
+                add(
+                    DarkMessageDialog.Action(getString(label), emphasis) {
+                        val queued = SessionController.retryCarConnection()
+                        snack(getString(if (queued) R.string.ma_reconnect_requested else R.string.ma_reconnect_unavailable))
+                        tickHero()
+                    },
+                )
+            }
         retryCarDialog =
             DarkMessageDialog.show(
                 activity = this,
                 title = getString(R.string.ma_reconnect_title),
-                message = getString(R.string.ma_reconnect_body),
-                actions =
-                    listOf(
-                        DarkMessageDialog.Action(getString(R.string.action_not_now)) {},
-                        DarkMessageDialog.Action(getString(R.string.ma_reconnect), DarkMessageDialog.Emphasis.PRIMARY) {
-                            val queued = SessionController.retryCarConnection()
-                            snack(getString(if (queued) R.string.ma_reconnect_requested else R.string.ma_reconnect_unavailable))
-                            tickHero()
-                        },
-                    ),
+                message = getString(if (light) R.string.ma_reconnect_choices else R.string.ma_reconnect_body),
+                actions = actions,
             )
         retryCarDialog?.setOnDismissListener { retryCarDialog = null }
+    }
+
+    private fun retryCarLightly() {
+        val queued = SessionController.retryCarLightly()
+        snack(getString(if (queued) R.string.ma_retry_carplay_requested else R.string.ma_reconnect_unavailable))
+        tickHero()
     }
 
     /** 「取消连接」确认弹窗（防误触）：中止当前连接尝试并断开蓝牙/WiFi 链路。 */
@@ -1477,7 +1502,10 @@ class MainActivity : AppCompatActivity() {
             }
         // 同处「连接中」时，蓝牙重连资格也会随握手进度和重连任务变化。
         val waitingForCarWith = s == HeroState.CONNECTING && SessionController.waitingForCarWithForeground()
-        val showRetry = s == HeroState.CONNECTING && !waitingForCarWith && SessionController.canRetryCarConnection()
+        val showRetry =
+            s == HeroState.CONNECTING &&
+                !waitingForCarWith &&
+                (SessionController.canRetryCarLightly() || SessionController.canRetryCarConnection())
         if (s != heroState || showRetry != (retryCarButton.visibility == View.VISIBLE)) {
             if (s == HeroState.CONNECTED) connectedAt = SystemClock.elapsedRealtime()
             heroState = s
@@ -1488,6 +1516,14 @@ class MainActivity : AppCompatActivity() {
             waitingForCarWith -> {
                 heroStateText.text = getString(R.string.ma_carwith_waiting_title)
                 heroSubline.text = getString(R.string.ma_carwith_waiting_hint)
+            }
+            s == HeroState.CONNECTING && SessionController.needsListenerRestart() -> {
+                heroStateText.text = getString(R.string.ma_listener_stopped)
+                heroSubline.text = getString(R.string.ma_listener_restart)
+            }
+            s == HeroState.CONNECTING && SessionController.shouldGuideCarPlayActivation(diagnosis) -> {
+                heroStateText.text = getString(R.string.ma_carplay_waiting_title)
+                heroSubline.text = getString(R.string.ma_carplay_waiting_hint)
             }
             s != HeroState.CONNECTED && diagnosis?.status == "failed" -> {
                 heroStateText.text =

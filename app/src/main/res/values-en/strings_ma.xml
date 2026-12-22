@@ -3,6 +3,10 @@
     <string name="ma_connecting_hint">Bluetooth iAP2 handshake → join the car hotspot → start the CarPlay session</string>
     <string name="ma_carwith_waiting_title">Waiting for CarWith</string>
     <string name="ma_carwith_waiting_hint">Unlock your phone and open mcarplay to resume automatically.</string>
+    <string name="ma_carplay_waiting_title">Waiting for the car to start CarPlay</string>
+    <string name="ma_listener_stopped">Bluetooth listener stopped</string>
+    <string name="ma_listener_restart">Check that Bluetooth is on and the app has Bluetooth permission. Then cancel this attempt and reconnect.</string>
+    <string name="ma_carplay_waiting_hint">In the Bluetooth list on the car display, tap the CarPlay icon beside this phone. If it still does not connect, open CarPlay on the car display and tap the icon again.</string>
     <string name="ma_audio_video_only">Video only (smoother)</string>
     <string name="ma_audio_enable">Turn on sound</string>
     <string name="action_cancel">Cancel</string>
@@ -19,6 +23,10 @@
     <string name="ma_keep_connecting">Keep connecting</string>
     <string name="ma_cancel_connect">Cancel connecting</string>
     <string name="ma_reconnect">Reconnect</string>
+    <string name="ma_retry_carplay">Retry CarPlay only</string>
+    <string name="ma_retry_carplay_requested">CarPlay retry requested. Bluetooth audio stays connected.</string>
+    <string name="ma_reconnect_audio">Disconnect and reconnect Bluetooth audio</string>
+    <string name="ma_reconnect_choices">Try CarPlay alone first to keep Bluetooth audio connected. Reconnecting Bluetooth audio will briefly interrupt playback.</string>
     <string name="ma_reconnect_title">Reconnect to the car?</string>
     <string name="ma_reconnect_body">Bluetooth audio for the selected car will briefly disconnect before CarPlay tries again. The app will leave Wi-Fi connected and skip the retry during a call.</string>
     <string name="ma_reconnect_requested">Reconnection requested</string>

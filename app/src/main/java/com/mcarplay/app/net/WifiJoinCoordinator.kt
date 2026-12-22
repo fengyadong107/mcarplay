@@ -68,6 +68,9 @@ internal class WifiJoinCoordinator(
     }
 
     @Synchronized
+    fun joining(): Boolean = active != null
+
+    @Synchronized
     fun ownsBinding(
         binding: Binding,
         networkHandle: Long?,

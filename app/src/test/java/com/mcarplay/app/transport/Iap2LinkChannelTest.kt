@@ -77,6 +77,69 @@ class Iap2LinkChannelTest {
         Iap2LinkChannel(writeFailure).use { channel ->
             assertTrue(channel.awaitTerminated(2_000))
             assertNull(channel.readClosedBeforeReadyMs)
+            assertNull(channel.brokenPipeBeforeReadyMs)
+        }
+    }
+
+    @Test(timeout = 5_000)
+    fun preReadyBrokenPipeIsIndependentOfReadFailureAndPeerEof() {
+        for (error in listOf(IOException("Broken pipe"), IOException("write failed", IOException("send: EPIPE")))) {
+            val stream =
+                object : ClosedStream() {
+                    override fun write(bytes: ByteArray): Unit = throw error
+                }
+            Iap2LinkChannel(stream).use { channel ->
+                assertTrue(channel.awaitTerminated(2_000))
+                assertNotNull(channel.brokenPipeBeforeReadyMs)
+                assertNull(channel.readClosedBeforeReadyMs)
+                assertFalse(channel.closedByPeer)
+            }
+        }
+    }
+
+    @Test(timeout = 5_000)
+    fun cancelledWriteReturningBrokenPipeDoesNotRecordAnEarlyFailure() {
+        val started = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val stream =
+            object : ClosedStream() {
+                override fun write(bytes: ByteArray) {
+                    started.countDown()
+                    cancelled.await()
+                    throw IOException("Broken pipe")
+                }
+
+                override fun close() = cancelled.countDown()
+            }
+        val channel = Iap2LinkChannel(stream)
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+        channel.close()
+        assertTrue(channel.awaitTerminated(2_000))
+        assertNull(channel.brokenPipeBeforeReadyMs)
+        assertNull(channel.readClosedBeforeReadyMs)
+        assertFalse(channel.closedByPeer)
+    }
+
+    @Test(timeout = 5_000)
+    fun postReadyBrokenPipeDoesNotCount() {
+        val pair = InMemoryStreamPair()
+        val fail = CountDownLatch(1)
+        val stream =
+            object : DuplexStream by pair.sideA {
+                override fun write(bytes: ByteArray) {
+                    if (fail.count == 0L) throw IOException("Broken pipe")
+                    pair.sideA.write(bytes)
+                }
+            }
+        Iap2LinkChannel(stream).use { phone ->
+            Iap2LinkChannel(pair.sideB).use {
+                assertTrue(phone.awaitReady(2_000))
+                fail.countDown()
+                phone.sendControl(byteArrayOf(1, 2, 3))
+                assertTrue(phone.awaitTerminated(2_000))
+                assertNull(phone.brokenPipeBeforeReadyMs)
+                assertFalse(phone.closedByPeer)
+            }
         }
     }
 

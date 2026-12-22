@@ -18,6 +18,19 @@ class WifiJoinCoordinatorTest {
     private val completions = mutableListOf<Boolean>()
 
     @Test
+    fun activationGuidanceYieldsToAnOutstandingNetworkRequest() {
+        assertFalse(joins.joining())
+        val bind = requireNotNull(joins.prepare(joins.epoch, wifi) { true })
+        assertTrue(joins.joining())
+        assertTrue(bind())
+        assertFalse(joins.joining())
+        val cancelled = requireNotNull(joins.prepare(joins.epoch, wifi) { error("cancelled") })
+        joins.cancel()
+        assertFalse(joins.joining())
+        assertFalse(cancelled())
+    }
+
+    @Test
     fun lateRegistrationFailureCanOnlyRetryTheSameUnclaimedJoin() {
         fun reuse(onBound: ((Boolean) -> Unit)? = null): Any {
             lateinit var token: Any

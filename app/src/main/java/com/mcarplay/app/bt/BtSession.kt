@@ -60,7 +60,8 @@ internal fun Iap2LinkChannel.runSenderSession(
             receiverBinding = observation?.binding,
             rememberMfi = !ReceiverDetectionRuntime.collecting(observation),
             claimAvailabilityRetry = {
-                peerAddress != null &&
+                CheryExperiments.EARLY_TRANSPORT &&
+                    peerAddress != null &&
                     observation != null &&
                     ReceiverDetectionRuntime.isCurrent(observation) &&
                     !ReceiverDetectionRuntime.collecting(observation) &&

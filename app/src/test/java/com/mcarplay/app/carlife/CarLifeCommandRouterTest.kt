@@ -105,7 +105,11 @@ class CarLifeCommandRouterTest {
             router.route(command(CarLifeProtocol.MD_FOREGROUND)).actions.map { it.kind },
         )
         assertEquals(CarLifeStateMachine.State.VIDEO_RUNNING, stateMachine.state)
-        assertTrue(router.route(command(CarLifeProtocol.VIDEO_ENCODER_INIT_DONE, byteArrayOf(1, 2))).failed)
+        val failure = router.route(command(CarLifeProtocol.VIDEO_ENCODER_INIT_DONE, "private-input".toByteArray()))
+        assertTrue(failure.failed)
+        assertTrue(failure.commandDecryptionFailed)
+        assertTrue(failure.actions.isEmpty())
+        assertEquals("CARLIFE: 命令通道解密失败", failure.log)
     }
 
     @Test
@@ -127,6 +131,7 @@ class CarLifeCommandRouterTest {
         val result = router.route(command(CarLifeProtocol.MD_AUTH_RESULT, CarLifeProtocol.pbInt(1, 1)))
         assertTrue(result.actions.isEmpty())
         assertTrue(result.failed)
+        assertFalse(result.commandDecryptionFailed)
         assertEquals(CarLifeStateMachine.State.FAILED, stateMachine.state)
     }
 

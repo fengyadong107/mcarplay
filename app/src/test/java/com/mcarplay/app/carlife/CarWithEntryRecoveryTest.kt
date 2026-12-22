@@ -78,6 +78,7 @@ class CarWithEntryRecoveryTest {
         assertEquals(2, prompts.size)
         assertFalse(recovery.firstPortRefused)
         assertFalse(recovery.waiting)
+        assertFalse("回前台已补请求过，不再叠加握手重试", recovery.handshakeRetryActive())
     }
 
     @Test

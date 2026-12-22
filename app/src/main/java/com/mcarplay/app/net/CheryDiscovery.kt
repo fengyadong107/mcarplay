@@ -1,8 +1,9 @@
 package com.mcarplay.app.net
 
 import android.os.SystemClock
+import com.mcarplay.app.bt.CheryExperiments
 
-/** 奇瑞早断交接沿用同一绑定和截止时间。仅首轮正常扫满仍无服务时，换一个独立监听器再扫一次。 */
+/** 奇瑞早断交接沿用同一绑定。仅首轮正常扫满仍无服务时才考虑用独立监听器补扫。 */
 internal object CheryDiscovery {
     private const val RETRY_MS = 1_500L
     private const val POLL_MS = 100L
@@ -32,10 +33,11 @@ internal object CheryDiscovery {
         current: () -> Boolean,
         log: (String) -> Unit,
         ctrl: Ctrl?,
+        learnedChery450: Boolean,
         onBothScansEmpty: () -> Unit,
         newBrowser: () -> CarPlayServiceBrowser,
     ): CarPlayServiceBrowser? =
-        run(linkId, firstWaitMs, current, log, SystemClock::elapsedRealtime, Thread::sleep, ctrl, onBothScansEmpty) {
+        run(linkId, firstWaitMs, current, log, SystemClock::elapsedRealtime, Thread::sleep, ctrl, learnedChery450, onBothScansEmpty) {
             val browser = newBrowser()
             Scan(
                 browser,
@@ -64,11 +66,16 @@ internal object CheryDiscovery {
         nowMs: () -> Long,
         sleep: (Long) -> Unit,
         ctrl: Ctrl?,
+        learnedChery450: Boolean,
         onBothScansEmpty: () -> Unit,
+        ctrlReannounce: Boolean = CheryExperiments.CTRL_REANNOUNCE,
+        earlyTransport: Boolean = CheryExperiments.EARLY_TRANSPORT,
         newScan: () -> Scan<T>,
     ): T? {
         fun active() = !Thread.currentThread().isInterrupted && current()
 
+        // 已学习的 450.14 默认只扫首轮。补发公告和提前通知实验都依赖真实的第二轮。
+        val retryEmpty = !learnedChery450 || ctrlReannounce || earlyTransport
         for (round in 1..2) {
             if (!active()) return null
             val scan =
@@ -84,7 +91,7 @@ internal object CheryDiscovery {
             try {
                 scan.start()
                 val deadline = nowMs() + if (round == 1) firstWaitMs else RETRY_MS
-                var mayReannounce = round == 2
+                var mayReannounce = round == 2 && ctrlReannounce
                 while (!scan.matched()) {
                     if (!active()) return null
                     val remaining = deadline - nowMs()
@@ -117,7 +124,7 @@ internal object CheryDiscovery {
                 log("HANDOFF: link=$linkId ${scan.summary()} round=$round")
             }
             if (!active()) return null
-            if (!timedOut || !empty) return scan.browser
+            if (!timedOut || !empty || !retryEmpty) return scan.browser
             if (round == 2) {
                 onBothScansEmpty()
                 return scan.browser

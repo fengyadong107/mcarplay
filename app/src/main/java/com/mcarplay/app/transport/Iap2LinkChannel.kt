@@ -66,6 +66,11 @@ class Iap2LinkChannel(
     internal var readClosedBeforeReadyMs: Long? = null
         private set
 
+    /** 仅供出站限拨。写端 EPIPE 不能作对端 EOF 或读端关闭的证据。 */
+    @Volatile
+    internal var brokenPipeBeforeReadyMs: Long? = null
+        private set
+
     /** 读端收到对端 EOF（read 返回 -1 或 Android RFCOMM EOF 异常）时置位；本机取消、普通读异常、写失败、引擎判死不算。 */
     @Volatile
     internal var closedByPeer: Boolean = false
@@ -339,7 +344,15 @@ class Iap2LinkChannel(
             writingThrough = engine.takenThrough
             stream.write(bytes)
         } catch (error: IOException) {
-            synchronized(lock) { finishLocked(error) }
+            synchronized(lock) {
+                if (!terminated &&
+                    !readySignalled &&
+                    generateSequence<Throwable>(error) { it.cause }.take(4).any { BROKEN_PIPE.containsMatchIn(it.message.orEmpty()) }
+                ) {
+                    brokenPipeBeforeReadyMs = nowMillis() - startedAt
+                }
+                finishLocked(error)
+            }
             return false
         }
         val writtenAt = nowMillis() - startedAt
@@ -431,6 +444,7 @@ class Iap2LinkChannel(
 
     private companion object {
         const val PACER_POLL_MILLIS = 20L
+        val BROKEN_PIPE = Regex("(?i)\\b(?:EPIPE|broken pipe)\\b")
 
         /** 原始字节转储预算：rx 需覆盖车机全部协商帧（Audi 实测约 140B），给 512B 余量。 */
         // 预算按字节计。曾为 512/256：一次完整 bring-up 都盖不住（0x1D01 单帧即 565B），

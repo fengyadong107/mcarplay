@@ -37,6 +37,15 @@ class DiagnoseTest(unittest.TestCase):
         self.assertEqual("error", d.sorted_findings()[0].severity)
         self.assertEqual("abcdef12", d.facts["报告"])
 
+    def test_command_handshake_failure_preserves_specific_advice(self):
+        d = diagnose(report([
+            {"process": "p", "attempt": "h1", "event": "END", "stage": "CARWITH", "status": "failed",
+             "code": "CARWITH_HANDSHAKE_FAILED"},
+        ]))
+        reply = format_reply(d)
+        self.assertIn("CARWITH_HANDSHAKE_FAILED", reply)
+        self.assertIn("CarWith 自检", reply)
+
     def test_primary_attempt_prefers_last_failure_over_later_user_stop(self):
         attempts = [
             {"attempt": "a1", "status": "failed", "code": "WIFI_JOIN_FAILED"},

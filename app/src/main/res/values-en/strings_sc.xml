@@ -6,10 +6,10 @@
     <string name="sc_hotspot_lost_hint">Car hotspot \"%1$s\" disconnected; start the connection again</string>
     <string name="sc_bt_ready">Bluetooth ready, waiting for the head unit to connect back…</string>
     <string name="sc_bt_media_busy">Skipped automatic retry while the car or this phone is playing audio. Tap Reconnect to retry manually.</string>
-    <string name="sc_bt_wait_return">Waiting for the car to reconnect. You can also select this phone on the head unit.</string>
+    <string name="sc_bt_wait_return">Waiting for the car to reconnect. Tap the CarPlay icon beside this phone in the Bluetooth list on the car display.</string>
     <string name="sc_bt_call_busy">Call or voice audio in use. Tap Reconnect when finished.</string>
     <string name="sc_bt_retry_unavailable">Bluetooth retry unavailable. Select this phone on the head unit and start CarPlay.</string>
-    <string name="sc_tap_phone_on_receiver">Waiting for \"%1$s\" to connect. If needed, select this phone on the head unit.</string>
+    <string name="sc_tap_phone_on_receiver">Waiting for \"%1$s\" to connect. Tap the CarPlay icon beside this phone in the Bluetooth list on the car display.</string>
     <string name="sc_tap_phone_on_receiver_hint">If \"%1$s\" still hasn\'t connected, select this phone in the head unit\'s Bluetooth list, then choose CarPlay.</string>
     <string name="sc_screen_withheld">The head unit has not switched to CarPlay; tap the CarPlay icon on the head unit</string>
     <string name="sc_got_credentials">Got the car hotspot credentials, binding Wi-Fi…</string>
