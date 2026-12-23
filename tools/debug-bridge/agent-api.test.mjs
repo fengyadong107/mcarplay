@@ -132,6 +132,13 @@ test('matches the app redactor on names, identifiers and app constants', () => {
   assert.equal(createRedactor()('[12:34:56.000] RAW tx: 70617373776f7264'), '[12:34:56.000] [wire payload omitted]');
   const video = 'VIDEO: CarWith 参数集 profile=66 constraint=0x80 level=31\nENV: Wi-Fi rssi=-48dBm 5745MHz 速率=433Mbps\nEVENT: forceKeyFrame=60 requestUI=20 at 12:34:56.789 port=7240';
   assert.equal(createRedactor()(video), video);
+  const observation =
+    'CARLIFE-VOICE: 命令 kind=0x10026 len=13 fields=[1=3, 2:len4] 第1次 relMs=120 modules=[4(语音)=1×2, 6(麦克风)=0×1]\n' +
+    'CARLIFE-VOICE: 本轮汇总 run=ab12cd34 0x10024=2 0x50006=1(empty=1)\n' +
+    'EVENT: changeModes params={resources=[{resourceID=1, transferType=3, takeConstraint=500}], appStates=[{appStateID=1, entity=2, speechMode=1}]}\n' +
+    'EVENT: 控制通道 EOF（连接代次 3，批次 1 仅记录）\n' +
+    'comm.audioMode=IN_COMMUNICATION comm.communicationDevice=TYPE_BLUETOOTH_SCO comm.targetSelected=true comm.routeMatchesTarget=true comm.hfpProfileState=CONNECTED comm.scoRoute=true';
+  assert.equal(createRedactor()(observation), observation);
 });
 
 test('serves the viewer without data or token, under a strict CSP', async () => {

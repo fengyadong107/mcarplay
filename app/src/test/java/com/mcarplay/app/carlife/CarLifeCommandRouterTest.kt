@@ -158,6 +158,21 @@ class CarLifeCommandRouterTest {
     }
 
     @Test
+    fun voiceCommandsBypassUnknownSamplingAndReturnPayloadForObservation() {
+        val (router, _) = router(keyPair())
+        val payload = CarLifeProtocol.pbInt(1, 1)
+        val results = (1..9).map { router.route(command(CarLifeProtocol.MD_MIC_RECOGNITION, payload)) }
+        assertTrue(
+            results.all {
+                it.voicePayload?.contentEquals(payload) == true && it.log == null && !it.failed
+            },
+        )
+        val modules = router.route(command(CarLifeProtocol.MD_MODULE_STATUS))
+        assertTrue(modules.voicePayload?.isEmpty() == true)
+        assertEquals(null, modules.log)
+    }
+
+    @Test
     fun protobufShapeToleratesGarbage() {
         assertEquals("非protobuf", CarLifeCommandRouter.protobufShape(byteArrayOf(0x0A, 0x7F)))
         assertEquals("非protobuf", CarLifeCommandRouter.protobufShape(byteArrayOf(0x0F)))

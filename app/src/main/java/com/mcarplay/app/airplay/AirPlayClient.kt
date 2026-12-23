@@ -1961,6 +1961,14 @@ class AirPlayClient(
     @Volatile
     var onMilestone: ((ConnectionMilestone, String) -> Unit)? = null
 
+    /** 控制通道读线程结束（EOF/异常）；参数为连接代次。批次 1 只记录，不撤销麦克风。 */
+    @Volatile
+    var onControlChannelClosed: ((Long) -> Unit)? = null
+
+    /** 事件通道读线程结束（EOF/异常）；参数为建立该通道时的连接代次。批次 1 只记录。 */
+    @Volatile
+    var onEventChannelClosed: ((Long) -> Unit)? = null
+
     private fun milestone(
         reached: ConnectionMilestone,
         detail: String = "",
@@ -2992,6 +3000,7 @@ class AirPlayClient(
                     ControlCipher(phoneReadKey, phoneWriteKey)
                 }
             registerEventCommandChannel(socket, cipher)
+            val eventEpoch = connectionEpoch
             Thread({
                 val input = socket.getInputStream()
                 val accumulator = RtspAccumulator()
@@ -3109,6 +3118,9 @@ class AirPlayClient(
                                 .ifEmpty { "无" } +
                             "；解析失败 $badEventCommands 条、非 /command 请求 $unknownEventRequests 条、车机非 200 应答 $eventNonOkResponses 条",
                     )
+                    if (!sessionStopping && connectionEpoch == eventEpoch) {
+                        runCatching { onEventChannelClosed?.invoke(eventEpoch) }
+                    }
                 }
             }, "event-reader").apply {
                 isDaemon = true
@@ -3507,6 +3519,9 @@ class AirPlayClient(
             if (generation == readerGeneration) {
                 controlChannelClosed = true
                 failAllPending("控制通道读线程结束")
+                val epoch = connectionEpoch
+                log("CONTROL: 控制通道读线程结束（连接代次 $epoch）")
+                runCatching { onControlChannelClosed?.invoke(epoch) }
             }
         }
     }

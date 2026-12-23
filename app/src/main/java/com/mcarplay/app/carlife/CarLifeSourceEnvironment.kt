@@ -1,10 +1,16 @@
 package com.mcarplay.app.carlife
 
+import android.Manifest
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.provider.Settings
+import com.mcarplay.app.bt.TargetDevicePrefs
 
 /** 只读、固定字段的源端环境；不读取其他应用私有偏好，不授予权限。缺少某项权限不直接判为根因。 */
 object CarLifeSourceEnvironment {
@@ -55,6 +61,78 @@ object CarLifeSourceEnvironment {
                     "unknown"
                 },
             )
+            communicationSnapshot(context, this)
+        }
+
+    /** 只读通信快照（批次 1）：无地址/名称，不申请权限；缺失时记 unknown。 */
+    private fun communicationSnapshot(
+        context: Context,
+        result: MutableMap<String, String>,
+    ) {
+        val audio = runCatching { context.getSystemService(AudioManager::class.java) }.getOrNull()
+        result["comm.audioMode"] =
+            runCatching { audio?.mode?.let(::audioModeName) }.getOrNull() ?: "unknown"
+        val device = runCatching { audio?.communicationDevice }.getOrNull()
+        result["comm.communicationDevice"] =
+            when {
+                audio == null -> "unknown"
+                device == null -> "none"
+                else -> audioDeviceName(device.type)
+            }
+        val target = runCatching { TargetDevicePrefs.get(context) }.getOrNull()
+        result["comm.targetSelected"] = (target != null).toString()
+        val routeAddress = runCatching { device?.address }.getOrNull().orEmpty()
+        result["comm.routeMatchesTarget"] =
+            when {
+                target == null || routeAddress.isBlank() -> "unknown"
+                else -> routeAddress.equals(target.address, ignoreCase = true).toString()
+            }
+        val bluetoothGranted =
+            runCatching {
+                context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+        result["comm.bluetoothConnectPermission"] = bluetoothGranted.toString()
+        result["comm.hfpProfileState"] =
+            if (!bluetoothGranted) {
+                "unknown_permission"
+            } else {
+                runCatching {
+                    val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+                    when (adapter?.getProfileConnectionState(BluetoothProfile.HEADSET)) {
+                        BluetoothProfile.STATE_CONNECTED -> "CONNECTED"
+                        BluetoothProfile.STATE_CONNECTING -> "CONNECTING"
+                        BluetoothProfile.STATE_DISCONNECTING -> "DISCONNECTING"
+                        BluetoothProfile.STATE_DISCONNECTED -> "DISCONNECTED"
+                        else -> "UNKNOWN"
+                    }
+                }.getOrDefault("UNKNOWN")
+            }
+        result["comm.scoRoute"] =
+            when {
+                audio == null -> "unknown"
+                device == null -> "false"
+                else -> (device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO).toString()
+            }
+    }
+
+    internal fun audioModeName(mode: Int): String =
+        when (mode) {
+            AudioManager.MODE_NORMAL -> "NORMAL"
+            AudioManager.MODE_RINGTONE -> "RINGTONE"
+            AudioManager.MODE_IN_CALL -> "IN_CALL"
+            AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION"
+            else -> "MODE_$mode"
+        }
+
+    internal fun audioDeviceName(type: Int): String =
+        when (type) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "TYPE_BUILTIN_SPEAKER"
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "TYPE_BUILTIN_EARPIECE"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "TYPE_BLUETOOTH_SCO"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "TYPE_BLUETOOTH_A2DP"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "TYPE_WIRED_HEADSET"
+            AudioDeviceInfo.TYPE_USB_DEVICE -> "TYPE_USB_DEVICE"
+            else -> "TYPE_$type"
         }
 
     @Suppress("DEPRECATION")

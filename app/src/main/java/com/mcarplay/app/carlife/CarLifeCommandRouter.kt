@@ -17,6 +17,8 @@ class CarLifeCommandRouter(
         /** 用户点了「返回车机」：应把主屏与主音频交还车机。 */
         val returnToCar: Boolean = false,
         val commandDecryptionFailed: Boolean = false,
+        /** 语音相关命令的解密后载荷；批次 1 交给会话全量记录，不做协议处理。 */
+        val voicePayload: ByteArray? = null,
     )
 
     /** 只在命令读取线程上访问。 */
@@ -121,7 +123,12 @@ class CarLifeCommandRouter(
                 }
             }
 
-            else -> Result(log = unknownCommandLog(frame))
+            else ->
+                if (CarLifeProtocol.isVoiceCommand(frame.kind)) {
+                    Result(voicePayload = frame.payload)
+                } else {
+                    Result(log = unknownCommandLog(frame))
+                }
         }
 
     /**

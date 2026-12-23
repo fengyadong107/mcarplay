@@ -1,6 +1,7 @@
 package com.mcarplay.app.airplay
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlistShapeTest {
@@ -12,6 +13,19 @@ class PlistShapeTest {
                 "list" to listOf(1L, 2L),
             )
         assertEquals("{params={data=data(42B), name=str(6), uuid=2, on=true}, list=[1, 2]}", PlistShape.describe(command))
+    }
+
+    @Test
+    fun changeModesShapeKeepsSpeechModeAndResourceNumbers() {
+        val params =
+            linkedMapOf(
+                "resources" to listOf(linkedMapOf("resourceID" to 1L, "transferType" to 3L, "takeConstraint" to 500L)),
+                "appStates" to listOf(linkedMapOf("appStateID" to 1L, "entity" to 2L, "speechMode" to 1L)),
+            )
+        val line = PlistShape.describe(params)
+        assertTrue(line, line.contains("speechMode=1"))
+        assertTrue(line, line.contains("transferType=3"))
+        assertTrue(line, line.contains("entity=2"))
     }
 
     @Test

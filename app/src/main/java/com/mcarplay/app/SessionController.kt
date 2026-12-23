@@ -9,6 +9,7 @@ import androidx.annotation.StringRes
 import com.mcarplay.app.airplay.AirPlayClient
 import com.mcarplay.app.airplay.ModeArbiter
 import com.mcarplay.app.airplay.PairVerifyClient
+import com.mcarplay.app.airplay.PlistShape
 import com.mcarplay.app.audio.AudioDuckingPrefs
 import com.mcarplay.app.audio.AudioProfile
 import com.mcarplay.app.audio.AudioProfileMemory
@@ -4223,6 +4224,16 @@ object SessionController {
                             created.onTunnelControlSessionComplete = {
                                 scheduleModesReclaim(created)
                             }
+                            created.onControlChannelClosed = { epoch ->
+                                if (currentClient === created && !wasCancelled() && created.connectionGeneration == epoch) {
+                                    appendLog("EVENT: 控制通道 EOF（连接代次 $epoch，批次 1 仅记录）")
+                                }
+                            }
+                            created.onEventChannelClosed = { epoch ->
+                                if (currentClient === created && !wasCancelled() && created.connectionGeneration == epoch) {
+                                    appendLog("EVENT: 事件通道 EOF（连接代次 $epoch，批次 1 仅记录）")
+                                }
+                            }
                         }
 
                     fun publishClient(candidate: AirPlayClient): Boolean =
@@ -4563,7 +4574,9 @@ object SessionController {
                                     "changeModes" -> {
                                         // 车机请求资源（如用户回原车主界面时 take 主屏）：按请求更新归属后如实回 modesChanged。
                                         // 旧实现一律回「手机持有」，帕萨特回主界面后再点图标就切不回 CarPlay（2026-11-01 22:47）
-                                        val note = client.modes.onChangeModes(command["params"] as? Map<*, *>)
+                                        val params = command["params"] as? Map<*, *>
+                                        appendLog("EVENT: changeModes params=${PlistShape.describe(params)}")
+                                        val note = client.modes.onChangeModes(params)
                                         if (currentClient === client) videoSender?.onScreenOwnershipChanged()
                                         enqueueModesAssert(client, "车机请求 changeModes（→ $note）", requestKeyFrame = false)
                                         if (client.modes.consumeAudioClaimRetry()) {
@@ -4572,7 +4585,11 @@ object SessionController {
                                         }
                                     }
 
-                                    "requestUI" -> handleRequestUi(client)
+                                    "requestUI" -> {
+                                        val params = command["params"] as? Map<*, *>
+                                        appendLog("EVENT: requestUI params=${PlistShape.describe(params)}")
+                                        handleRequestUi(client)
+                                    }
 
                                     else ->
                                         appendLog(

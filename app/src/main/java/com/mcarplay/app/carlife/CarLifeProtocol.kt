@@ -44,6 +44,12 @@ object CarLifeProtocol {
 
     /** 用户在 CarWith 点「返回车机」后车机侧发来的无载荷命令（2026-11-05 DiPlay 日志按时序推断，协议未公开）。 */
     const val MD_RETURN_TO_CAR = 0x10021
+    const val MD_MIC_WAKEUP = 0x10022
+    const val MD_MIC_END = 0x10023
+    const val MD_MIC_RECOGNITION = 0x10024
+    const val MD_MODULE_STATUS = 0x10026
+    const val MD_MIC_PREPARE = 0x10071
+    const val HU_MIC_PREPARED = 0x18072
     const val MD_AUTH_RESPONSE = 0x10049
     const val MD_AUTH_RESULT = 0x1004B
     const val MD_FEATURE_REQUEST = 0x10051
@@ -100,6 +106,8 @@ object CarLifeProtocol {
     const val VR_AUDIO_INIT = 327682
     const val VR_AUDIO_DATA = 327683
     const val VR_AUDIO_STOP = 327684
+    const val VR_AUDIO_INTERRUPT = 0x50006
+    const val VR_AUDIO_MIC_DATA = 0x58001
 
     const val LEGACY_CHALLENGE = "CarLife_1.0.0"
     const val DEFAULT_WIDTH = 1280
@@ -424,6 +432,69 @@ object CarLifeProtocol {
             require(offset <= payload.size) { "Truncated protobuf field" }
         }
         return null
+    }
+
+    private val voiceCommandKinds =
+        setOf(MD_MIC_WAKEUP, MD_MIC_END, MD_MIC_RECOGNITION, MD_MODULE_STATUS, MD_MIC_PREPARE, HU_MIC_PREPARED)
+
+    fun isVoiceCommand(kind: Int): Boolean = kind in voiceCommandKinds
+
+    data class ModuleStatus(
+        val moduleId: Int,
+        val status: Int,
+    )
+
+    fun moduleName(id: Int): String =
+        when (id) {
+            1 -> "电话"
+            2 -> "导航"
+            3 -> "音乐"
+            4 -> "语音"
+            6 -> "麦克风"
+            8 -> "巡航"
+            9 -> "跟车"
+            else -> "模块$id"
+        }
+
+    /** 解析 0x10026 模块状态：字段 2 为重复子项 {moduleId=1, status=2}；畸形/截断返回已解析部分，不抛给读线程。 */
+    fun parseModuleStatus(payload: ByteArray): List<ModuleStatus> {
+        val result = ArrayList<ModuleStatus>()
+        var offset = 0
+        try {
+            while (offset < payload.size) {
+                val (tag, tagSize) = readVarint(payload, offset)
+                offset += tagSize
+                val field = (tag ushr 3).toInt()
+                when ((tag and 7).toInt()) {
+                    0 -> {
+                        val (_, valueSize) = readVarint(payload, offset)
+                        offset += valueSize
+                    }
+                    1 -> offset += 8
+                    2 -> {
+                        val (length, lengthSize) = readVarint(payload, offset)
+                        offset += lengthSize
+                        require(length >= 0 && length <= (payload.size - offset).toLong())
+                        val end = offset + length.toInt()
+                        if (field == 2) {
+                            val sub = payload.copyOfRange(offset, end)
+                            val moduleId = runCatching { firstIntField(sub, 1) }.getOrNull()
+                            val status = runCatching { firstIntField(sub, 2) }.getOrNull()
+                            if (moduleId != null || status != null) {
+                                result += ModuleStatus(moduleId ?: 0, status ?: 0)
+                            }
+                        }
+                        offset = end
+                    }
+                    5 -> offset += 4
+                    else -> return result
+                }
+                require(offset in 0..payload.size)
+            }
+        } catch (_: Exception) {
+            return result
+        }
+        return result
     }
 
     fun parseVideoFormat(payload: ByteArray): VideoFormat? {

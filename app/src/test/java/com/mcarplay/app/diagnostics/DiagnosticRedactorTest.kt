@@ -115,6 +115,24 @@ class DiagnosticRedactorTest {
     }
 
     @Test
+    fun voiceObservationAndCommunicationSnapshotSurviveRedaction() {
+        val lines =
+            listOf(
+                "CARLIFE-VOICE: 命令 kind=0x10026 len=13 fields=[1=3, 2:len4] 第1次 relMs=120 modules=[4(语音)=1×2, 6(麦克风)=0×1]",
+                "CARLIFE-VOICE: 命令 kind=0x10022 len=0 fields=[] 第2次 relMs=3507 sinceRecognitionMs=3402",
+                "CARLIFE-VOICE: 9242 收到 kind=0x58001 len=8 第1次 relMs=30",
+                "CARLIFE-VOICE: 本轮汇总 run=ab12cd34 0x10024=2 0x10071=1 0x50006=1(empty=1)",
+                "EVENT: changeModes params={resources=[{resourceID=1, transferType=3, takeConstraint=500}], " +
+                    "appStates=[{appStateID=1, entity=2, speechMode=1}]}",
+                "EVENT: 控制通道 EOF（连接代次 3，批次 1 仅记录）",
+                "comm.audioMode=IN_COMMUNICATION comm.communicationDevice=TYPE_BLUETOOTH_SCO comm.targetSelected=true " +
+                    "comm.routeMatchesTarget=true comm.bluetoothConnectPermission=true comm.hfpProfileState=CONNECTED comm.scoRoute=true",
+            )
+        val text = lines.joinToString("\n")
+        assertEquals(text, DiagnosticRedactor().redact(text))
+    }
+
+    @Test
     fun hidesCredentialsAndShortSessionKeys() {
         val safe =
             DiagnosticRedactor().redact(

@@ -67,6 +67,31 @@ class CarLifeProtocolTest {
     }
 
     @Test
+    fun parsesModuleStatusSubitemsAndToleratesTruncatedPayload() {
+        fun entry(
+            id: Int,
+            status: Int,
+        ) = CarLifeProtocol.pbInt(1, id) + CarLifeProtocol.pbInt(2, status)
+        val payload =
+            CarLifeProtocol.pbInt(1, 3) +
+                CarLifeProtocol.pbBytes(2, entry(4, 1)) +
+                CarLifeProtocol.pbBytes(2, entry(4, 1)) +
+                CarLifeProtocol.pbBytes(2, entry(6, 0))
+        assertEquals(
+            listOf(
+                CarLifeProtocol.ModuleStatus(4, 1),
+                CarLifeProtocol.ModuleStatus(4, 1),
+                CarLifeProtocol.ModuleStatus(6, 0),
+            ),
+            CarLifeProtocol.parseModuleStatus(payload),
+        )
+        assertEquals(emptyList<CarLifeProtocol.ModuleStatus>(), CarLifeProtocol.parseModuleStatus(byteArrayOf(0x12, 0x7F)))
+        assertTrue(CarLifeProtocol.parseModuleStatus(payload.copyOf(payload.size - 1)).isNotEmpty())
+        assertEquals("语音", CarLifeProtocol.moduleName(4))
+        assertEquals("模块7", CarLifeProtocol.moduleName(7))
+    }
+
+    @Test
     fun featureResponseAdvertisesContentEncryption() {
         val payload = CarLifeProtocol.featureResponsePayload()
         assertEquals(1, CarLifeProtocol.firstIntField(payload, 1))

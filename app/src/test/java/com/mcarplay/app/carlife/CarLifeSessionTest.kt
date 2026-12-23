@@ -679,5 +679,26 @@ class CarLifeSessionTest {
             payload = payload,
         )
 
+    @Test
+    fun voiceCommandsAndVoiceChannelFramesAreLoggedAndSummarised() {
+        val lines = CopyOnWriteArrayList<String>()
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = { lines += it })
+        CarLifeSession::class.java
+            .getDeclaredMethod("handleCommand", CarLifeFrame::class.java, CarLifeCommandRouter.Result::class.java)
+            .apply { isAccessible = true }
+            .invoke(
+                session,
+                CarLifeFrame(CarLifeProtocol.PORT_COMMAND, CarLifeProtocol.MD_MIC_RECOGNITION, 0, 0, ByteArray(0)),
+                CarLifeCommandRouter.Result(voicePayload = ByteArray(0)),
+            )
+        session.handleAudio(CarLifeFrame(CarLifeProtocol.PORT_VOICE, CarLifeProtocol.VR_AUDIO_MIC_DATA, 0, 0, ByteArray(8)))
+        session.handleAudio(CarLifeFrame(CarLifeProtocol.PORT_VOICE, CarLifeProtocol.VR_AUDIO_INTERRUPT, 0, 0, ByteArray(0)))
+        assertTrue(lines.any { "CARLIFE-VOICE: 命令 kind=0x10024" in it })
+        assertTrue(lines.any { "CARLIFE-VOICE: 9242 收到 kind=0x58001" in it })
+        val summary = session.diagnosticSummary()
+        assertTrue(summary, summary.contains("voice=[0x10024=1"))
+        assertTrue(summary, summary.contains("0x58001=1 0x50006=1(empty=1)"))
+    }
+
     private fun field(name: String) = CarLifeSession::class.java.getDeclaredField(name).apply { isAccessible = true }
 }

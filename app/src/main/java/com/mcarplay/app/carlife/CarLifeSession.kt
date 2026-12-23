@@ -70,6 +70,7 @@ class CarLifeSession(
     private val audioParsers =
         listOf(CarLifeChannel.MEDIA, CarLifeChannel.TTS, CarLifeChannel.VOICE)
             .associateWith { CarLifeAudioParser() }
+    private val voiceObserver = CarLifeVoiceObserver()
 
     /** 每个通道已见过的帧类型：首帧各记一行，区分「CarWith 没发」与「发了被丢」。 */
     private val seenAudioKinds = java.util.Collections.synchronizedSet(mutableSetOf<Pair<CarLifeChannel, Int>>())
@@ -175,8 +176,10 @@ class CarLifeSession(
             "entryBlockedSuspected=$entryBlockedSuspected code=${endDiagnosticCode?.name ?: "NONE"} " +
             "commandFrames=$commandFramesReceived carwithNotification=[${notificationProbeSummary()}] " +
             "listeners=[${connector?.diagnosticSummary() ?: lastChannelSummary}] video=${videoInfo()} ${stats.snapshot().summary()} " +
-            "touch=[${touchDelivery.summary()}]"
+            "voice=[${voiceObserver.summary()}] touch=[${touchDelivery.summary()}]"
     }
+
+    private fun elapsedMs(): Long = startedAtMs?.let { (monotonicMs() - it).coerceAtLeast(0) } ?: 0L
 
     fun start(): Boolean {
         if (!running.compareAndSet(false, true)) return true
@@ -298,6 +301,7 @@ class CarLifeSession(
         attachWatchThread = null
         stateMachine.close()
         ConnectionDiagnostics.runtimeLog("CARLIFE-DIAG event=STOP ${diagnosticSummary()}")
+        log("CARLIFE-VOICE: 本轮汇总 run=$sourceRun ${voiceObserver.summary()}")
         log("CARLIFE: 七路连接已关闭")
     }
 
@@ -610,6 +614,7 @@ class CarLifeSession(
         result: CarLifeCommandRouter.Result,
     ) {
         result.log?.let { message -> log(message) }
+        result.voicePayload?.let { payload -> log(voiceObserver.onCommand(frame.kind, payload, elapsedMs())) }
         result.actions.forEach(::sendAction)
         if (result.returnToCar) onReturnToCar()
         if (frame.kind == CarLifeProtocol.MD_PROTOCOL_MATCH && !result.failed) startHeartbeat()
@@ -703,6 +708,9 @@ class CarLifeSession(
     internal fun handleAudio(frame: CarLifeFrame) {
         val channel = CarLifeChannel.fromPort(frame.channel) ?: return
         val parser = audioParsers[channel] ?: return
+        if (channel == CarLifeChannel.VOICE) {
+            voiceObserver.onVoiceFrame(frame.kind, frame.payload.size, elapsedMs())?.let { log(it) }
+        }
         if (seenAudioKinds.add(channel to frame.kind)) {
             log("CARLIFE: ${channel.name} 首次收到 kind=0x${frame.kind.toString(16)} ${frame.payload.size}B")
         }
@@ -747,6 +755,9 @@ class CarLifeSession(
                 val action = if (event.kind == CarLifeProtocol.MEDIA_PAUSE) "暂停" else "停止"
                 log("CARLIFE: ${channel.name} 音频$action 0x${frame.kind.toString(16)}")
             }
+        }
+        if (channel == CarLifeChannel.MEDIA && event is CarLifeAudioEvent.Init) {
+            voiceObserver.onMediaInit(elapsedMs())?.let { log(it) }
         }
         // 原生 MEDIA INIT/首包可能早于 AirPlay 音频 SETUP 完成，不能依赖尚未启动的混音队列。
         if (channel == CarLifeChannel.MEDIA) {

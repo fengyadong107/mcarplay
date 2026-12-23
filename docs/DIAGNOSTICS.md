@@ -226,6 +226,31 @@ still-redacted recent runtime history.
   observations, not a diagnosis. Private consent preferences and actual other-app
   activity/process execution cannot be verified by these fields. `entry=REQUESTED`
   means the local `startActivity()` returned, not that CarWith received it.
+- Read-only communication snapshot fields (`comm.*`) record the fixed `AudioManager`
+  mode token, communication-device category (`TYPE_*`, no address or name), whether a
+  target receiver is selected, whether the communication device address matches that
+  target (`true`/`false`/`unknown`), `BLUETOOTH_CONNECT` grant state, the adapter-level
+  HFP profile state token, and whether the communication route is Bluetooth SCO. Missing
+  privileges or unavailable services stay `unknown`; no name, address, number, call or
+  audio content is recorded. They are observations at the sample time, not proof of a
+  call route or voice source.
+- Voice-uplink observation lines for the CarLife microphone design (`CARLIFE-VOICE:`)
+  are read-only and independent of any experiment switch. Voice-related command kinds
+  (`0x10022/0x10023/0x10024/0x10026/0x10071/0x18072`) bypass the unknown-command sampling
+  and are logged every time with kind, payload length, protobuf field shape, per-kind
+  count and relative milliseconds; `0x10026` also prints repeated module subitems as
+  `moduleId(moduleName)=status×count`. `0x58001` and zero-length `0x50006` on 9242 are
+  counted (rate-limited log lines for repeated frames). A per-session summary
+  (`本轮汇总 run=…`) is logged at session end and embedded in `CARLIFE_SESSION_*`
+  summaries with counts for those kinds, `wakeupWithoutRecognition`,
+  `prepareBeforeRecognition`, and the last `0x10024` to `0x10071`, `0x10022` and media
+  re-initialization intervals. The summary records zero counts too and does not include
+  audio samples, transcripts or CarWith's private microphone-source setting.
+  `EVENT: changeModes params=…` and `EVENT: requestUI params=…` print plist structure
+  (numbers preserved, strings/data reduced to lengths) so `appStates`, `entity`,
+  `speechMode` and resource constraints can be reviewed without payload content.
+  Control/event channel EOF callbacks are recorded as `EVENT: … EOF（连接代次 N，批次 1
+  仅记录）`; they do not change routing or microphone state in this batch.
 - `POWER` notes record screen-off, screen-on, unlock and Doze transitions while
   streaming: interactive, keyguard locked/secure, Doze and battery-optimization
   exemption flags only. `STREAM_END_SCREEN_OFF afterScreenOffMs=…` marks a stream
