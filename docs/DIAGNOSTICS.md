@@ -249,8 +249,18 @@ still-redacted recent runtime history.
   `EVENT: changeModes params=…` and `EVENT: requestUI params=…` print plist structure
   (numbers preserved, strings/data reduced to lengths) so `appStates`, `entity`,
   `speechMode` and resource constraints can be reviewed without payload content.
-  Control/event channel EOF callbacks are recorded as `EVENT: … EOF（连接代次 N，批次 1
-  仅记录）`; they do not change routing or microphone state in this batch.
+  Control/event channel EOF callbacks are recorded as `EVENT: … EOF（连接代次 N）——停止麦克风实验`;
+  in standardDebug they revoke an active microphone experiment and clear its authorization.
+- Experimental microphone-uplink lines (`CAR-MIC:`) exist only for the single-use
+  standardDebug experiment gate (A1/B0/B1). `MIC_REQUEST` records mode, entry, consumption
+  and rejection reason; `MIC_SETUP` records stream type, format, transport class, elapsed
+  milliseconds and echo booleans (never stream connection IDs, ports or addresses);
+  `MIC_RX` records authentication, decoding, loss, source/framing rejection, sample and
+  packet counts, first-packet/first-PCM milliseconds and coarse peak/RMS level;
+  `MIC_VR_WRITE` records frame/queue/drop/tail counters and write result class; `MIC_END`
+  records stop reason, whether release was expected, release result, whether the full
+  post-TEARDOWN observation window completed, drained backlog count and the post-TEARDOWN
+  observation packet count. No raw audio, packets, transcripts, keys or identifiers are logged.
 - `POWER` notes record screen-off, screen-on, unlock and Doze transitions while
   streaming: interactive, keyguard locked/secure, Doze and battery-optimization
   exemption flags only. `STREAM_END_SCREEN_OFF afterScreenOffMs=…` marks a stream

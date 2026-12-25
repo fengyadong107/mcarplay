@@ -35,6 +35,10 @@ import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.carlife.CarWithEntryRecovery
 import com.mcarplay.app.carlife.CarWithSessionFlag
 import com.mcarplay.app.carlife.mapCarLifeTouch
+import com.mcarplay.app.carmic.CarMicExperiment
+import com.mcarplay.app.carmic.CarMicExperimentController
+import com.mcarplay.app.carmic.MicInputRoute
+import com.mcarplay.app.carmic.MicType100Mutex
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.PassatReturnPolicy
 import com.mcarplay.app.compat.PassatReturnStrategy
@@ -571,6 +575,61 @@ object SessionController {
     @Volatile
     var currentAudioHost: String? = null
 
+    /** 本会话尝试过麦克风输入流后，播放档位/检测草案的终态学习一律跳过。 */
+    @Volatile
+    private var audioInputDisturbed = false
+
+    private val carMicType100Mutex = MicType100Mutex()
+
+    @Volatile
+    private var audioType100PlaybackLease: Long? = null
+
+    private fun releaseAudioType100PlaybackLease() {
+        val held =
+            synchronized(this) {
+                val lease = audioType100PlaybackLease
+                audioType100PlaybackLease = null
+                lease
+            }
+        if (held != null) carMicType100Mutex.releasePlayback(held)
+    }
+
+    private fun releaseAudioType100PlaybackLease(lease: Long) {
+        synchronized(this) {
+            if (audioType100PlaybackLease == lease) audioType100PlaybackLease = null
+        }
+        carMicType100Mutex.releasePlayback(lease)
+    }
+
+    private val carMicController: CarMicExperimentController by lazy {
+        CarMicExperimentController(
+            log = { line -> appendLog(line) },
+            client = { currentClient },
+            sharedSecret = { currentSharedSecret },
+            network = { wifiConnector?.currentNetwork },
+            carLife = { currentCarLifeSession },
+            loadWav = {
+                appContext?.let { ctx ->
+                    runCatching { ctx.assets.open("carmic/a1_phrase.wav").use { it.readBytes() } }.getOrNull()
+                }
+            },
+            onInputSetupAttempt = { audioInputDisturbed = true },
+            type100Mutex = carMicType100Mutex,
+            isPlayback100Running = { audioSender?.isRunning == true && activeAudioProfile?.streamType == 100L },
+            callBusy = { callAudioBusy() },
+        )
+    }
+
+    internal fun isCarMicExperimentSupported(): Boolean = carMicController.isSupported()
+
+    internal fun armCarMicExperiment(mode: CarMicExperiment): Boolean = carMicController.arm(mode)
+
+    internal fun startCarMicB0(route: MicInputRoute): Boolean = carMicController.startImmediate(route)
+
+    internal fun stopCarMicExperiment() = carMicController.stopAll("user-stop")
+
+    internal fun carMicExperimentStatus(): String = carMicController.statusText()
+
     /** 本次会话是否在车机侧播放声音（由「启动连接」弹窗选择）。 */
     @Volatile
     var audioEnabledForSession: Boolean = false
@@ -1098,6 +1157,7 @@ object SessionController {
         context: Context,
         requestedVideoSize: Pair<Int, Int>? = null,
     ): CarLifeSession {
+        carMicController.resetForNewSession()
         resetCarWithIfNeeded(context)
         CarWithSessionFlag.markOpen(context)
         lateinit var session: CarLifeSession
@@ -1136,6 +1196,7 @@ object SessionController {
                     if (!sender.submitExternalFrame(frame.toExternalVideoFrame())) output.gate.reset()
                 },
                 onEnded = { reason ->
+                    if (currentCarLifeSession === session) carMicController.stopAll("carlife-ended")
                     // 旧源的迟到回调不能停掉新一轮的发送端
                     val output = carLifeOutput.takeIf { currentCarLifeSession === session }
                     if (output != null) {
@@ -1184,6 +1245,14 @@ object SessionController {
                     val note = client.modes.onUserReturnedToCar()
                     if (currentClient === client) videoSender?.onScreenOwnershipChanged()
                     enqueueModesAssert(client, "CarWith 返回车机（→ $note）", requestKeyFrame = false)
+                },
+                onVoiceCommand = voiceCommand@{ kind, modules ->
+                    if (currentCarLifeSession !== session) return@voiceCommand
+                    carMicController.onVoiceCommand(kind, modules)
+                },
+                onVoiceChannelClosed = voiceClosed@{
+                    if (currentCarLifeSession !== session) return@voiceClosed
+                    carMicController.stopAll("voice-channel-closed")
                 },
             )
         return session
@@ -1576,6 +1645,7 @@ object SessionController {
         } finally {
             client.close()
         }
+        carMicController.onAirPlayConnectionRetired()
     }
 
     /** 会话结束/新周期开始前彻底退役上一代会话（旧管线泄漏会累积编码器/虚拟显示器，最终 dequeueBuffer -19）。 */
@@ -1583,6 +1653,7 @@ object SessionController {
         closeClient: Boolean = true,
         preserveScreenSocket: Boolean = false,
     ) {
+        carMicController.stopAll("retire")
         currentClient?.beginOrderlyStop()
         screenStreamRecovery = null
         stopAutoPlayWatch()
@@ -1604,6 +1675,8 @@ object SessionController {
         activeAudioProfile = null
         activeAudioReceiverKey = ""
         activeAudioStartedAt = 0L
+        releaseAudioType100PlaybackLease()
+        audioInputDisturbed = false
         nativeAudioBridge?.stop()
         nativeAudioBridge = null
         currentSharedSecret = null
@@ -1612,6 +1685,7 @@ object SessionController {
         currentClient?.cancelled = true
         if (closeClient) currentClient?.close()
         currentClient = null
+        carMicController.onAirPlayConnectionRetired()
         // 注意：这里绝不能 detach BT 控制会话。本方法在每轮配对起步时也会执行，
         // 而 DiPlay 在 WiFi 隧道就绪前看到 RFCOMM 断开即判 bring-up failed、
         // closeWirelessStack 拆掉整轮无线栈（Bonjour/热点/AirPlay 服务），把已建立
@@ -2710,6 +2784,9 @@ object SessionController {
         }
         var startingSender: AudioSender? = null
         var startingBridge: CarLifeAudioBridge? = null
+        var playbackLease: Long? = null
+        var keepPlaybackLease = false
+        var type100Unknown = false
         return try {
             // 车机身份 → 只用于「本车机哪些音频档位踩过雷」的持久化记忆。
             val detecting = ReceiverDetectionRuntime.collecting(client.currentEndpoint.observation)
@@ -2746,6 +2823,42 @@ object SessionController {
                     "（本车机记忆：${AudioProfileMemory.describe(entry)}；" +
                     "封装=${tuning.detail}）",
             )
+            var orderedCandidates = ordered
+            if (ordered.any { it.streamType == 100L }) {
+                val candidateLease = carMicType100Mutex.tryAcquirePlayback()
+                if (candidateLease != null) {
+                    val bound =
+                        synchronized(this) {
+                            if (client === currentClient &&
+                                client.isConnectionCurrent(connectionGeneration) &&
+                                audioType100PlaybackLease == null
+                            ) {
+                                audioType100PlaybackLease = candidateLease
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    if (bound) {
+                        playbackLease = candidateLease
+                    } else {
+                        carMicType100Mutex.releasePlayback(candidateLease)
+                        orderedCandidates = ordered.filterNot { it.streamType == 100L }
+                        appendLog("AUDIO: 100 播放租约绑定连接失败——跳过 type=100 候选")
+                        if (orderedCandidates.isEmpty()) {
+                            appendLog("AUDIO: 无可用音频档位（100 租约绑定失败）——仅推视频")
+                            return false
+                        }
+                    }
+                } else {
+                    orderedCandidates = ordered.filterNot { it.streamType == 100L }
+                    appendLog("AUDIO: 麦克风 100 输入占用中或 100 许可未释放——跳过 type=100 候选")
+                    if (orderedCandidates.isEmpty()) {
+                        appendLog("AUDIO: 无可用音频档位（100 被麦克风占用）——仅推视频")
+                        return false
+                    }
+                }
+            }
             // 真 iPhone 在 Main audio setting up 之前先报 mainAudio controller；车机持有
             // 或借用主音频时直接 SETUP 会被 VW4131 以 400 拒绝，不能误判成三档格式都不兼容。
             val audioClaim = client.claimMainAudioForStreaming(connectionGeneration)
@@ -2764,14 +2877,23 @@ object SessionController {
             // 两条完全不同的通路，前者不被接受时应当立刻退到后者，而不是让用户白连一次。
             var chosen: AudioProfile? = null
             var streamInfo: AirPlayClient.AudioStreamInfo? = null
-            for (candidate in ordered) {
+            for (candidate in orderedCandidates) {
                 if (!client.isConnectionCurrent(connectionGeneration) || !sourceCurrent()) return false
                 if (!client.modes.phoneOwnsAudio) {
                     appendLog("AUDIO: 主音频资源在协商期间转为车机占用——停止候选轮换，不记为格式失败")
                     return false
                 }
-                val result = client.runAudioStream(sharedSecret, candidate, tuning, expectedEpoch = connectionGeneration)
+                if (type100Unknown && candidate.streamType == 100L) continue
+                val attempt = client.runAudioStreamAttempt(sharedSecret, candidate, tuning, expectedEpoch = connectionGeneration)
+                if (candidate.streamType == 100L && (attempt.info != null || attempt.uncertain)) {
+                    keepPlaybackLease = true
+                    if (attempt.uncertain && attempt.info == null) {
+                        type100Unknown = true
+                        appendLog("AUDIO: type=100 媒体协商结果不确定——本连接保留 100 互斥，禁止再开 100")
+                    }
+                }
                 if (!sourceCurrent()) return false
+                val result = attempt.info
                 if (result != null) {
                     chosen = candidate
                     streamInfo = result
@@ -2784,12 +2906,12 @@ object SessionController {
                 // SETUP 被拒不等于「车机不兼容」：可能只是资源仲裁/网络抖动，
                 // 不能据此把整台车机的音频判死（置 disabled 只认「拆链」证据）。
                 // 只有 modesChanged 已确认手机持有主音频时，失败才可作为格式证据。
-                if (audioClaim.announced && identity.isNotBlank()) {
+                if (!attempt.uncertain && !audioInputDisturbed && audioClaim.announced && identity.isNotBlank()) {
                     AudioProfileMemory.recordRejected(
                         context.applicationContext,
                         identity,
                         candidate.key,
-                        ordered.map { it.key }.toSet(),
+                        orderedCandidates.map { it.key }.toSet(),
                         markExhausted = false,
                     )
                 }
@@ -2798,7 +2920,7 @@ object SessionController {
             val profile = chosen
             val audio = streamInfo
             if (profile == null || audio == null) {
-                appendLog("AUDIO: 全部候选档位协商失败（共 ${ordered.size} 档）——本次仅推视频")
+                appendLog("AUDIO: 全部候选档位协商失败（共 ${orderedCandidates.size} 档）——本次仅推视频")
                 return false
             }
             val sender =
@@ -2838,7 +2960,11 @@ object SessionController {
                 activeAudioReceiverKey = identity
                 activeAudioStartedAt = android.os.SystemClock.uptimeMillis()
             }
-            ReceiverDetectionRuntime.audioSelected(client.currentEndpoint.observation, profile.key)
+            if (audioInputDisturbed) {
+                appendLog("AUDIO: 本会话尝试过麦克风输入流——跳过音频检测草案学习")
+            } else {
+                ReceiverDetectionRuntime.audioSelected(client.currentEndpoint.observation, profile.key)
+            }
             diagnosticAttempt?.let {
                 ConnectionDiagnostics.timeline.note(it, "AUDIO_SELECTED ${profile.label} sampleRate=${audio.sampleRate}")
             }
@@ -2851,6 +2977,9 @@ object SessionController {
             if (!started || !client.isConnectionCurrent(connectionGeneration) || currentClient !== client || !sourceCurrent()) {
                 bridge?.stop()
                 sender.stop()
+                if (profile.streamType == 100L && playbackLease != null) {
+                    appendLog("AUDIO: type=100 已分配但发送器启动失败——保留 100 互斥至连接退役")
+                }
                 synchronized(this) {
                     if (audioSender === sender) {
                         audioSender = null
@@ -2862,6 +2991,7 @@ object SessionController {
                 false
             } else {
                 if (bridge != null && audioSource != null) startAutoPlay(audioSource, bridge)
+                if (playbackLease != null && profile.streamType == 100L) keepPlaybackLease = true
                 true
             }
         } catch (error: Exception) {
@@ -2877,6 +3007,9 @@ object SessionController {
                 if (startingBridge != null && nativeAudioBridge === startingBridge) nativeAudioBridge = null
             }
             false
+        } finally {
+            val lease = playbackLease
+            if (lease != null && !keepPlaybackLease) releaseAudioType100PlaybackLease(lease)
         }
     }
 
@@ -2917,6 +3050,12 @@ object SessionController {
      */
     private fun attributeAudioTeardown() {
         val profile = activeAudioProfile ?: return
+        if (audioInputDisturbed) {
+            activeAudioProfile = null
+            activeAudioStartedAt = 0L
+            appendLog("AUDIO: 本会话尝试过麦克风输入流——跳过档位归因与兼容性记忆")
+            return
+        }
         val startedAt = activeAudioStartedAt
         val identity = activeAudioReceiverKey
         val sender = audioSender
@@ -4226,12 +4365,14 @@ object SessionController {
                             }
                             created.onControlChannelClosed = { epoch ->
                                 if (currentClient === created && !wasCancelled() && created.connectionGeneration == epoch) {
-                                    appendLog("EVENT: 控制通道 EOF（连接代次 $epoch，批次 1 仅记录）")
+                                    appendLog("EVENT: 控制通道 EOF（连接代次 $epoch）——停止麦克风实验")
+                                    carMicController.stopAll("control-channel-closed")
                                 }
                             }
                             created.onEventChannelClosed = { epoch ->
                                 if (currentClient === created && !wasCancelled() && created.connectionGeneration == epoch) {
-                                    appendLog("EVENT: 事件通道 EOF（连接代次 $epoch，批次 1 仅记录）")
+                                    appendLog("EVENT: 事件通道 EOF（连接代次 $epoch）——停止麦克风实验")
+                                    carMicController.stopAll("event-channel-closed")
                                 }
                             }
                         }
@@ -4757,6 +4898,7 @@ object SessionController {
                                                 },
                                                 onEnded = onVideoEnded@{
                                                     if (videoSender !== sender) return@onVideoEnded
+                                                    carMicController.stopAll("video-ended")
                                                     // 真实 0x4301 和 RECORD 已成功，但 CarWith 首口一直拒绝连接。
                                                     // 这里只记录证据，仍须后续两次 iAP2 快断且同车、同网才允许恢复。
                                                     if (startupBinding != null &&
@@ -4811,6 +4953,7 @@ object SessionController {
                                                     // 音频拆链归因：起过音频却很快被拆 → 记下该档位
                                                     // 不兼容，下次连接自动换档（见 attributeAudioTeardown）。
                                                     attributeAudioTeardown()
+                                                    audioInputDisturbed = false
                                                 },
                                             )
                                         return sender

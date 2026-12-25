@@ -1,0 +1,175 @@
+package com.mcarplay.app.carmic
+
+import com.mcarplay.app.BuildConfig
+import com.mcarplay.app.carlife.CarLifeProtocol
+
+internal enum class CarMicExperiment(
+    val label: String,
+) {
+    A1("A1 调试短句注入"),
+    A1_PREPARED("A1 + 0x18072 准备应答"),
+    A1_DONE("A1 + 0x58009 结束帧"),
+    B0_107("B0 107 输入流（立即）"),
+    B0_100("B0 100 输入流（立即）"),
+    B1_107("B1 107（等 0x10024）"),
+    B1_100("B1 100（等 0x10024）"),
+    ;
+
+    val isInjection: Boolean get() = this == A1 || this == A1_PREPARED || this == A1_DONE
+    val isImmediateInput: Boolean get() = this == B0_107 || this == B0_100
+    val inputRoute: MicInputRoute?
+        get() =
+            when (this) {
+                B0_107, B1_107 -> MicInputRoute.INDEPENDENT_107
+                B0_100, B1_100 -> MicInputRoute.SHARED_100
+                else -> null
+            }
+}
+
+/** 跟踪 0x10026 语音模块（id=4）状态，仅在看到 4=1 后的 4=0 视为语音退出。 */
+internal class MicVoiceModuleTracker {
+    private var active = false
+
+    @Synchronized
+    fun reset() {
+        active = false
+    }
+
+    @Synchronized
+    fun onModuleStatus(modules: List<CarLifeProtocol.ModuleStatus>): Boolean {
+        var exit = false
+        for (module in modules) {
+            if (module.moduleId != VOICE_MODULE_ID) continue
+            when (module.status) {
+                1 -> active = true
+                0 -> {
+                    if (active) {
+                        active = false
+                        exit = true
+                    }
+                }
+            }
+        }
+        return exit
+    }
+
+    companion object {
+        private const val VOICE_MODULE_ID = 4
+    }
+}
+
+/** type=100 输入/输出互斥：租约以唯一令牌一一对应，释放必须携带原令牌。 */
+internal class MicType100Mutex {
+    private val lock = Any()
+    private var nextLease = 0L
+    private var playbackLease: Long? = null
+    private var inputLease: Long? = null
+
+    fun tryAcquirePlayback(): Long? =
+        synchronized(lock) {
+            if (inputLease != null || playbackLease != null) return null
+            val lease = ++nextLease
+            playbackLease = lease
+            lease
+        }
+
+    fun releasePlayback(lease: Long): Boolean =
+        synchronized(lock) {
+            if (playbackLease != lease) return false
+            playbackLease = null
+            true
+        }
+
+    fun isPlaybackBusy(playbackRunning: () -> Boolean): Boolean = synchronized(lock) { playbackLease != null || playbackRunning() }
+
+    fun tryAcquireInput(playbackRunning: () -> Boolean): Long? =
+        synchronized(lock) {
+            if (playbackLease != null || inputLease != null || playbackRunning()) return null
+            val lease = ++nextLease
+            inputLease = lease
+            lease
+        }
+
+    fun releaseInput(lease: Long): Boolean =
+        synchronized(lock) {
+            if (inputLease != lease) return false
+            inputLease = null
+            true
+        }
+
+    fun isInputBusy(): Boolean = synchronized(lock) { inputLease != null }
+}
+
+/** 批次 2a/2b 的实验授权：仅 standardDebug、单次、30 秒未用即过期；每次授权带唯一 ticket。 */
+internal class CarMicExperimentGate(
+    private val buildSupported: () -> Boolean = { BuildConfig.FLAVOR == "standard" && BuildConfig.DEBUG },
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    data class Ticket(
+        val mode: CarMicExperiment,
+        val id: Long,
+    )
+
+    private var armed: CarMicExperiment? = null
+    private var armedAtMs = 0L
+    private var ticketId = 0L
+
+    @Synchronized
+    fun isSupported(): Boolean = buildSupported()
+
+    @Synchronized
+    fun arm(mode: CarMicExperiment): Boolean {
+        if (!buildSupported()) return false
+        armed = mode
+        armedAtMs = clock()
+        ticketId++
+        return true
+    }
+
+    @Synchronized
+    fun ticket(): Ticket? = currentTicketLocked()
+
+    @Synchronized
+    fun armedMode(): CarMicExperiment? = currentTicketLocked()?.mode
+
+    @Synchronized
+    fun consume(mode: CarMicExperiment): Boolean {
+        val current = currentTicketLocked() ?: return false
+        if (current.mode != mode) return false
+        armed = null
+        return true
+    }
+
+    @Synchronized
+    fun consume(ticket: Ticket): Boolean {
+        val current = currentTicketLocked() ?: return false
+        if (current.id != ticket.id || current.mode != ticket.mode) return false
+        armed = null
+        return true
+    }
+
+    @Synchronized
+    fun armAndConsume(mode: CarMicExperiment): Boolean {
+        if (!buildSupported() || !mode.isImmediateInput) return false
+        armed = null
+        return true
+    }
+
+    @Synchronized
+    fun clear() {
+        armed = null
+    }
+
+    private fun currentTicketLocked(): Ticket? {
+        val mode = armed ?: return null
+        if (!buildSupported() || clock() - armedAtMs >= TTL_MS) {
+            armed = null
+            return null
+        }
+        return Ticket(mode, ticketId)
+    }
+
+    companion object {
+        const val TTL_MS = 30_000L
+    }
+}

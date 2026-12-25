@@ -62,6 +62,12 @@ class ControlCipher(
         return output.reduce { acc, bytes -> acc + bytes }
     }
 
+    internal fun writeCounterSnapshot(): Long = writeCounter
+
+    internal fun restoreWriteCounter(snapshot: Long) {
+        writeCounter = snapshot
+    }
+
     private fun readU16Le(
         source: ByteArray,
         offset: Int,

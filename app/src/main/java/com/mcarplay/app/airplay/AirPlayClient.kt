@@ -7,6 +7,10 @@ import com.mcarplay.app.audio.AudioCodec
 import com.mcarplay.app.audio.AudioProfile
 import com.mcarplay.app.audio.AudioSender
 import com.mcarplay.app.audio.AudioTuning
+import com.mcarplay.app.carmic.MicInputProfile
+import com.mcarplay.app.carmic.MicInputProfileSelector
+import com.mcarplay.app.carmic.MicInputRoute
+import com.mcarplay.app.carmic.MicInputSetupOutcome
 import com.mcarplay.app.compat.InfoRequest
 import com.mcarplay.app.compat.ReceiverCapabilities
 import com.mcarplay.app.compat.ReceiverCompatibility
@@ -404,7 +408,11 @@ class AirPlayClient(
         }
 
         fun current() =
-            !cancelled && !sessionStopping && connectionEpoch == epoch && endpoint === target && !Thread.currentThread().isInterrupted &&
+            !cancelled &&
+                !sessionStopping &&
+                connectionEpoch == epoch &&
+                endpoint === target &&
+                !Thread.currentThread().isInterrupted &&
                 isCurrent()
 
         fun failed(reason: String): Nothing? {
@@ -814,7 +822,7 @@ class AirPlayClient(
             activeAddress = null
             // 新连接总是从明文开始；旧 cipher 不得带到新连接。
             cipher = null
-            synchronized(rtspWriteLock) {
+            withRtspWriteLock {
                 readerSocket = null
                 readerThread = null
                 readerGeneration++
@@ -2195,6 +2203,12 @@ class AirPlayClient(
         val sampleRate: Int = 48_000,
     )
 
+    /** 音频协商结果；uncertain=true 表示 SETUP 可能已发送或 200 应答不完整，远端分配状态未知。 */
+    internal data class AudioSetupResult(
+        val info: AudioStreamInfo?,
+        val uncertain: Boolean,
+    )
+
     /** plist 端口是 u16 但以 2 字节有符号整数编码（>32767 读出为负），按位掩出真实值。 */
     private fun portOf(value: Any?): Int = ((value as? Long) ?: 0L).toInt() and 0xFFFF
 
@@ -2394,7 +2408,14 @@ class AirPlayClient(
         profile: AudioProfile,
         tuning: AudioTuning = AudioTuning.RAW_SPF,
         expectedEpoch: Long = connectionEpoch,
-    ): AudioStreamInfo? {
+    ): AudioStreamInfo? = runAudioStreamAttempt(sharedSecret, profile, tuning, expectedEpoch).info
+
+    internal fun runAudioStreamAttempt(
+        sharedSecret: ByteArray,
+        profile: AudioProfile,
+        tuning: AudioTuning = AudioTuning.RAW_SPF,
+        expectedEpoch: Long = connectionEpoch,
+    ): AudioSetupResult {
         // 档位由调用方按「车机 /info 声明的候选 + 本车机历史记忆」选定后传进来：
         // 同一台车机上不同 audioType 档位的可用性完全不同（见 AudioProfile 注释），
         // 单档失败就换下一档，而不是每次连接都盲试同一档。
@@ -2453,14 +2474,17 @@ class AirPlayClient(
                     contentType = "application/x-apple-binary-plist",
                     expectedEpoch = expectedEpoch,
                 )
+            } catch (_: RtspNotSentException) {
+                log("AIRPLAY: 音频流协商失败（未发送）")
+                return AudioSetupResult(null, uncertain = false)
             } catch (error: IOException) {
                 log("AIRPLAY: 音频流协商失败 - ${error.message}")
-                return null
+                return AudioSetupResult(null, uncertain = true)
             }
         log("AIRPLAY: 音频 SETUP 往返 ${SystemClock.uptimeMillis() - startedAt}ms [$statusLine]")
         if (!statusLine.contains("200")) {
             log("AIRPLAY: 音频流协商应答 [$statusLine]")
-            return null
+            return AudioSetupResult(null, uncertain = false)
         }
         val root =
             try {
@@ -2469,24 +2493,24 @@ class AirPlayClient(
                 null
             } ?: run {
                 log("AIRPLAY: 音频流协商应答解析失败")
-                return null
+                return AudioSetupResult(null, uncertain = true)
             }
         val streams =
             root["streams"] as? List<*> ?: run {
                 log("AIRPLAY: 音频流协商应答缺少 streams")
-                return null
+                return AudioSetupResult(null, uncertain = true)
             }
         val audio =
             streams.firstOrNull { entry ->
                 ((entry as? Map<*, *>)?.get("type") as? Long) == profile.streamType
             } as? Map<*, *> ?: run {
                 log("AIRPLAY: 音频流被拒绝（streams=$streams）")
-                return null
+                return AudioSetupResult(null, uncertain = true)
             }
         val dataPort = portOf(audio["dataPort"])
         if (dataPort == 0) {
             log("AIRPLAY: 音频流未返回 dataPort（$audio）")
-            return null
+            return AudioSetupResult(null, uncertain = true)
         }
         val streamKey =
             AirPlayCrypto.hkdfSha512(
@@ -2505,14 +2529,159 @@ class AirPlayClient(
         // 接收端的 AirPlay 音量处于静音位（-144dB）——真 iPhone 会主动 SET_PARAMETER
         // volume。这里先查一次（顺带把值记进日志），查到静音位就抬到 -25dB。
         probeAndFixVolume(host)
-        return AudioStreamInfo(
-            streamConnectionId = connectionId,
-            dataPort = dataPort,
-            controlPort = portOf(audio["controlPort"]),
-            streamKey = streamKey,
-            sampleRate = negotiation.sampleRate,
+        return AudioSetupResult(
+            AudioStreamInfo(
+                streamConnectionId = connectionId,
+                dataPort = dataPort,
+                controlPort = portOf(audio["controlPort"]),
+                streamKey = streamKey,
+                sampleRate = negotiation.sampleRate,
+            ),
+            uncertain = false,
         )
     }
+
+    internal fun micInputProfile(
+        route: MicInputRoute,
+        opusAvailable: Boolean,
+    ): MicInputProfile? = MicInputProfileSelector.select(negotiatedInfo, route, opusAvailable)
+
+    internal fun currentPeerAddress(): InetAddress? =
+        activeAddress ?: receiverHost()?.let { host -> runCatching { InetAddress.getByName(host) }.getOrNull() }
+
+    internal fun setupMicInput(
+        profile: MicInputProfile,
+        connectionId: Long,
+        dataPort: Int,
+        expectedEpoch: Long,
+        authorize: () -> Boolean,
+    ): MicInputSetupOutcome {
+        val startedAt = SystemClock.uptimeMillis()
+
+        fun elapsed(): Long = SystemClock.uptimeMillis() - startedAt
+
+        fun outcome(
+            transport: String,
+            assessment: com.mcarplay.app.carmic.MicSetupAssessment?,
+            uncertain: Boolean,
+        ): MicInputSetupOutcome {
+            val value = MicInputSetupOutcome(transport, assessment, elapsed(), uncertain)
+            log(
+                "AIRPLAY: 麦克风输入 SETUP type=${profile.streamType} format=0x${profile.formatBit.toString(16)} " +
+                    "transport=$transport elapsedMs=${value.elapsedMs} " +
+                    (assessment?.summary() ?: "accepted=false reason=no-assessment"),
+            )
+            return value
+        }
+        if (!isConnectionCurrent(expectedEpoch) || sessionStopping) {
+            return outcome("stale", MicInputProfileSelector.rejected("stale"), uncertain = false)
+        }
+        val host = endpoint.ipAddresses.firstOrNull() ?: activeHost ?: "receiver"
+        val body = MicInputProfileSelector.setupBody(profile, connectionId, dataPort)
+        val (statusLine, responseBody) =
+            try {
+                request(
+                    "SETUP",
+                    "rtsp://$host:${endpoint.airPlayPort}/",
+                    body,
+                    timeoutMillis = 3_000,
+                    contentType = "application/x-apple-binary-plist",
+                    expectedEpoch = expectedEpoch,
+                    authorize = authorize,
+                )
+            } catch (_: InputNotAuthorizedException) {
+                return outcome("denied", MicInputProfileSelector.rejected("not-authorized"), uncertain = false)
+            } catch (_: RtspNotSentException) {
+                return outcome("not-sent", MicInputProfileSelector.rejected("not-sent"), uncertain = false)
+            } catch (error: IOException) {
+                val message = error.message.orEmpty()
+                val notSent =
+                    message.contains("未连接") ||
+                        message.contains("已更替") ||
+                        message.contains("正在结束") ||
+                        message.contains("主线程禁止") ||
+                        message.contains("尚未验证")
+                val transport = if (error is java.net.SocketTimeoutException) "timeout" else "io"
+                return outcome(transport, null, uncertain = !notSent)
+            }
+        val code = responseCode(statusLine)
+        val root =
+            if (responseBody.isEmpty()) {
+                null
+            } else {
+                try {
+                    BinaryPlist.parse(responseBody) as? Map<*, *>
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            }
+        val assessed =
+            MicInputProfileSelector.assessSetupHttp(
+                profile,
+                connectionId,
+                code,
+                root,
+                bodyEmpty = responseBody.isEmpty(),
+            )
+        val transport = if (code == 200) (if (root == null) "200-invalid" else "200") else "http-${code ?: "unknown"}"
+        return outcome(transport, assessed.assessment, uncertain = assessed.uncertain)
+    }
+
+    internal fun teardownMicInput(
+        streamType: Long,
+        expectedEpoch: Long,
+    ): Boolean {
+        val startedAt = SystemClock.uptimeMillis()
+        val body = MicInputProfileSelector.teardownBody(streamType)
+        return try {
+            val (statusLine, responseBody) =
+                request(
+                    "TEARDOWN",
+                    "/",
+                    body,
+                    timeoutMillis = 1_500,
+                    contentType = "application/x-apple-binary-plist",
+                    expectedEpoch = expectedEpoch,
+                    allowDuringStop = true,
+                )
+            val root =
+                if (responseBody.isEmpty()) {
+                    null
+                } else {
+                    try {
+                        BinaryPlist.parse(responseBody) as? Map<*, *>
+                    } catch (_: IllegalArgumentException) {
+                        null
+                    }
+                }
+            val ok =
+                MicInputProfileSelector.validateTeardownResponse(
+                    streamType,
+                    statusLine,
+                    root,
+                    bodyEmpty = responseBody.isEmpty(),
+                )
+            log(
+                "AIRPLAY: 麦克风输入 TEARDOWN type=$streamType status=${responseCode(statusLine) ?: 0} " +
+                    "ok=$ok elapsedMs=${SystemClock.uptimeMillis() - startedAt}",
+            )
+            ok
+        } catch (error: IOException) {
+            log(
+                "AIRPLAY: 麦克风输入 TEARDOWN type=$streamType 失败 reason=${error.javaClass.simpleName} " +
+                    "elapsedMs=${SystemClock.uptimeMillis() - startedAt}",
+            )
+            false
+        }
+    }
+
+    private class InputNotAuthorizedException : IOException("输入请求未授权")
+
+    /** 请求在写出前被拒绝/超时：可确定车机没有收到该请求。 */
+    private class RtspNotSentException(
+        message: String,
+        cause: Throwable? = null,
+    ) : IOException(message, cause)
 
     /**
      * 查询并纠正接收端音量（AirPlay 的 `GET_PARAMETER`/`SET_PARAMETER` + `volume`）。
@@ -3380,8 +3549,9 @@ class AirPlayClient(
         extraHeaders: List<Pair<String, String>> = emptyList(),
         expectedEpoch: Long? = null,
         allowDuringStop: Boolean = false,
+        authorize: (() -> Boolean)? = null,
     ): Pair<String, ByteArray> {
-        val client = socket ?: throw IOException("未连接")
+        val client = socket ?: throw RtspNotSentException("未连接（$method $path）")
         // 主线程上 socket 写会抛 NetworkOnMainThreadException，而那时报文已加密、计数已前移：
         // 下一条请求车机解不开，整轮会话被 reset（帕萨特 2026-11-01 23:02:31，点「开启声音」后 0.6 s 断开）。
         // 必须在加密前拒绝。
@@ -3389,54 +3559,149 @@ class AirPlayClient(
                 .getMainLooper()
                 ?.isCurrentThread == true
         ) {
-            throw IOException("主线程禁止发 RTSP 请求（$method $path）")
+            throw RtspNotSentException("主线程禁止发 RTSP 请求（$method $path）")
         }
         val startedAt = SystemClock.uptimeMillis()
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis.toLong())
+
+        fun remainingNanos(): Long = deadlineNanos - System.nanoTime()
+
         val queue = java.util.concurrent.LinkedBlockingQueue<Pair<String, ByteArray>>(1)
-        val cseq: Int
-        synchronized(rtspWriteLock) {
+        val acquired =
+            try {
+                val waitNanos = remainingNanos()
+                waitNanos > 0L && rtspWriteLock.tryAcquire(waitNanos, TimeUnit.NANOSECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw RtspNotSentException("RTSP 等待写锁被中断（未发送，$method $path）")
+            }
+        if (!acquired) {
+            throw RtspNotSentException("RTSP 写锁超时（${timeoutMillis}ms，未发送，$method $path）")
+        }
+
+        var handedOff = false
+        var registered = false
+        var cseq = 0
+        var encryption: ControlCipher? = null
+        var cipherSnapshot: Long? = null
+        try {
             // 在写锁内复核，防止旧轮心跳/RECORD 在重连后把报文发到新连接。
             if (client !== socket || (expectedEpoch != null && expectedEpoch != connectionEpoch)) {
-                throw IOException("控制连接已更替（$method $path）")
+                throw RtspNotSentException("控制连接已更替（$method $path）")
             }
-            if (sessionStopping && !allowDuringStop) throw IOException("会话正在结束（$method $path）")
-            if (verifyOnly && controlChannelClosed) throw IOException("恢复控制通道已关闭")
-            if (verifyOnly && path == "/info" && (cancelled || Thread.currentThread().isInterrupted)) throw IOException("恢复已取消")
-            startReader(client)
+            if (sessionStopping && !allowDuringStop) {
+                throw RtspNotSentException("会话正在结束（$method $path）")
+            }
+            if (authorize != null && !authorize()) throw InputNotAuthorizedException()
+            if (verifyOnly && controlChannelClosed) {
+                throw RtspNotSentException("恢复控制通道已关闭（$method $path）")
+            }
+            if (verifyOnly && path == "/info" && (cancelled || Thread.currentThread().isInterrupted)) {
+                throw RtspNotSentException("恢复已取消（$method $path）")
+            }
+            if (remainingNanos() <= 0L) {
+                throw RtspNotSentException("RTSP 总超时（${timeoutMillis}ms，写锁等待，未发送，$method $path）")
+            }
+            val previous = startReaderLocked(client)
+            if (previous != null && previous !== client) runCatching { previous.close() }
+            val output =
+                try {
+                    client.getOutputStream()
+                } catch (error: IOException) {
+                    throw RtspNotSentException("获取控制输出流失败（未发送，$method $path）", error)
+                }
             cseq = ++cSeq
             // 先登记再写：响应可能在 write 返回前就到达
             pendingResponses[cseq] = queue
-            try {
-                val head =
-                    "$method $path RTSP/1.0\r\n" +
-                        "CSeq: $cseq\r\n" +
-                        "User-Agent: AirPlay/$SENDER_SOURCE_VERSION\r\n" +
-                        "Content-Type: $contentType\r\n" +
-                        appleClientHeaders() +
-                        extraHeaders.joinToString("") { "${it.first}: ${it.second}\r\n" } +
-                        "Content-Length: ${body.size}\r\n" +
-                        "\r\n"
-                val plaintext = head.toByteArray(Charsets.US_ASCII) + body
-                val encryption = cipher
-                if (verifyOnly && encryption == null && path != "/pair-verify") throw IOException("恢复控制通道尚未验证")
-                val wire =
-                    if (encryption != null) {
-                        synchronized(encryption) { encryption.encrypt(plaintext) }
-                    } else {
-                        plaintext
-                    }
-                val output = client.getOutputStream()
-                output.write(wire)
-                output.flush()
-            } catch (error: Throwable) {
-                pendingResponses.remove(cseq)
-                throw error
+            registered = true
+            val head =
+                "$method $path RTSP/1.0\r\n" +
+                    "CSeq: $cseq\r\n" +
+                    "User-Agent: AirPlay/$SENDER_SOURCE_VERSION\r\n" +
+                    "Content-Type: $contentType\r\n" +
+                    appleClientHeaders() +
+                    extraHeaders.joinToString("") { "${it.first}: ${it.second}\r\n" } +
+                    "Content-Length: ${body.size}\r\n" +
+                    "\r\n"
+            val plaintext = head.toByteArray(Charsets.US_ASCII) + body
+            val activeEncryption = cipher
+            encryption = activeEncryption
+            if (verifyOnly && activeEncryption == null && path != "/pair-verify") {
+                throw RtspNotSentException("恢复控制通道尚未验证（$method $path）")
             }
+            val wire =
+                if (activeEncryption != null) {
+                    synchronized(activeEncryption) {
+                        if (remainingNanos() <= 0L) {
+                            throw RtspNotSentException("RTSP 总超时（${timeoutMillis}ms，加密前，未发送，$method $path）")
+                        }
+                        cipherSnapshot = activeEncryption.writeCounterSnapshot()
+                        activeEncryption.encrypt(plaintext)
+                    }
+                } else {
+                    if (remainingNanos() <= 0L) {
+                        throw RtspNotSentException("RTSP 总超时（${timeoutMillis}ms，未发送，$method $path）")
+                    }
+                    plaintext
+                }
+            if (remainingNanos() <= 0L) {
+                throw RtspNotSentException("RTSP 总超时（${timeoutMillis}ms，加密后，未发送，$method $path）")
+            }
+            val writeFuture =
+                try {
+                    rtspWriteExecutor.submit {
+                        try {
+                            output.write(wire)
+                            output.flush()
+                        } finally {
+                            rtspWriteLock.release()
+                        }
+                    }
+                } catch (error: java.util.concurrent.RejectedExecutionException) {
+                    throw RtspNotSentException("RTSP 写入任务无法启动（未发送，$method $path）", error)
+                }
+            handedOff = true
+            val waitNanos = remainingNanos()
+            if (waitNanos <= 0L) {
+                throw java.net.SocketTimeoutException("RTSP 写超时（${timeoutMillis}ms，CSeq=$cseq $method $path，可能已发送）")
+            }
+            try {
+                writeFuture.get(waitNanos, TimeUnit.NANOSECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                throw java.net.SocketTimeoutException("RTSP 写超时（${timeoutMillis}ms，CSeq=$cseq $method $path，可能已发送）")
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("RTSP 写被中断（CSeq=$cseq $method $path，可能已发送）")
+            } catch (error: java.util.concurrent.ExecutionException) {
+                val cause = error.cause
+                if (cause is IOException) throw cause
+                throw IOException("RTSP 写入失败（CSeq=$cseq $method $path，可能已发送）", cause)
+            }
+            if (remainingNanos() <= 0L) {
+                throw java.net.SocketTimeoutException("RTSP 总超时（${timeoutMillis}ms，CSeq=$cseq $method $path，可能已发送）")
+            }
+        } catch (error: Throwable) {
+            if (registered) pendingResponses.remove(cseq)
+            if (!handedOff) {
+                val snapshot = cipherSnapshot
+                val activeEncryption = encryption
+                if (activeEncryption != null && snapshot != null) {
+                    synchronized(activeEncryption) { activeEncryption.restoreWriteCounter(snapshot) }
+                }
+                rtspWriteLock.release()
+            }
+            throw error
         }
+        val waitNanos = remainingNanos()
         val response =
             try {
-                queue.poll(timeoutMillis.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
-                    ?: throw java.net.SocketTimeoutException("RTSP 超时（${timeoutMillis}ms，CSeq=$cseq $method $path）")
+                val waited =
+                    if (waitNanos > 0L) {
+                        queue.poll(waitNanos, TimeUnit.NANOSECONDS)
+                    } else {
+                        null
+                    }
+                waited ?: throw java.net.SocketTimeoutException("RTSP 超时（${timeoutMillis}ms，CSeq=$cseq $method $path）")
             } catch (error: InterruptedException) {
                 Thread.currentThread().interrupt()
                 throw IOException("RTSP 被中断（CSeq=$cseq $method $path）")
@@ -3554,14 +3819,15 @@ class AirPlayClient(
     ) {
         val message = RtspMessage(statusLine, body, head)
         val cseq = message.cseq
-        val queue = cseq?.let { pendingResponses[it] }
-        if (queue != null && (statusLine.startsWith("RTSP/") || statusLine.startsWith("HTTP/"))) {
+        val isResponse =
+            !message.isRequest &&
+                (statusLine.startsWith("RTSP/") || statusLine.startsWith("HTTP/"))
+        val queue = if (isResponse) cseq?.let { pendingResponses[it] } else null
+        if (!message.isRequest) cseq?.let { responseHeads[it] = head }
+        if (queue != null) {
             // 1xx 临时应答不能占用同一 CSeq 唯一的队列位置。101 切换协议仍交给调用方。
             val code = responseCode(statusLine)
             if (code in 100..199 && code != 101) return
-        }
-        cseq?.let { responseHeads[it] = head }
-        if (queue != null) {
             queue.offer(message.statusLine to message.body)
             return
         }
@@ -3582,7 +3848,7 @@ class AirPlayClient(
                         (message.cseq?.let { "CSeq: $it\r\n" } ?: "") + "\r\n"
                 val encryption = cipher
                 if (verifyOnly && encryption == null) return@runCatching
-                synchronized(rtspWriteLock) {
+                withRtspWriteLock {
                     val out = socket?.getOutputStream() ?: return@runCatching
                     out.write(
                         if (encryption != null) {
@@ -3614,23 +3880,7 @@ class AirPlayClient(
     }
 
     private fun startReader(client: Socket) {
-        val previous: Socket?
-        synchronized(rtspWriteLock) {
-            if (readerSocket === client && readerThread?.isAlive == true) return
-            // 读线程已在这条连接上以 EOF/异常退出：连接已被对端关掉，不能在死连接上另起读线程并清掉
-            // controlChannelClosed——那样后续请求会写进死连接、白等满超时（帕萨特 2026-11-01 22:08：
-            // SETUP 后通道被关，/info 仍等了 10 s 才失败，推迟了按邀请重连）。
-            if (readerSocket === client && controlChannelClosed) throw IOException("控制通道已被接收端关闭")
-            previous = readerSocket
-            readerSocket = client
-            val generation = ++readerGeneration
-            controlChannelClosed = false
-            readerThread =
-                Thread({ readLoop(client, generation) }, "airplay-rtsp-reader").apply {
-                    isDaemon = true
-                    start()
-                }
-        }
+        val previous = withRtspWriteLock { startReaderLocked(client) }
         // 旧 socket 由本线程持有其输入流：必须关掉（会抛 SocketException 让旧读线程退出），
         // 否则两个读线程可能阻塞在同一连接上抢包——异步派发后这会导致响应错投
         if (previous != null && previous !== client) {
@@ -3638,12 +3888,54 @@ class AirPlayClient(
         }
     }
 
+    private fun startReaderLocked(client: Socket): Socket? {
+        if (readerSocket === client && readerThread?.isAlive == true) return null
+        // 读线程已在这条连接上以 EOF/异常退出：连接已被对端关掉，不能在死连接上另起读线程并清掉
+        // controlChannelClosed——那样后续请求会写进死连接、白等满超时（帕萨特 2026-11-01 22:08：
+        // SETUP 后通道被关，/info 仍等了 10 s 才失败，推迟了按邀请重连）。
+        if (readerSocket === client && controlChannelClosed) {
+            throw RtspNotSentException("控制通道已被接收端关闭")
+        }
+        val previous = readerSocket
+        readerSocket = client
+        val generation = ++readerGeneration
+        controlChannelClosed = false
+        readerThread =
+            Thread({ readLoop(client, generation) }, "airplay-rtsp-reader").apply {
+                isDaemon = true
+                start()
+            }
+        return previous
+    }
+
     /** 待响应的 CSeq → 响应队列（异步派发；feedback 不再被长请求饿死）。 */
     private val pendingResponses =
         java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.LinkedBlockingQueue<Pair<String, ByteArray>>>()
 
-    /** 写侧串行：CSeq 分配 + 加密器写计数 + socket 写必须原子（读侧在独立线程）。 */
-    private val rtspWriteLock = Any()
+    /** 写侧串行：CSeq 分配 + 加密器写计数 + socket 写必须原子（读侧在独立线程）；以信号量支持跨线程释放。 */
+    private val rtspWriteLock = java.util.concurrent.Semaphore(1)
+
+    /** 控制通道 socket 写放到独立守护线程，避免 socket 写无限阻塞调用方截止时间。 */
+    private val rtspWriteExecutor =
+        java.util.concurrent.ThreadPoolExecutor(
+            0,
+            1,
+            30L,
+            TimeUnit.SECONDS,
+            java.util.concurrent.LinkedBlockingQueue(),
+            java.util.concurrent.ThreadFactory { runnable ->
+                Thread(runnable, "airplay-rtsp-write").apply { isDaemon = true }
+            },
+        )
+
+    private inline fun <T> withRtspWriteLock(block: () -> T): T {
+        rtspWriteLock.acquireUninterruptibly()
+        try {
+            return block()
+        } finally {
+            rtspWriteLock.release()
+        }
+    }
 
     private var readerThread: Thread? = null
     private var readerSocket: Socket? = null

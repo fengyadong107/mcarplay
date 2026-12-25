@@ -144,6 +144,20 @@ class CarLifeChannelConnector(
             sockets[channel]?.takeUnless { it.isClosed }
         }
 
+    /** 只关闭仍属于本轮且仍是同一 socket 的单路，供麦克风写失败时隔离 VOICE。 */
+    fun closeChannel(
+        channel: CarLifeChannel,
+        expected: Socket,
+    ): Boolean {
+        val target =
+            synchronized(sockets) {
+                if (closed.get() || sockets[channel] !== expected) return false
+                sockets.remove(channel) ?: return false
+            }
+        runCatching { target.close() }
+        return true
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         if (finishedAtMs == null) finishedAtMs = nowMs()

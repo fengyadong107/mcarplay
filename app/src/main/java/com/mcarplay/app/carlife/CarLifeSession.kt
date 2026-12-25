@@ -3,6 +3,7 @@ package com.mcarplay.app.carlife
 import android.app.Application
 import android.os.SystemClock
 import com.mcarplay.app.audio.requestAudioThreadPriority
+import com.mcarplay.app.carmic.MicVoiceWriter
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
 import com.mcarplay.app.diagnostics.DiagnosticCode
 import com.mcarplay.app.diagnostics.DiagnosticExportPolicy
@@ -49,6 +50,8 @@ class CarLifeSession(
     private val phoneOwnsMainAudio: () -> Boolean? = { null },
     /** CarWith 发来「返回车机」时回调（命令读取线程）。 */
     private val onReturnToCar: () -> Unit = {},
+    private val onVoiceCommand: (Int, List<CarLifeProtocol.ModuleStatus>) -> Unit = { _, _ -> },
+    private val onVoiceChannelClosed: () -> Unit = {},
 ) {
     private val appContext: Application = application
     internal val lease = CarLifeSessionLease()
@@ -118,6 +121,9 @@ class CarLifeSession(
     @Volatile
     private var connector: CarLifeChannelConnector? = null
 
+    private val voiceMicLock = Any()
+    private var voiceMicWriter: MicVoiceWriter? = null
+
     /** 仅正式会话在 start 前设置。自检不持有 AirPlay 会话，沿用原超时。 */
     internal var entryRecovery: CarWithEntryRecovery? = null
 
@@ -156,6 +162,8 @@ class CarLifeSession(
     private var nextParserStatsAtMs = 0L
 
     val isRunning: Boolean get() = running.get()
+
+    internal fun isChannelOpen(channel: CarLifeChannel): Boolean = running.get() && connector?.socket(channel) != null
 
     val state: CarLifeStateMachine.State get() = stateMachine.state
 
@@ -288,6 +296,7 @@ class CarLifeSession(
         autoPlay.stop()
         if (endedAtMs == null) endedAtMs = monotonicMs()
         releaseActiveTouch()
+        closeVoiceMicWriter()
         connector?.let {
             it.close()
             lastChannelSummary = it.diagnosticSummary()
@@ -614,7 +623,17 @@ class CarLifeSession(
         result: CarLifeCommandRouter.Result,
     ) {
         result.log?.let { message -> log(message) }
-        result.voicePayload?.let { payload -> log(voiceObserver.onCommand(frame.kind, payload, elapsedMs())) }
+        val voicePayload = result.voicePayload
+        if (voicePayload != null) {
+            log(voiceObserver.onCommand(frame.kind, voicePayload, elapsedMs()))
+            val modules =
+                if (frame.kind == CarLifeProtocol.MD_MODULE_STATUS) {
+                    CarLifeProtocol.parseModuleStatus(voicePayload)
+                } else {
+                    emptyList()
+                }
+            runCatching { onVoiceCommand(frame.kind, modules) }
+        }
         result.actions.forEach(::sendAction)
         if (result.returnToCar) onReturnToCar()
         if (frame.kind == CarLifeProtocol.MD_PROTOCOL_MATCH && !result.failed) startHeartbeat()
@@ -658,14 +677,14 @@ class CarLifeSession(
                     }
                 }
             } catch (_: EOFException) {
-                if (connector === activeConnector) connectionClosed(channel)
+                if (connector === activeConnector) connectionClosed(channel, socket)
             } catch (error: Exception) {
                 if (connector !== activeConnector) return@thread
                 if (running.get()) {
                     DiagnosticExportPolicy.exception("CARLIFE_READ_${channel.name}", error)
                     log("CARLIFE: ${channel.name} 读取失败：${error.message}")
                 }
-                connectionClosed(channel)
+                connectionClosed(channel, socket)
             }
         }.also { channelReaders.add(it) }
     }
@@ -833,9 +852,85 @@ class CarLifeSession(
             }
             true
         }.getOrElse {
-            connectionClosed(CarLifeChannel.COMMAND)
+            connectionClosed(CarLifeChannel.COMMAND, socket)
             false
         }
+    }
+
+    internal fun openVoiceMicWriter(): MicVoiceWriter? {
+        if (!running.get()) return null
+        val activeConnector = connector ?: return null
+        val socket = activeConnector.socket(CarLifeChannel.VOICE) ?: return null
+        val cipher = stateMachine.payloadCipher ?: return null
+        synchronized(voiceMicLock) {
+            val existing = voiceMicWriter
+            if (existing != null) {
+                if (existing.isWorkerAlive()) return null
+                voiceMicWriter = null
+            }
+            val writer =
+                MicVoiceWriter(
+                    output = socket.getOutputStream(),
+                    encrypt = { cipher.encrypt(it) },
+                    isValid = {
+                        running.get() &&
+                            connector === activeConnector &&
+                            activeConnector.socket(CarLifeChannel.VOICE) === socket &&
+                            !socket.isClosed
+                    },
+                    onWriteFailed = { reason -> onVoiceMicWriteFailed(activeConnector, socket, reason, timeout = false) },
+                    onWriteTimeout = { reason -> onVoiceMicWriteFailed(activeConnector, socket, reason, timeout = true) },
+                )
+            voiceMicWriter = writer
+            return writer
+        }
+    }
+
+    internal fun clearVoiceMicWriter(writer: MicVoiceWriter): Boolean =
+        synchronized(voiceMicLock) {
+            if (voiceMicWriter !== writer) return false
+            if (writer.isWorkerAlive()) return false
+            voiceMicWriter = null
+            true
+        }
+
+    private fun closeVoiceMicWriter() {
+        val writer = synchronized(voiceMicLock) { voiceMicWriter.also { voiceMicWriter = null } } ?: return
+        writer.close()
+    }
+
+    private fun onVoiceMicWriteFailed(
+        activeConnector: CarLifeChannelConnector,
+        socket: Socket,
+        reason: String,
+        timeout: Boolean,
+    ) {
+        log("CARLIFE: VOICE 麦克风写入${if (timeout) "超时" else "失败"}（$reason）——按原 socket 只废弃 VOICE")
+        val retired = activeConnector.closeChannel(CarLifeChannel.VOICE, socket)
+        if (retired) runCatching { onVoiceChannelClosed() }
+    }
+
+    internal fun sendVoicePrepared(authorize: () -> Boolean = { true }): Boolean {
+        if (!running.get()) return false
+        val socket = connector?.socket(CarLifeChannel.COMMAND) ?: return false
+        val sent =
+            runCatching {
+                val cipher = stateMachine.payloadCipher
+                val body = if (cipher != null) cipher.encrypt(ByteArray(0)) else ByteArray(0)
+                synchronized(socket) {
+                    if (!running.get() || !authorize()) return@runCatching false
+                    socket.getOutputStream().apply {
+                        write(CarLifeProtocol.encodeCommand(CarLifeProtocol.HU_MIC_PREPARED, body))
+                        flush()
+                    }
+                    true
+                }
+            }.getOrElse {
+                connectionClosed(CarLifeChannel.COMMAND, socket)
+                false
+            }
+        if (sent) log("CARLIFE: TX 0x18072 0B（麦克风准备应答，实验）")
+        return sent
     }
 
     private fun startHeartbeat() {
@@ -873,7 +968,7 @@ class CarLifeSession(
                     flush()
                 }
             }
-        }.onFailure { if (connector === activeConnector) connectionClosed(CarLifeChannel.VIDEO) }
+        }.onFailure { if (connector === activeConnector) connectionClosed(CarLifeChannel.VIDEO, socket) }
     }
 
     private fun sendTouchAction(
@@ -929,7 +1024,7 @@ class CarLifeSession(
                 true
             }
         delivery?.wrote(command, result.isSuccess, System.nanoTime() - started)
-        if (result.isFailure) connectionClosed(CarLifeChannel.TOUCH)
+        if (result.isFailure) connectionClosed(CarLifeChannel.TOUCH, socket)
         return result.isSuccess
     }
 
@@ -948,7 +1043,7 @@ class CarLifeSession(
             }
             true
         }.getOrElse {
-            connectionClosed(CarLifeChannel.TOUCH)
+            connectionClosed(CarLifeChannel.TOUCH, socket)
             false
         }
     }
@@ -971,12 +1066,20 @@ class CarLifeSession(
         return " INIT 字段 rate=${fields[0]} channels=${fields[1]} format=${fields[2]}"
     }
 
-    private fun connectionClosed(channel: CarLifeChannel) {
+    private fun connectionClosed(
+        channel: CarLifeChannel,
+        socket: Socket? = null,
+    ) {
         if (!running.get()) return
         if (channel == CarLifeChannel.COMMAND || channel == CarLifeChannel.VIDEO) {
             fail("CarLife 关键通道 ${channel.name} 已断开")
         } else {
             log("CARLIFE: 非关键通道 ${channel.name} 已断开")
+            if (channel == CarLifeChannel.VOICE) {
+                if (socket != null) connector?.closeChannel(CarLifeChannel.VOICE, socket)
+                closeVoiceMicWriter()
+                runCatching { onVoiceChannelClosed() }
+            }
         }
     }
 

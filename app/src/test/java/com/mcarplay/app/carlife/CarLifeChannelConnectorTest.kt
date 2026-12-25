@@ -84,6 +84,25 @@ class CarLifeChannelConnectorTest {
         assertEquals(listOf(100L, 400L, 400L, 400L, 50L), delays)
     }
 
+    @Test
+    fun closeChannelOnlyRetiresMatchingSocketAndKeepsOthers() {
+        val connector = CarLifeChannelConnector(connect = { Socket() })
+        connector.use {
+            it.connectAll(timeoutMs = 100)
+            val voice = it.socket(CarLifeChannel.VOICE)!!
+            val media = it.socket(CarLifeChannel.MEDIA)!!
+            val wrong = Socket()
+            assertFalse(it.closeChannel(CarLifeChannel.VOICE, wrong))
+            assertFalse(wrong.isClosed)
+            assertTrue(it.closeChannel(CarLifeChannel.VOICE, voice))
+            assertTrue(voice.isClosed)
+            org.junit.Assert.assertNull(it.socket(CarLifeChannel.VOICE))
+            assertFalse(it.closeChannel(CarLifeChannel.VOICE, voice))
+            assertTrue(it.socket(CarLifeChannel.MEDIA) === media)
+            assertFalse(media.isClosed)
+        }
+    }
+
     private fun retrySleeps(
         timeoutMs: Long = 1_350L,
         retryDelayMs: Long? = null,

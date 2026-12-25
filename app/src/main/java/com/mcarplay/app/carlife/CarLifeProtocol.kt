@@ -108,6 +108,7 @@ object CarLifeProtocol {
     const val VR_AUDIO_STOP = 327684
     const val VR_AUDIO_INTERRUPT = 0x50006
     const val VR_AUDIO_MIC_DATA = 0x58001
+    const val VR_AUDIO_DONE = 0x58009
 
     const val LEGACY_CHALLENGE = "CarLife_1.0.0"
     const val DEFAULT_WIDTH = 1280
@@ -480,8 +481,8 @@ object CarLifeProtocol {
                             val sub = payload.copyOfRange(offset, end)
                             val moduleId = runCatching { firstIntField(sub, 1) }.getOrNull()
                             val status = runCatching { firstIntField(sub, 2) }.getOrNull()
-                            if (moduleId != null || status != null) {
-                                result += ModuleStatus(moduleId ?: 0, status ?: 0)
+                            if (moduleId != null && status != null) {
+                                result += ModuleStatus(moduleId, status)
                             }
                         }
                         offset = end

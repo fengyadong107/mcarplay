@@ -86,6 +86,14 @@ class CarLifeProtocolTest {
             CarLifeProtocol.parseModuleStatus(payload),
         )
         assertEquals(emptyList<CarLifeProtocol.ModuleStatus>(), CarLifeProtocol.parseModuleStatus(byteArrayOf(0x12, 0x7F)))
+        assertEquals(
+            emptyList<CarLifeProtocol.ModuleStatus>(),
+            CarLifeProtocol.parseModuleStatus(CarLifeProtocol.pbBytes(2, CarLifeProtocol.pbInt(1, 4))),
+        )
+        assertEquals(
+            emptyList<CarLifeProtocol.ModuleStatus>(),
+            CarLifeProtocol.parseModuleStatus(CarLifeProtocol.pbBytes(2, CarLifeProtocol.pbInt(2, 0))),
+        )
         assertTrue(CarLifeProtocol.parseModuleStatus(payload.copyOf(payload.size - 1)).isNotEmpty())
         assertEquals("语音", CarLifeProtocol.moduleName(4))
         assertEquals("模块7", CarLifeProtocol.moduleName(7))

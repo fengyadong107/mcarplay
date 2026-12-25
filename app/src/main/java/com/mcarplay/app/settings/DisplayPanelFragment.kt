@@ -4,14 +4,19 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.audio.AudioDuckingPrefs
 import com.mcarplay.app.bt.AutoConnectPrefs
+import com.mcarplay.app.carmic.CarMicExperiment
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.PassatReturnStrategy
+import com.mcarplay.app.ui.kit.SettingGroup
+import com.mcarplay.app.ui.kit.SettingRow
 
 /**
  * 「显示」面板：流分辨率缩放（30%–160%，下次连接起效）+ 目标帧率（30/60，
@@ -19,6 +24,43 @@ import com.mcarplay.app.compat.PassatReturnStrategy
  * 与本页偏好值相区别。
  */
 class DisplayPanelFragment : SettingsPanelFragment() {
+    private var carMicStatusRow: SettingRow? = null
+    private var carMicRefresh: Runnable? = null
+    private var carMicResumed = false
+
+    override fun onResume() {
+        super.onResume()
+        carMicResumed = true
+        carMicRefresh?.run()
+    }
+
+    override fun onPause() {
+        carMicResumed = false
+        carMicRefresh?.let { runnable -> carMicStatusRow?.removeCallbacks(runnable) }
+        revokeCarMicExperiment()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        revokeCarMicExperiment()
+        super.onStop()
+    }
+
+    override fun onDestroyView() {
+        carMicResumed = false
+        carMicRefresh?.let { runnable -> carMicStatusRow?.removeCallbacks(runnable) }
+        carMicRefresh = null
+        carMicStatusRow = null
+        revokeCarMicExperiment()
+        super.onDestroyView()
+    }
+
+    private fun revokeCarMicExperiment() {
+        if (BuildConfig.FLAVOR == "standard" && BuildConfig.DEBUG && SessionController.isCarMicExperimentSupported()) {
+            SessionController.stopCarMicExperiment()
+        }
+    }
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -290,6 +332,81 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         }
         fps30.setOnClickListener { applyFps(30) }
         fps60.setOnClickListener { applyFps(60) }
+        if (BuildConfig.FLAVOR == "standard" && BuildConfig.DEBUG) addCarMicExperimentRows(view)
+    }
+
+    private fun addCarMicExperimentRows(view: View) {
+        if (!SessionController.isCarMicExperimentSupported()) return
+        val ctx = requireContext()
+        val root = (view as? ViewGroup)?.getChildAt(0) as? LinearLayout ?: return
+        val pad = resources.getDimensionPixelSize(R.dimen.ui_space_4)
+        val section =
+            LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, pad * 2, 0, pad)
+            }
+        val title =
+            TextView(ctx).apply {
+                text = "车机麦克风实验（standardDebug，单次授权 30 秒）"
+                setTextColor(ctx.getColor(R.color.ui_text_secondary))
+                textSize = 12f
+                setPadding(0, 0, 0, pad / 2)
+            }
+        section.addView(title)
+        val group = SettingGroup(ctx)
+        val statusRow = SettingRow(ctx).setTitle("实验状态").setSummary(SessionController.carMicExperimentStatus())
+        carMicStatusRow = statusRow
+        val refresh =
+            object : Runnable {
+                override fun run() {
+                    if (!carMicResumed || !isAdded) return
+                    val row = carMicStatusRow ?: return
+                    row.setSummary(SessionController.carMicExperimentStatus())
+                    row.postDelayed(this, CAR_MIC_STATUS_REFRESH_MS)
+                }
+            }
+        carMicRefresh = refresh
+        group.addRow(statusRow.onClick { carMicStatusRow?.setSummary(SessionController.carMicExperimentStatus()) })
+        CarMicExperiment.entries.forEach { mode ->
+            val summary =
+                when {
+                    mode.isInjection -> "点击授权；下一次 0x10024 后 100ms 注入固定短句"
+                    mode.isImmediateInput -> "点击授权并立即 SETUP 输入流（只收不写 9242）"
+                    else -> "点击授权；下一次 0x10024 起输入流（只收不写 9242）"
+                }
+            group.addRow(
+                SettingRow(ctx).setTitle(mode.label).setSummary(summary).onClick {
+                    val ok =
+                        if (mode.isImmediateInput) {
+                            mode.inputRoute?.let(SessionController::startCarMicB0) == true
+                        } else {
+                            SessionController.armCarMicExperiment(mode)
+                        }
+                    val status = SessionController.carMicExperimentStatus()
+                    carMicStatusRow?.setSummary(status)
+                    hostToast(
+                        if (ok) {
+                            "已请求：${mode.label}"
+                        } else {
+                            "未启动：${status.take(80)}"
+                        },
+                    )
+                },
+            )
+        }
+        group.addRow(
+            SettingRow(ctx).setTitle("停止实验").setSummary("清除授权并撤销当前输入/注入").onClick {
+                SessionController.stopCarMicExperiment()
+                val status = SessionController.carMicExperimentStatus()
+                carMicStatusRow?.setSummary(status)
+                hostToast(if (status.contains("停止中")) "正在停止麦克风实验（释放输入流）" else "已撤销麦克风实验授权")
+            },
+        )
+        section.addView(group, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(
+            section,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
     }
 
     /** 「开/关」分段开关：与上方几组相同的样式与去重逻辑。 */
@@ -319,5 +436,9 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         }
         on.setOnClickListener { apply(true) }
         off.setOnClickListener { apply(false) }
+    }
+
+    private companion object {
+        const val CAR_MIC_STATUS_REFRESH_MS = 500L
     }
 }

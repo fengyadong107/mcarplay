@@ -57,6 +57,18 @@ class ControlCipherTest {
     }
 
     @Test
+    fun writeCounterSnapshotRestoresDiscardedFrame() {
+        val phoneWriteKey = ByteArray(32) { 4 }
+        val phone = ControlCipher(ByteArray(32), phoneWriteKey)
+        val receiver = ControlCipher(phoneWriteKey, ByteArray(32))
+        assertArrayEquals("first".toByteArray(), receiver.decrypt(phone.encrypt("first".toByteArray())).data)
+        val snapshot = phone.writeCounterSnapshot()
+        phone.encrypt("discarded".toByteArray())
+        phone.restoreWriteCounter(snapshot)
+        assertArrayEquals("next".toByteArray(), receiver.decrypt(phone.encrypt("next".toByteArray())).data)
+    }
+
+    @Test
     fun partialFramesDeliveredInPieces() {
         val phone = ControlCipher(ByteArray(32), ByteArray(32) { 2 })
         val receiver = ControlCipher(ByteArray(32) { 2 }, ByteArray(32))

@@ -20,6 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class CarLifeSessionTest {
@@ -698,6 +699,65 @@ class CarLifeSessionTest {
         val summary = session.diagnosticSummary()
         assertTrue(summary, summary.contains("voice=[0x10024=1"))
         assertTrue(summary, summary.contains("0x58001=1 0x50006=1(empty=1)"))
+    }
+
+    @Test
+    fun voiceModuleStatusCallbackReceivesParsedModules() {
+        val calls = CopyOnWriteArrayList<Pair<Int, List<CarLifeProtocol.ModuleStatus>>>()
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                onVoiceCommand = { kind, modules -> calls += kind to modules },
+            )
+        val payload =
+            CarLifeProtocol.pbBytes(
+                2,
+                CarLifeProtocol.pbInt(1, 4) + CarLifeProtocol.pbInt(2, 0),
+            )
+        CarLifeSession::class.java
+            .getDeclaredMethod("handleCommand", CarLifeFrame::class.java, CarLifeCommandRouter.Result::class.java)
+            .apply { isAccessible = true }
+            .invoke(
+                session,
+                CarLifeFrame(CarLifeProtocol.PORT_COMMAND, CarLifeProtocol.MD_MODULE_STATUS, 0, 0, payload),
+                CarLifeCommandRouter.Result(voicePayload = payload),
+            )
+        assertEquals(
+            listOf(CarLifeProtocol.MD_MODULE_STATUS to listOf(CarLifeProtocol.ModuleStatus(4, 0))),
+            calls.toList(),
+        )
+    }
+
+    @Test
+    fun voiceChannelCloseRetiresOldSocketAndKeepsOtherChannels() {
+        val connector = CarLifeChannelConnector(connect = { Socket() })
+        connector.connectAll(timeoutMs = 100)
+        val closedCallbacks = AtomicInteger()
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = {},
+                onVoiceChannelClosed = { closedCallbacks.incrementAndGet() },
+            )
+        field("connector").set(session, connector)
+        (field("running").get(session) as AtomicBoolean).set(true)
+        val voice = connector.socket(CarLifeChannel.VOICE)!!
+        val media = connector.socket(CarLifeChannel.MEDIA)!!
+        CarLifeSession::class.java
+            .getDeclaredMethod("connectionClosed", CarLifeChannel::class.java, Socket::class.java)
+            .apply { isAccessible = true }
+            .invoke(session, CarLifeChannel.VOICE, voice)
+        assertTrue(voice.isClosed)
+        assertNull(connector.socket(CarLifeChannel.VOICE))
+        assertTrue(connector.socket(CarLifeChannel.MEDIA) === media)
+        assertFalse(media.isClosed)
+        assertEquals(1, closedCallbacks.get())
+        connector.close()
     }
 
     private fun field(name: String) = CarLifeSession::class.java.getDeclaredField(name).apply { isAccessible = true }
