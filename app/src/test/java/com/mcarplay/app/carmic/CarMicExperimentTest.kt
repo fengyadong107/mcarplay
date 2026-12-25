@@ -324,6 +324,53 @@ class CarMicExperimentTest {
     }
 
     @Test
+    fun runFinishNotifiesListenerOnceForInjectionAndInput() {
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        val finished = java.util.Collections.synchronizedList(mutableListOf<Pair<CarMicExperiment, String>>())
+        val injectionController =
+            newController(
+                carLife = { session },
+                onRunFinished = { mode, result -> finished += mode to result },
+            )
+        val runClass = Class.forName("com.mcarplay.app.carmic.CarMicExperimentController\$InjectionRun")
+        val ctor =
+            runClass
+                .getDeclaredConstructor(
+                    java.lang.Long.TYPE,
+                    CarMicExperiment::class.java,
+                    CarLifeSession::class.java,
+                    java.lang.Long.TYPE,
+                ).apply { isAccessible = true }
+        val run = ctor.newInstance(7L, CarMicExperiment.A1, session, 0L)
+        field(CarMicExperimentController::class.java, "activeMode").set(injectionController, CarMicExperiment.A1)
+        field(CarMicExperimentController::class.java, "injectionRun").set(injectionController, run)
+        method(CarMicExperimentController::class.java, "runInjection", runClass).invoke(injectionController, run)
+        assertEquals(listOf(CarMicExperiment.A1 to "失败：调试 WAV 不可用"), finished)
+        assertTrue(injectionController.statusText().contains("active=none"))
+
+        LoopbackClient().use { loop ->
+            val client = loop.client
+            val epoch = client.connectionGeneration
+            val mutex = MicType100Mutex()
+            val inputController =
+                newController(
+                    client = { client },
+                    type100Mutex = mutex,
+                    onRunFinished = { mode, result -> finished += mode to result },
+                )
+            val profile = pcm107()
+            val inputSession = idleInputSession(profile, epoch, failedEndInfo())
+            primeInputLease(inputController, 11L, client, epoch, inputSession, mutex)
+            val context = inputContext(client, epoch, profile)
+            invokeFinishInput(inputController, 11L, inputSession, context)
+            assertTrue(finished.any { it.first == CarMicExperiment.B0_107 && it.second.contains("结束 107") })
+            val count = finished.size
+            invokeFinishInput(inputController, 11L, inputSession, context)
+            assertEquals(count, finished.size)
+        }
+    }
+
+    @Test
     fun gateTicketChangesOnRearmAndOldTicketCannotConsumeNewAuthorization() {
         val gate = CarMicExperimentGate(buildSupported = { true }, clock = { 0L })
         assertTrue(gate.arm(CarMicExperiment.A1))
@@ -529,6 +576,7 @@ class CarMicExperimentTest {
         callBusy: () -> Boolean = { false },
         gate: CarMicExperimentGate = CarMicExperimentGate(buildSupported = { true }, clock = { 0L }),
         opusSupported: () -> Boolean = { false },
+        onRunFinished: (CarMicExperiment, String) -> Unit = { _, _ -> },
     ) = CarMicExperimentController(
         log = { logs += it },
         client = client,
@@ -542,6 +590,7 @@ class CarMicExperimentTest {
         callBusy = callBusy,
         gate = gate,
         opusSupported = opusSupported,
+        onRunFinished = onRunFinished,
     )
 
     private fun field(

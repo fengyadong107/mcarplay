@@ -601,6 +601,13 @@ object SessionController {
         carMicType100Mutex.releasePlayback(lease)
     }
 
+    @Volatile
+    private var carMicFinishedListener: ((CarMicExperiment, String) -> Unit)? = null
+
+    internal fun setCarMicExperimentFinishedListener(listener: ((CarMicExperiment, String) -> Unit)?) {
+        carMicFinishedListener = listener
+    }
+
     private val carMicController: CarMicExperimentController by lazy {
         CarMicExperimentController(
             log = { line -> appendLog(line) },
@@ -617,6 +624,7 @@ object SessionController {
             type100Mutex = carMicType100Mutex,
             isPlayback100Running = { audioSender?.isRunning == true && activeAudioProfile?.streamType == 100L },
             callBusy = { callAudioBusy() },
+            onRunFinished = { mode, result -> carMicFinishedListener?.invoke(mode, result) },
         )
     }
 

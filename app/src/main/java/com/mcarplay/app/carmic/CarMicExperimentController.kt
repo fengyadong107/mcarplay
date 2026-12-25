@@ -25,6 +25,7 @@ internal class CarMicExperimentController(
     private val isPlayback100Running: () -> Boolean = { false },
     private val callBusy: () -> Boolean = { false },
     private val gate: CarMicExperimentGate = CarMicExperimentGate(),
+    private val onRunFinished: (CarMicExperiment, String) -> Unit = { _, _ -> },
     private val opusSupported: () -> Boolean = MicDecoderFactory::opusSupported,
     private val injectionDelayMs: Long = INJECTION_DELAY_MS,
     private val callMonitorIntervalMs: Long = CALL_MONITOR_INTERVAL_MS,
@@ -550,6 +551,7 @@ internal class CarMicExperimentController(
                 )
             }
             run.writer = null
+            var finishedResult: String? = null
             synchronized(lock) {
                 if (injectionRun === run) {
                     injectionRun = null
@@ -558,8 +560,10 @@ internal class CarMicExperimentController(
                     if (!logged) {
                         lastResult = "停止 ${run.mode.name} stop=${run.stopReason ?: "not-started"}"
                     }
+                    finishedResult = lastResult
                 }
             }
+            finishedResult?.let { notifyRunFinished(run.mode, it) }
         }
     }
 
@@ -748,12 +752,29 @@ internal class CarMicExperimentController(
         }
         val keepLease = blocked != null && connectionCurrent
         if (!keepLease) releaseInput100Lease(runToken)
+        var finished: Pair<CarMicExperiment, String>? = null
         synchronized(lock) {
             if (current) {
                 if (inputSession === session) inputSession = null
-                if (activeMode?.inputRoute != null) activeMode = null
+                val mode = activeMode
+                if (mode?.inputRoute != null) {
+                    activeMode = null
+                    finished = mode to lastResult
+                }
                 voiceModuleTracker.reset()
             }
+        }
+        finished?.let { (mode, result) -> notifyRunFinished(mode, result) }
+    }
+
+    private fun notifyRunFinished(
+        mode: CarMicExperiment,
+        result: String,
+    ) {
+        try {
+            onRunFinished(mode, result)
+        } catch (error: Exception) {
+            log("CAR-MIC: 完成回调异常 mode=${mode.name} reason=${error.javaClass.simpleName}")
         }
     }
 

@@ -7,16 +7,21 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
 import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.audio.AudioDuckingPrefs
 import com.mcarplay.app.bt.AutoConnectPrefs
+import com.mcarplay.app.bt.TargetDevicePrefs
 import com.mcarplay.app.carmic.CarMicExperiment
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.PassatReturnStrategy
+import com.mcarplay.app.ui.DarkMessageDialog
+import com.mcarplay.app.ui.LogExportController
 import com.mcarplay.app.ui.kit.SettingGroup
 import com.mcarplay.app.ui.kit.SettingRow
+import com.mcarplay.app.util.LogExporter
 
 /**
  * 「显示」面板：流分辨率缩放（30%–160%，下次连接起效）+ 目标帧率（30/60，
@@ -28,14 +33,27 @@ class DisplayPanelFragment : SettingsPanelFragment() {
     private var carMicRefresh: Runnable? = null
     private var carMicResumed = false
 
+    private val carMicFinishedListener: (CarMicExperiment, String) -> Unit = { _, _ ->
+        val row = carMicStatusRow
+        if (row != null) {
+            row.post {
+                if (!carMicResumed || !isAdded) return@post
+                row.setSummary(SessionController.carMicExperimentStatus())
+                autoExportCarMicReport()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         carMicResumed = true
+        SessionController.setCarMicExperimentFinishedListener(carMicFinishedListener)
         carMicRefresh?.run()
     }
 
     override fun onPause() {
         carMicResumed = false
+        SessionController.setCarMicExperimentFinishedListener(null)
         carMicRefresh?.let { runnable -> carMicStatusRow?.removeCallbacks(runnable) }
         revokeCarMicExperiment()
         super.onPause()
@@ -376,21 +394,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
                 }
             group.addRow(
                 SettingRow(ctx).setTitle(mode.label).setSummary(summary).onClick {
-                    val ok =
-                        if (mode.isImmediateInput) {
-                            mode.inputRoute?.let(SessionController::startCarMicB0) == true
-                        } else {
-                            SessionController.armCarMicExperiment(mode)
-                        }
-                    val status = SessionController.carMicExperimentStatus()
-                    carMicStatusRow?.setSummary(status)
-                    hostToast(
-                        if (ok) {
-                            "已请求：${mode.label}"
-                        } else {
-                            "未启动：${status.take(80)}"
-                        },
-                    )
+                    showCarMicSteps(mode)
                 },
             )
         }
@@ -407,6 +411,82 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             section,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
         )
+    }
+
+    private fun showCarMicSteps(mode: CarMicExperiment) {
+        val act = activity ?: return
+        DarkMessageDialog.show(
+            act,
+            title = "${mode.label} 操作步骤",
+            message = carMicSteps(mode),
+            actions =
+                listOf(
+                    DarkMessageDialog.Action("取消") {},
+                    DarkMessageDialog.Action("确定并开始", DarkMessageDialog.Emphasis.PRIMARY) {
+                        startCarMicExperiment(mode)
+                    },
+                ),
+        )
+    }
+
+    private fun carMicSteps(mode: CarMicExperiment): String =
+        when {
+            mode.isInjection ->
+                "1. 车机 CarWith 麦克风来源选「车机」，手机附近保持安静。\n" +
+                    "2. 点击「确定并开始」后 30 秒内，在车机点一次语音入口（触发 0x10024，超时自动失效）。\n" +
+                    "3. 注入结束后自动停止并导出诊断报告。"
+            mode.isImmediateInput ->
+                "1. 确认已正常连接车机并投屏，无通话占用。\n" +
+                    "2. 点击「确定并开始」后立即建立输入流（只接收解码，不写 9242）。\n" +
+                    "3. 车内安静 2 秒，再靠近车机麦克风说几句话。\n" +
+                    "4. 结束后自动停止并导出诊断报告，也可点「停止实验」提前结束。"
+            else ->
+                "1. 确认投屏视频正常，车机 CarWith 麦克风来源选「车机」。\n" +
+                    "2. 点击「确定并开始」后 30 秒内，在车机点一次语音入口（触发 0x10024，超时自动失效）。\n" +
+                    "3. 正常说话几秒，结束后自动停止并导出诊断报告，也可点「停止实验」。"
+        }
+
+    private fun startCarMicExperiment(mode: CarMicExperiment) {
+        val ok =
+            if (mode.isImmediateInput) {
+                mode.inputRoute?.let(SessionController::startCarMicB0) == true
+            } else {
+                SessionController.armCarMicExperiment(mode)
+            }
+        val status = SessionController.carMicExperimentStatus()
+        carMicStatusRow?.setSummary(status)
+        hostToast(
+            if (ok) {
+                "已请求：${mode.label}"
+            } else {
+                "未启动：${status.take(80)}"
+            },
+        )
+    }
+
+    private fun autoExportCarMicReport() {
+        if (BuildConfig.FLAVOR != "standard" || !BuildConfig.DEBUG) return
+        val act = activity as? AppCompatActivity ?: return
+        if (act.isFinishing || act.isDestroyed) return
+        val exporter =
+            LogExportController(
+                act,
+                object : LogExportController.Host {
+                    override fun log(message: String) = SessionController.appendLog(message)
+
+                    override fun snack(
+                        message: String,
+                        durationMs: Long,
+                    ) = this@DisplayPanelFragment.hostToast(message)
+
+                    override fun diagnosticNames(): List<String> =
+                        listOfNotNull(
+                            SessionController.lastCarWifiSsid,
+                            TargetDevicePrefs.get(act)?.name,
+                        )
+                },
+            )
+        exporter.export(LogExporter.Scope.SUPPORT)
     }
 
     /** 「开/关」分段开关：与上方几组相同的样式与去重逻辑。 */
