@@ -1,6 +1,6 @@
 # 车机麦克风上行详细设计
 
-2026-12-23 · 评审稿（当日复核修订）· 基线 `5eaa796a`（mcarplay 0.1.6）。本文约定拟实现的行为与验收条件。尚未实现、安装或实车验证。
+2026-12-23 · 评审稿（当日复核修订）· 基线 `5eaa796a`（mcarplay 0.1.6）。2026-12-25 已实现批次 1 与 2a/2b 到 `standardDebug` 并完成首轮实车记录；2026-12-26 结果见第 10 节（B0/B1 的 100 路线通过，107 Opus 未建流，A1 待现场屏幕确认）。
 
 **第一版交付目标**是连接奇瑞 450.14 后，在车机系统内的 CarWith「语音助手 → 麦克风来源」中选择车机（该选项在车机侧操作，不属于手机端 mcarplay，见第 2 节），点小爱或导航的语音入口，说出指令，得到正确识别结果。结束后车机停止收音，音乐、导航播报、画面和触控继续可用。保留用户已验证的手机麦克风选择。
 
@@ -161,6 +161,8 @@ sequenceDiagram
 | C · 端到端 | 仅当 A1、B1 各自通过，再把 B1 的 PCM 送给 A1。用不同的短句，隔离手机和车机声源 | 正确识别来自车机的语音，原媒体保留，提示音只播一次 | 实时延迟、采样率、过期帧、回声、回复路由 |
 
 A0、B0 只读/独立，不写 9242；A1 与 B1 在同一轮内互斥；C 只在 A1、B1 都通过后进行。A0、B0、A1、B1 仅 `standardDebug` 可选（门控用 `BuildConfig.FLAVOR == "standard" && BuildConfig.DEBUG`，不得放进带远程桥的 `remoteDebug` / 诊断包 `com.mcarplay.app.rd`）。各自的单次授权 30 秒内未用即过期，开始时消耗，取消或换代即清除，禁止从远程调试桥开麦、注入任意音频或读取 PCM。正式版只有正常链路。能力声明、RTSP 应答、收包、解码和写出分别记录。识别结果由现场观察填写。
+
+`standardDebug` 实验入口当前提供五档 A1：正向短句注入、`0x18072` 准备应答、`0x58009` 结束帧、不同短句（内置「现在几点了」）反向对照、无输入对照（不加载或写出音频，语音态退出或 8 秒超时后结束）。正向短句为内置「今天天气怎么样」；两者都只来自调试包资源，不接受外部音频。
 
 A0 证伪时停在第 1 批、不进入 A1/B1/C；A1 与 B0 是两条独立验证线，可先后或并行执行，B0 证伪只停止供音线、A1 证伪只停止 P1，任一证伪都不进入 C（见 9.1）。
 
@@ -348,9 +350,10 @@ flowchart TD
 | 事件 | 允许记录的字段 | 能证明什么 |
 | --- | --- | --- |
 | `MIC_REQUEST` | 入口、命令类型、重复数、是否准入、拒绝原因；实验模式（A0/B0/A1/B1/C/正常，仅调试）、注入来源与短句编号（仅调试）；轮次开始时 CarWith 来源设置（人工记录）与开关状态 | 收到请求，是否允许开麦；实验对照能否事后复核 |
-| `MIC_SETUP` | 流类型、格式、控制应答分类、耗时、应答回显要素布尔（streamID/dataPort/方向/格式是否存在，不记原值） | 车机是否接受候选 |
+| `MIC_SETUP` | 流类型、格式、控制应答分类、耗时、应答回显要素布尔（streamID/dataPort/方向/格式是否存在，不记原值）、应答 streams 摘要（`missing`/`[]`/`[type[:status],…]` 与顶层 status） | 车机是否接受候选；拒绝时区分空 streams 与类型不匹配 |
 | `MIC_RX` | 首包和首个有效 PCM 耗时、认证通过数、解码失败数、无效来源/越界包/旧轮次丢弃数、有效样本数、丢包数、粗粒度电平 | 是否有连续可用输入；认证失败与无包分开 |
 | `MIC_VR_WRITE` | 写出帧数、丢弃数、最大排队时间、尾帧结果、9242 写入结果分类与耗时（成功/失败原因） | 数据已交给本地 9242，不代表识别成功 |
+| `MIC_NO_INPUT` | 无输入对照模式的退出原因（`voice-exit`/`timeout`/`user-stop` 等）与耗时 | 无输入对照按预期结束，未加载或写出音频 |
 | `MIC_END` | 退出原因、本地停收、远端释放结果、停录观察窗内新增 RTP 包数（TEARDOWN 后至少 3 秒）、媒体是否持续或恢复 | 哪一段完成了清理；停麦是否有可观测证据 |
 | `CALL_ROUTE` | 路由类别、是否匹配目标、HFP/SCO 三态、占用变化和撤销原因 | 辅助人工确认，无通话身份和内容 |
 
@@ -411,3 +414,14 @@ flowchart TD
 - 参考 [HyperCar 的 CarWith 消费端分析](https://github.com/fw867/hypercar/blob/7218b99bbb459d2d77b79035311fa9a0e6acdad9/docs/CARWITH-SOURCE.md#L69-L104)和[输入流设计](https://github.com/fw867/hypercar/blob/7218b99bbb459d2d77b79035311fa9a0e6acdad9/docs/INPUT-AND-VOICE.md)。其样本为 CarWith 4.0.23、CarLife 8.8.5，与本机 3.8.3 / 8.6.6 不同，只作验证假设。CarWith 消费门控为 `isVrWakeUp && isDingDongFinish && isMix && getUsePhoneVr`（`CARWITH-SOURCE.md:95`），CarWith 自身「使用手机麦克风」设置可覆盖车机请求（`:71`、`:100`），这两条都必须进入 A1 的前置检查与失败归类。
 - 邻仓 `CarPToCarL/CHANGELOG.md` 第 351–361 行（1.2.98）实车证伪三条证据：① AirPlay 独立 `input=true` 假接受——5 次 SETUP 全 200 但无 `streamID`、`dataPort` 被换成车机自己的端口、8 秒 `packets=0`、第 6 次 500（对应 B0 失败判据）；② 引擎语音态期间从不打开录音机；③ 手工灌入 `0x58001` 300 帧真实语音，引擎零回包、连 `0x10071` 都不发、3–6 秒退出语音态（对应 A1 失败判据）。本机 12-16/12-18 已见 `0x10071` 紧随 `0x10024`，因此不能跳过 A1；但 1.2.98 的环境是 CarLife 8.8.5/奥迪，不能直接外推到本机 CarWith 3.8.3 / 8.6.6，只作 A1 的终止判据之一。
 - 参考实现：`DiPlay/shared/src/main/java/com/shilapi/xcertplay/airplay/CarPlayMediaEngine.kt` 第 569–585 行（TEARDOWN 按 type 整类释放）、第 669–735 行（`type=100` speechRecognition/telephony 输入用 `input=true + dataPort` 与 `DATASTREAM_INPUT_KEY`）、`MicrophonePacketizer.kt:13-17,34-38,49-53,88-126`；`carvex-android/protocol-carplay/.../AirSession.kt:1226-1286` 有 `type=100 speechRecognition input=true` 的独立仅输入实现（README 仍标未实现、未实车验证）。HyperCar 源码已包含独立 `107` 输入路径（见上条 `INPUT-AND-VOICE.md`），因此候选顺序定为 `107` 优先、`100` 独立输入第二、双工最后评估；本车 450.14 的 `107` 路线仍须 B0 实测。
+
+## 10. 实车记录
+
+### 2026-12-26 批次 2a/2b 首轮验证（待 A1 屏幕确认）
+
+- 环境：小米 12（`2201123C`），Android 15 / SDK 35，CarWith `3.8.3-20260203`，小米 CarLife `8.6.6 (258)`，mcarplay `0.1.6-debug (1060000)`，`standard/debug`，Release 证书重签覆盖安装；APK 摘要前缀 `b0946398`。最新报告 `dc876a0b`，12 份报告对应 12 轮实验结束（每次自动导出 1 份）。
+- 车机 `/info`：`type=100 speechRecognition output=0x20000040 input=0x20000040`；`type=107 speechRecognition output=0x0 input=0x10000010`。
+- **B0_100 / B1_100 通过**：SETUP 均 `accepted=true allocated=true`，回显 type、连接 ID、dataPort；首个有效 PCM 103 ms（B0）、117/78 ms（B1 两轮）。B0_100 收到 387 包，B1_100 两轮 158/151 包，全部认证通过、0 解码错误，`silentPackets=0`，peak/rms 分别 22303/803、6869/447、4843/350。TEARDOWN 200；3 秒观察窗 `observePeerPackets=0`；连接保持。B1 两轮均在真实 `0x10024` 后约 25 ms 建流，语音模块退出时停止。报告只有整轮电平汇总，未证明静音/说话交替变化。
+- **B0_107 / B1_107 未建流并拉断投屏**：4 轮均请求 `107/OPUS/0x10000000/16kHz`；车机回 RTSP 200，但 `no-matching-stream allocated=false`（应答 streams 为空，无回显），无 107 数据包。随后 0.44–0.77 秒控制通道被对端 reset，TEARDOWN type=107 因 IOException 失败，整条推流断开重连。`107/PCM16/0x10` 尚未尝试；不要为了 C 再点 107。
+- **A1 三轮与两个对照臂写出成功，消费待确认**：A1 三轮、A1_PREPARED、A1_DONE 均在 `0x10024` 后约 100 ms 注入，49 帧 / 50176 字节，`writerStopped=true`、`failures=0`；`A1_PREPARED` 已发 `0x18072`，`A1_DONE` 已写 `0x58009`（`tail=written done=true`）。注入轮语音模块约 3.50–3.54 秒退出，随后约 0.63–0.68 秒媒体重新初始化；11:36:14 与 11:36:39 两次未注入的 `0x10024` 语音态约 3.07–3.08 秒，后面无紧邻的媒体重新初始化。报告无识别文本与 `0x50002–0x50004`；按 A1 判定必须现场确认屏幕出现对应识别内容或执行唯一匹配的无副作用操作。
+- 待办：现场确认 A1 正向结果；补 A1_OTHER（不同短句）与 A1_NO_INPUT（无输入）反向对照；A1 通过前不进入批次 4/C。

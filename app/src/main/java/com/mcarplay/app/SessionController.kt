@@ -615,9 +615,9 @@ object SessionController {
             sharedSecret = { currentSharedSecret },
             network = { wifiConnector?.currentNetwork },
             carLife = { currentCarLifeSession },
-            loadWav = {
+            loadWav = { phrase ->
                 appContext?.let { ctx ->
-                    runCatching { ctx.assets.open("carmic/a1_phrase.wav").use { it.readBytes() } }.getOrNull()
+                    runCatching { ctx.assets.open("carmic/$phrase.wav").use { it.readBytes() } }.getOrNull()
                 }
             },
             onInputSetupAttempt = { audioInputDisturbed = true },

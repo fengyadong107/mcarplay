@@ -371,6 +371,98 @@ class CarMicExperimentTest {
     }
 
     @Test
+    fun otherPhraseModeLoadsSecondBundledWav() {
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        val phrases = mutableListOf<String>()
+        val finished = java.util.Collections.synchronizedList(mutableListOf<Pair<CarMicExperiment, String>>())
+        val controller =
+            newController(
+                carLife = { session },
+                loadWav = { phrase ->
+                    phrases += phrase
+                    null
+                },
+                onRunFinished = { mode, result -> finished += mode to result },
+            )
+        val runClass = Class.forName("com.mcarplay.app.carmic.CarMicExperimentController\$InjectionRun")
+        val ctor =
+            runClass
+                .getDeclaredConstructor(
+                    java.lang.Long.TYPE,
+                    CarMicExperiment::class.java,
+                    CarLifeSession::class.java,
+                    java.lang.Long.TYPE,
+                ).apply { isAccessible = true }
+        val run = ctor.newInstance(8L, CarMicExperiment.A1_OTHER, session, 0L)
+        field(CarMicExperimentController::class.java, "activeMode").set(controller, CarMicExperiment.A1_OTHER)
+        field(CarMicExperimentController::class.java, "injectionRun").set(controller, run)
+        method(CarMicExperimentController::class.java, "runInjection", runClass).invoke(controller, run)
+        assertEquals(listOf("a1_other"), phrases)
+        assertEquals(listOf(CarMicExperiment.A1_OTHER to "失败：调试 WAV 不可用"), finished)
+        assertEquals("a1_phrase", CarMicExperiment.A1.phraseId)
+        assertEquals("a1_other", CarMicExperiment.A1_OTHER.phraseId)
+        assertEquals("现在几点了", CarMicExperiment.A1_OTHER.phraseText)
+        assertFalse(CarMicExperiment.A1_NO_INPUT.isInjection)
+    }
+
+    @Test
+    fun noInputModeWaitsForVoiceExitWithoutInjecting() {
+        val logs = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val finished = java.util.Collections.synchronizedList(mutableListOf<Pair<CarMicExperiment, String>>())
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        (field(CarLifeSession::class.java, "running").get(session) as AtomicBoolean).set(true)
+        val controller =
+            newController(
+                logs = logs,
+                carLife = { session },
+                loadWav = { error("no-input must not load a wav: $it") },
+                onRunFinished = { mode, result -> finished += mode to result },
+            )
+        assertTrue(controller.arm(CarMicExperiment.A1_NO_INPUT))
+        controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+        assertTrue(logs.toString(), logs.any { it.contains("mode=A1_NO_INPUT entry=0x10024 accepted=true short=none") })
+        controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 1)))
+        assertTrue(controller.statusText().contains("active=A1_NO_INPUT"))
+        controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 0)))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (System.nanoTime() < deadline && finished.isEmpty()) Thread.sleep(10)
+        assertEquals(1, finished.size)
+        assertEquals(CarMicExperiment.A1_NO_INPUT, finished.single().first)
+        assertTrue(
+            logs.toString(),
+            logs.any { it.contains("MIC_NO_INPUT mode=A1_NO_INPUT stop=voice-exit") },
+        )
+        assertTrue(controller.statusText(), controller.statusText().contains("active=none"))
+        controller.stopAll("cleanup")
+    }
+
+    @Test
+    fun noInputModeFinishesOnTimeoutWhenVoiceExitIsMissing() {
+        val logs = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val finished = java.util.Collections.synchronizedList(mutableListOf<Pair<CarMicExperiment, String>>())
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        (field(CarLifeSession::class.java, "running").get(session) as AtomicBoolean).set(true)
+        val controller =
+            newController(
+                logs = logs,
+                carLife = { session },
+                noInputTimeoutMs = 150L,
+                onRunFinished = { mode, result -> finished += mode to result },
+            )
+        assertTrue(controller.arm(CarMicExperiment.A1_NO_INPUT))
+        controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (System.nanoTime() < deadline && finished.isEmpty()) Thread.sleep(10)
+        assertEquals(1, finished.size)
+        assertEquals(CarMicExperiment.A1_NO_INPUT, finished.single().first)
+        assertTrue(
+            logs.toString(),
+            logs.any { it.contains("MIC_NO_INPUT mode=A1_NO_INPUT stop=timeout") },
+        )
+        controller.stopAll("cleanup")
+    }
+
+    @Test
     fun gateTicketChangesOnRearmAndOldTicketCannotConsumeNewAuthorization() {
         val gate = CarMicExperimentGate(buildSupported = { true }, clock = { 0L })
         assertTrue(gate.arm(CarMicExperiment.A1))
@@ -571,11 +663,13 @@ class CarMicExperimentTest {
         sharedSecret: () -> ByteArray? = { null },
         network: () -> Network? = { null },
         carLife: () -> CarLifeSession? = { null },
+        loadWav: (String) -> ByteArray? = { null },
         type100Mutex: MicType100Mutex = MicType100Mutex(),
         playbackRunning: () -> Boolean = { false },
         callBusy: () -> Boolean = { false },
         gate: CarMicExperimentGate = CarMicExperimentGate(buildSupported = { true }, clock = { 0L }),
         opusSupported: () -> Boolean = { false },
+        noInputTimeoutMs: Long = CarMicExperimentController.NO_INPUT_TIMEOUT_MS,
         onRunFinished: (CarMicExperiment, String) -> Unit = { _, _ -> },
     ) = CarMicExperimentController(
         log = { logs += it },
@@ -583,13 +677,14 @@ class CarMicExperimentTest {
         sharedSecret = sharedSecret,
         network = network,
         carLife = carLife,
-        loadWav = { null },
+        loadWav = loadWav,
         onInputSetupAttempt = {},
         type100Mutex = type100Mutex,
         isPlayback100Running = playbackRunning,
         callBusy = callBusy,
         gate = gate,
         opusSupported = opusSupported,
+        noInputTimeoutMs = noInputTimeoutMs,
         onRunFinished = onRunFinished,
     )
 

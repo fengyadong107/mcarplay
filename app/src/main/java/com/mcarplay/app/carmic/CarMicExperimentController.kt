@@ -19,7 +19,7 @@ internal class CarMicExperimentController(
     private val sharedSecret: () -> ByteArray?,
     private val network: () -> Network?,
     private val carLife: () -> CarLifeSession?,
-    private val loadWav: () -> ByteArray?,
+    private val loadWav: (String) -> ByteArray?,
     private val onInputSetupAttempt: () -> Unit,
     private val type100Mutex: MicType100Mutex = MicType100Mutex(),
     private val isPlayback100Running: () -> Boolean = { false },
@@ -28,6 +28,7 @@ internal class CarMicExperimentController(
     private val onRunFinished: (CarMicExperiment, String) -> Unit = { _, _ -> },
     private val opusSupported: () -> Boolean = MicDecoderFactory::opusSupported,
     private val injectionDelayMs: Long = INJECTION_DELAY_MS,
+    private val noInputTimeoutMs: Long = NO_INPUT_TIMEOUT_MS,
     private val callMonitorIntervalMs: Long = CALL_MONITOR_INTERVAL_MS,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
@@ -305,7 +306,7 @@ internal class CarMicExperimentController(
             log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=expired")
             return
         }
-        if (armed.isInjection) {
+        if (armed.isInjection || armed.isNoInput) {
             startInjection(armed, expectedRevoke)
             return
         }
@@ -365,10 +366,10 @@ internal class CarMicExperimentController(
             mode = activeMode
             run = injectionRun
             session = inputSession
-            if (mode?.isInjection == true) run?.stop(reason, normal = false)
+            if (mode?.isInjection == true || mode?.isNoInput == true) run?.stop(reason, normal = false)
         }
-        if (mode?.isInjection == true && run != null) {
-            run.writer?.close()
+        if (mode?.isInjection == true || mode?.isNoInput == true) {
+            run?.writer?.close()
             return
         }
         if (mode?.inputRoute != null) {
@@ -417,10 +418,22 @@ internal class CarMicExperimentController(
                     activeMode = mode
                     injectionRun = it
                     preparedSent = false
-                    lastResult = "运行中 ${mode.label}（等待 100ms 后注入固定短句）"
+                    lastResult =
+                        if (mode.isNoInput) {
+                            "运行中 ${mode.label}（等待语音态退出）"
+                        } else {
+                            "运行中 ${mode.label}（等待 ${injectionDelayMs}ms 后注入固定短句）"
+                        }
                 }
             }
-        log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=0x10024 accepted=true short=a1_phrase delayMs=$injectionDelayMs")
+        if (mode.isNoInput) {
+            log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=0x10024 accepted=true short=none")
+        } else {
+            log(
+                "CAR-MIC: MIC_REQUEST mode=${mode.name} entry=0x10024 accepted=true " +
+                    "short=${mode.phraseId} delayMs=$injectionDelayMs",
+            )
+        }
         Thread({ runInjection(run) }, "car-mic-a1-${mode.name.lowercase()}").apply {
             isDaemon = true
             start()
@@ -460,7 +473,24 @@ internal class CarMicExperimentController(
         var frames = 0
         var logged = false
         try {
-            val bytes = loadWav()
+            if (run.mode.isNoInput) {
+                val deadline = run.receivedAtMs + noInputTimeoutMs
+                while (run.stopReason == null && nowMs() < deadline) {
+                    try {
+                        Thread.sleep(10L)
+                    } catch (_: InterruptedException) {
+                        run.stop("interrupted", normal = false)
+                        break
+                    }
+                }
+                val reason = run.stopReason ?: "timeout"
+                log("CAR-MIC: MIC_NO_INPUT mode=${run.mode.name} stop=$reason elapsedMs=${nowMs() - run.receivedAtMs}")
+                logged = true
+                lastResult = "无输入结束 ${run.mode.name} stop=$reason"
+                return
+            }
+            val phrase = run.mode.phraseId ?: return
+            val bytes = loadWav(phrase)
             val pcm = bytes?.let { MicWav.pcm16Mono16k(it) }
             val frameSize = MicVoiceWriter.PCM_FRAME_BYTES
             if (pcm == null || pcm.size < frameSize) {
@@ -787,6 +817,7 @@ internal class CarMicExperimentController(
 
     companion object {
         const val INJECTION_DELAY_MS = 100L
+        const val NO_INPUT_TIMEOUT_MS = 8_000L
         private const val MAX_PHRASE_MS = 3_000L
         private const val FRAME_INTERVAL_MS = 32L
         private const val CALL_MONITOR_INTERVAL_MS = 250L

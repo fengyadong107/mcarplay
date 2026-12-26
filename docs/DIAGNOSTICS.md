@@ -252,15 +252,19 @@ still-redacted recent runtime history.
   Control/event channel EOF callbacks are recorded as `EVENT: … EOF（连接代次 N）——停止麦克风实验`;
   in standardDebug they revoke an active microphone experiment and clear its authorization.
 - Experimental microphone-uplink lines (`CAR-MIC:`) exist only for the single-use
-  standardDebug experiment gate (A1/B0/B1). `MIC_REQUEST` records mode, entry, consumption
-  and rejection reason; `MIC_SETUP` records stream type, format, transport class, elapsed
-  milliseconds and echo booleans (never stream connection IDs, ports or addresses);
-  `MIC_RX` records authentication, decoding, loss, source/framing rejection, sample and
-  packet counts, first-packet/first-PCM milliseconds and coarse peak/RMS level;
-  `MIC_VR_WRITE` records frame/queue/drop/tail counters and write result class; `MIC_END`
-  records stop reason, whether release was expected, release result, whether the full
-  post-TEARDOWN observation window completed, drained backlog count and the post-TEARDOWN
-  observation packet count. No raw audio, packets, transcripts, keys or identifiers are logged.
+  standardDebug experiment gate (A1/B0/B1, plus A1 different-phrase and no-input controls).
+  `MIC_REQUEST` records mode, phrase id (debug only), entry, consumption and rejection
+  reason; `MIC_SETUP` records stream type, format, transport class, elapsed milliseconds,
+  echo booleans and a response summary (`response=streams=[type[:status],…] rootStatus=…`,
+  or `streams=missing`/`streams=invalid`/`root=empty`/`root=invalid`; never stream
+  connection IDs, ports, addresses or raw payload); `MIC_RX` records authentication,
+  decoding, loss, source/framing rejection, sample and packet counts, first-packet/first-PCM
+  milliseconds and coarse peak/RMS level; `MIC_VR_WRITE` records frame/queue/drop/tail
+  counters and write result class; `MIC_NO_INPUT` records the no-input control stop reason
+  and elapsed milliseconds; `MIC_END` records stop reason, whether release was expected,
+  release result, whether the full post-TEARDOWN observation window completed, drained
+  backlog count and the post-TEARDOWN observation packet count. No raw audio, packets,
+  transcripts, keys or identifiers are logged.
 - `POWER` notes record screen-off, screen-on, unlock and Doze transitions while
   streaming: interactive, keyguard locked/secure, Doze and battery-optimization
   exemption flags only. `STREAM_END_SCREEN_OFF afterScreenOffMs=…` marks a stream

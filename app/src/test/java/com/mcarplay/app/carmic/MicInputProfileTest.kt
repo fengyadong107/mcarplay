@@ -108,6 +108,7 @@ class MicInputProfileTest {
         assertEquals(65536 - 32676, ok.peerDataPort)
         assertTrue(ok.echoType && ok.echoInput && ok.echoFormat && ok.echoConnectionId && ok.echoStreamId && ok.echoDataPort)
         assertFalse(ok.summary().contains("32676"))
+        assertTrue(ok.summary().contains("response=streams=[100:0] rootStatus=0"))
 
         val wrongFormat =
             mapOf(
@@ -140,6 +141,19 @@ class MicInputProfileTest {
         assertFalse(noMatch.accepted)
         assertEquals("no-matching-stream", noMatch.reason)
         assertTrue(noMatch.allocated)
+        assertTrue(noMatch.summary().contains("response=streams=[107] rootStatus=0"))
+
+        val emptyStreams = mapOf("status" to 0L, "streams" to emptyList<Any>())
+        val empty = MicInputProfileSelector.assessSetupResponse(profile, 42L, emptyStreams)
+        assertFalse(empty.accepted)
+        assertEquals("no-matching-stream", empty.reason)
+        assertFalse(empty.allocated)
+        assertTrue(empty.summary().contains("response=streams=[] rootStatus=0"))
+
+        val missingStreams = mapOf("status" to 0L)
+        val missing = MicInputProfileSelector.assessSetupResponse(profile, 42L, missingStreams)
+        assertEquals("no-matching-stream", missing.reason)
+        assertTrue(missing.summary().contains("response=streams=missing rootStatus=0"))
     }
 
     @Test

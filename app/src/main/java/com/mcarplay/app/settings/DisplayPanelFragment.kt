@@ -388,7 +388,8 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         CarMicExperiment.entries.forEach { mode ->
             val summary =
                 when {
-                    mode.isInjection -> "点击授权；下一次 0x10024 后 100ms 注入固定短句"
+                    mode.isNoInput -> "点击授权；下一次 0x10024 不注入，语音态退出后导出"
+                    mode.isInjection -> "点击授权；下一次 0x10024 后 100ms 注入「${mode.phraseText}」"
                     mode.isImmediateInput -> "点击授权并立即 SETUP 输入流（只收不写 9242）"
                     else -> "点击授权；下一次 0x10024 起输入流（只收不写 9242）"
                 }
@@ -431,9 +432,14 @@ class DisplayPanelFragment : SettingsPanelFragment() {
 
     private fun carMicSteps(mode: CarMicExperiment): String =
         when {
-            mode.isInjection ->
+            mode.isNoInput ->
                 "1. 车机 CarWith 麦克风来源选「车机」，手机附近保持安静。\n" +
                     "2. 点击「确定并开始」后 30 秒内，在车机点一次语音入口（触发 0x10024，超时自动失效）。\n" +
+                    "3. 本轮不注入任何音频；语音态退出（或 8 秒超时）后自动结束并导出诊断报告。"
+            mode.isInjection ->
+                "1. 车机 CarWith 麦克风来源选「车机」，手机附近保持安静。\n" +
+                    "2. 点击「确定并开始」后 30 秒内，在车机点一次语音入口（触发 0x10024），" +
+                    "随后注入内置短句「${mode.phraseText}」。\n" +
                     "3. 注入结束后自动停止并导出诊断报告。"
             mode.isImmediateInput ->
                 "1. 确认已正常连接车机并投屏，无通话占用。\n" +

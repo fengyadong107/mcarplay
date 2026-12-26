@@ -5,17 +5,22 @@ import com.mcarplay.app.carlife.CarLifeProtocol
 
 internal enum class CarMicExperiment(
     val label: String,
+    val phraseId: String? = null,
+    val phraseText: String? = null,
 ) {
-    A1("A1 调试短句注入"),
-    A1_PREPARED("A1 + 0x18072 准备应答"),
-    A1_DONE("A1 + 0x58009 结束帧"),
+    A1("A1 调试短句注入", "a1_phrase", "今天天气怎么样"),
+    A1_PREPARED("A1 + 0x18072 准备应答", "a1_phrase", "今天天气怎么样"),
+    A1_DONE("A1 + 0x58009 结束帧", "a1_phrase", "今天天气怎么样"),
+    A1_OTHER("A1 不同短句（对照）", "a1_other", "现在几点了"),
+    A1_NO_INPUT("A1 无输入（对照）"),
     B0_107("B0 107 输入流（立即）"),
     B0_100("B0 100 输入流（立即）"),
     B1_107("B1 107（等 0x10024）"),
     B1_100("B1 100（等 0x10024）"),
     ;
 
-    val isInjection: Boolean get() = this == A1 || this == A1_PREPARED || this == A1_DONE
+    val isInjection: Boolean get() = phraseId != null
+    val isNoInput: Boolean get() = this == A1_NO_INPUT
     val isImmediateInput: Boolean get() = this == B0_107 || this == B0_100
     val inputRoute: MicInputRoute?
         get() =

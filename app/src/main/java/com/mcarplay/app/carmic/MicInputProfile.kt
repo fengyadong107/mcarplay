@@ -36,10 +36,12 @@ data class MicSetupAssessment(
     val echoConnectionId: Boolean,
     val echoStreamId: Boolean,
     val echoDataPort: Boolean,
+    val responseSummary: String = "",
 ) {
     fun summary(): String =
         "accepted=$accepted reason=$reason allocated=$allocated echoType=$echoType echoInput=$echoInput " +
-            "echoFormat=$echoFormat echoId=$echoConnectionId echoStreamId=$echoStreamId echoDataPort=$echoDataPort"
+            "echoFormat=$echoFormat echoId=$echoConnectionId echoStreamId=$echoStreamId echoDataPort=$echoDataPort" +
+            responseSummary.takeIf { it.isNotEmpty() }?.let { " response=$it" }.orEmpty()
 }
 
 internal data class MicSetupHttpResult(
@@ -148,8 +150,9 @@ internal object MicInputProfileSelector {
         connectionId: Long,
         root: Map<*, *>?,
     ): MicSetupAssessment {
-        if (root == null) return rejected("invalid-root", allocated = false)
+        if (root == null) return rejected("invalid-root", allocated = false, responseSummary = "root=none")
         val entries = (root["streams"] as? List<*>).orEmpty().filterIsInstance<Map<*, *>>()
+        val responseSummary = summarizeResponse(root, entries)
         val allocated =
             entries.any { entry ->
                 (portValue(entry["dataPort"]) ?: 0) > 0 ||
@@ -157,48 +160,56 @@ internal object MicInputProfileSelector {
                     entry["streamID"] != null
             }
         if (root.containsKey("status")) {
-            val rootStatus = integral(root["status"]) ?: return rejected("root-status", allocated, entries.isNotEmpty())
-            if (rootStatus != 0L) return rejected("root-status", allocated, entries.isNotEmpty())
+            val rootStatus =
+                integral(root["status"])
+                    ?: return rejected("root-status", allocated, entries.isNotEmpty(), responseSummary)
+            if (rootStatus != 0L) return rejected("root-status", allocated, entries.isNotEmpty(), responseSummary)
         }
         val matching = entries.filter { integral(it["type"]) == profile.streamType }
-        if (matching.isEmpty()) return rejected("no-matching-stream", allocated, entries.isNotEmpty())
-        if (matching.size != 1) return rejected("multiple-matching-streams", allocated = true)
+        if (matching.isEmpty()) return rejected("no-matching-stream", allocated, entries.isNotEmpty(), responseSummary)
+        if (matching.size != 1) return rejected("multiple-matching-streams", allocated = true, responseSummary = responseSummary)
         val stream = matching.single()
         if (stream.containsKey("status")) {
-            val streamStatus = integral(stream["status"]) ?: return rejected("stream-status", allocated = true)
-            if (streamStatus != 0L) return rejected("stream-status", allocated = true)
+            val streamStatus =
+                integral(stream["status"])
+                    ?: return rejected("stream-status", allocated = true, responseSummary = responseSummary)
+            if (streamStatus != 0L) return rejected("stream-status", allocated = true, responseSummary = responseSummary)
         }
         val echoType = stream["type"] != null
         val echoInput = stream["input"] != null
-        if (echoInput && !isInputTrue(stream["input"])) return rejected("input-mismatch", true)
+        if (echoInput && !isInputTrue(stream["input"])) {
+            return rejected("input-mismatch", true, responseSummary = responseSummary)
+        }
         val echoFormat = stream["audioFormat"] != null
         if (echoFormat && integral(stream["audioFormat"]) != profile.formatBit) {
-            return rejected("format-mismatch", true)
+            return rejected("format-mismatch", true, responseSummary = responseSummary)
         }
         val echoConnectionId = stream["streamConnectionID"] != null
         if (echoConnectionId) {
             val id = integral(stream["streamConnectionID"])
-            if (id != connectionId) return rejected("connection-id-mismatch", true)
+            if (id != connectionId) return rejected("connection-id-mismatch", true, responseSummary = responseSummary)
         } else if (profile.route == MicInputRoute.SHARED_100) {
-            return rejected("missing-connection-id", true)
+            return rejected("missing-connection-id", true, responseSummary = responseSummary)
         }
         val echoStreamId = stream["streamID"] != null
         val streamId =
             if (echoStreamId) {
-                integral(stream["streamID"]) ?: return rejected("invalid-stream-id", true)
+                integral(stream["streamID"])
+                    ?: return rejected("invalid-stream-id", true, responseSummary = responseSummary)
             } else {
                 null
             }
         val echoDataPort = stream["dataPort"] != null
         val peerDataPort =
             if (echoDataPort) {
-                portValue(stream["dataPort"]) ?: return rejected("invalid-data-port", true)
+                portValue(stream["dataPort"])
+                    ?: return rejected("invalid-data-port", true, responseSummary = responseSummary)
             } else {
                 null
             }
         val audioType = stream["audioType"] as? String
         if (stream["audioType"] != null && !audioType.equals(profile.audioType, ignoreCase = true)) {
-            return rejected("audio-type-mismatch", true)
+            return rejected("audio-type-mismatch", true, responseSummary = responseSummary)
         }
         return MicSetupAssessment(
             accepted = true,
@@ -212,7 +223,27 @@ internal object MicInputProfileSelector {
             echoConnectionId = echoConnectionId,
             echoStreamId = echoStreamId,
             echoDataPort = echoDataPort,
+            responseSummary = responseSummary,
         )
+    }
+
+    private fun summarizeResponse(
+        root: Map<*, *>,
+        entries: List<Map<*, *>>,
+    ): String {
+        val streams =
+            when {
+                !root.containsKey("streams") -> "streams=missing"
+                root["streams"] !is List<*> -> "streams=invalid"
+                else ->
+                    entries.joinToString(prefix = "streams=[", postfix = "]") { entry ->
+                        val type = integral(entry["type"])?.toString() ?: "?"
+                        val status = integral(entry["status"])?.let { ":$it" }.orEmpty()
+                        "$type$status"
+                    }
+            }
+        val rootStatus = integral(root["status"])?.let { " rootStatus=$it" }.orEmpty()
+        return streams + rootStatus
     }
 
     fun assessSetupHttp(
@@ -224,7 +255,10 @@ internal object MicInputProfileSelector {
     ): MicSetupHttpResult {
         val base =
             if (root == null) {
-                rejected(if (bodyEmpty) "http-${httpStatus ?: "unknown"}" else "invalid-body")
+                rejected(
+                    if (bodyEmpty) "http-${httpStatus ?: "unknown"}" else "invalid-body",
+                    responseSummary = if (bodyEmpty) "root=empty" else "root=invalid",
+                )
             } else {
                 assessSetupResponse(profile, connectionId, root)
             }
@@ -302,6 +336,7 @@ internal object MicInputProfileSelector {
         reason: String,
         allocated: Boolean = false,
         anyStream: Boolean = false,
+        responseSummary: String = "",
     ): MicSetupAssessment =
         MicSetupAssessment(
             accepted = false,
@@ -315,5 +350,6 @@ internal object MicInputProfileSelector {
             echoConnectionId = false,
             echoStreamId = false,
             echoDataPort = false,
+            responseSummary = responseSummary,
         )
 }
