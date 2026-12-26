@@ -7,13 +7,14 @@ mcarplay `0.1.6-debug (1060000)`，`standard/debug`，Release 证书重签覆盖
 最新报告 `dc876a0b`，12 份报告对应 12 轮实验结束并各自动导出 1 份。车机型号与整车固件未在报告中确认。
 
 - `/info` 声明 `100/speechRecognition` input/output `0x20000040`，`107/speechRecognition` output `0x0` / input `0x10000010`。
-- B0_100 与 B1_100 两轮：SETUP `accepted=true allocated=true`，回显 type、连接 ID、dataPort；首个有效 PCM 103/117/78 ms。
+- B0_100 一轮与 B1_100 两轮：SETUP `accepted=true allocated=true`，回显 type、连接 ID、dataPort；首个有效 PCM 103/117/78 ms。
   收到 387/158/151 包，全部认证通过、0 解码错误，`silentPackets=0`，peak/rms 为 22303/803、6869/447、4843/350。
   TEARDOWN 200，3 秒观察窗 `observePeerPackets=0`。B1 两轮均在真实 `0x10024` 后约 25 ms 建流，语音模块退出时停止。
-  报告仅有整轮电平汇总，未验证静音与说话交替。
+  报告仅有整轮电平汇总，未验证静音与说话交替。B0_100 现场反馈可能在结束后退出互联界面；`MIC_END` 后仍有心跳和视频发送，
+  约 48 秒后才记录 `USER_STOP`（报告第 425、2864–2917 行）。供音与界面稳定性分开验收。
 - B0_107 两轮与 B1_107 两轮：请求 `107/OPUS/0x10000000/16kHz`，车机回 RTSP 200 但 `no-matching-stream allocated=false`
-  （应答 streams 为空），无 107 数据包；约 0.44–0.77 秒后控制通道被对端 reset，TEARDOWN type=107 失败并整链重连。
-  `107/PCM16/0x10` 未测；暂不为此再触发断链。
+  （旧报告不能区分 `streams` 缺失、为空或格式异常）。应答后约 0.44–0.77 秒事件通道 reset、控制通道 EOF，整链重连。
+  断链早于 `MIC_END`，不能排除补偿 TEARDOWN 的影响。`107/PCM16/0x10` 未测；两个 107 入口均已禁用。
 - A1 三轮、A1_PREPARED、A1_DONE：均在 `0x10024` 后约 100 ms 注入，49 帧 / 50176 字节，`failures=0`；
   发出 `0x18072` 与写入 `0x58009` 尾帧均成功。注入轮语音模块约 3.50–3.54 秒退出，随后约 0.63–0.68 秒媒体重新初始化；
   两次未注入的 `0x10024`（11:36:14、11:36:39）语音态约 3.07–3.08 秒，后面无紧邻的媒体重新初始化。

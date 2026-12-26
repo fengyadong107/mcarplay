@@ -263,6 +263,7 @@ internal object MicInputProfileSelector {
                 assessSetupResponse(profile, connectionId, root)
             }
         if (httpStatus == 200) {
+            // 200 中没有可确认的流，不能证明车机未分配资源。
             return MicSetupHttpResult(base, uncertain = !base.accepted)
         }
         if (httpStatus == null) {

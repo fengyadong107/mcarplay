@@ -22,6 +22,9 @@ internal enum class CarMicExperiment(
     val isInjection: Boolean get() = phraseId != null
     val isNoInput: Boolean get() = this == A1_NO_INPUT
     val isImmediateInput: Boolean get() = this == B0_107 || this == B0_100
+    val disabledReason: String?
+        get() = if (inputRoute == MicInputRoute.INDEPENDENT_107) "已禁用：实测 107 会拉断投屏，请改用 100" else null
+
     val inputRoute: MicInputRoute?
         get() =
             when (this) {

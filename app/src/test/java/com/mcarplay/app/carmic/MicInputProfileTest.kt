@@ -206,7 +206,21 @@ class MicInputProfileTest {
         val emptyOk = MicInputProfileSelector.assessSetupHttp(profile, 42L, 200, emptyMap<Any, Any>(), bodyEmpty = false)
         assertFalse(emptyOk.assessment.accepted)
         assertEquals("no-matching-stream", emptyOk.assessment.reason)
+        assertFalse(emptyOk.assessment.allocated)
         assertTrue(emptyOk.uncertain)
+
+        val emptyStreamsOk =
+            MicInputProfileSelector.assessSetupHttp(
+                profile,
+                42L,
+                200,
+                mapOf("status" to 0L, "streams" to emptyList<Any>()),
+                bodyEmpty = false,
+            )
+        assertFalse(emptyStreamsOk.assessment.accepted)
+        assertEquals("no-matching-stream", emptyStreamsOk.assessment.reason)
+        assertFalse(emptyStreamsOk.assessment.allocated)
+        assertTrue(emptyStreamsOk.uncertain)
 
         val invalidOk = MicInputProfileSelector.assessSetupHttp(profile, 42L, 200, null, bodyEmpty = false)
         assertFalse(invalidOk.assessment.accepted)
@@ -227,6 +241,22 @@ class MicInputProfileTest {
         val malformed500 = MicInputProfileSelector.assessSetupHttp(profile, 42L, 500, null, bodyEmpty = false)
         assertFalse(malformed500.assessment.accepted)
         assertTrue(malformed500.uncertain)
+    }
+
+    @Test
+    fun malformedSetup200DoesNotProveThatType100WasNotAllocated() {
+        val profile = MicInputProfileSelector.select(info, MicInputRoute.SHARED_100, opusAvailable = false)!!
+        val cases =
+            listOf(
+                mapOf("streams" to mapOf("type" to 100L, "dataPort" to 5000L)),
+                mapOf("streams" to listOf("invalid")),
+                mapOf("status" to "0"),
+            )
+        for (root in cases) {
+            val result = MicInputProfileSelector.assessSetupHttp(profile, 42L, 200, root, bodyEmpty = false)
+            assertFalse(root.toString(), result.assessment.accepted)
+            assertTrue(root.toString(), result.uncertain)
+        }
     }
 
     @Test

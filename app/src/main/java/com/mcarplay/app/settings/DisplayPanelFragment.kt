@@ -386,18 +386,25 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         carMicRefresh = refresh
         group.addRow(statusRow.onClick { carMicStatusRow?.setSummary(SessionController.carMicExperimentStatus()) })
         CarMicExperiment.entries.forEach { mode ->
+            val row = SettingRow(ctx).setTitle(mode.label)
+            val disabledReason = mode.disabledReason
+            if (disabledReason != null) {
+                row.setSummary(disabledReason)
+                row.isEnabled = false
+                row.isClickable = false
+                row.isFocusable = false
+                row.alpha = 0.6f
+                group.addRow(row)
+                return@forEach
+            }
             val summary =
                 when {
                     mode.isNoInput -> "点击授权；下一次 0x10024 不注入，语音态退出后导出"
                     mode.isInjection -> "点击授权；下一次 0x10024 后 100ms 注入「${mode.phraseText}」"
-                    mode.isImmediateInput -> "点击授权并立即 SETUP 输入流（只收不写 9242）"
+                    mode.isImmediateInput -> "确认后立即收音，最长 30 秒（不写 9242）"
                     else -> "点击授权；下一次 0x10024 起输入流（只收不写 9242）"
                 }
-            group.addRow(
-                SettingRow(ctx).setTitle(mode.label).setSummary(summary).onClick {
-                    showCarMicSteps(mode)
-                },
-            )
+            group.addRow(row.setSummary(summary).onClick { showCarMicSteps(mode) })
         }
         group.addRow(
             SettingRow(ctx).setTitle("停止实验").setSummary("清除授权并撤销当前输入/注入").onClick {
@@ -445,7 +452,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
                 "1. 确认已正常连接车机并投屏，无通话占用。\n" +
                     "2. 点击「确定并开始」后立即建立输入流（只接收解码，不写 9242）。\n" +
                     "3. 车内安静 2 秒，再靠近车机麦克风说几句话。\n" +
-                    "4. 结束后自动停止并导出诊断报告，也可点「停止实验」提前结束。"
+                    "4. 独立收音最长 30 秒，可点「停止实验」提前结束。停止后自动导出诊断报告。"
             else ->
                 "1. 确认投屏视频正常，车机 CarWith 麦克风来源选「车机」。\n" +
                     "2. 点击「确定并开始」后 30 秒内，在车机点一次语音入口（触发 0x10024，超时自动失效）。\n" +

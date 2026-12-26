@@ -3,12 +3,15 @@ package com.mcarplay.app.carmic
 import android.app.Application
 import android.net.Network
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest
+import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.carlife.CarLifeChannel
 import com.mcarplay.app.carlife.CarLifeChannelConnector
 import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeStateMachine
 import com.mcarplay.app.iap2.Iap2SenderSession
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -18,13 +21,11 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.net.InetAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class CarMicExperimentTest {
@@ -145,7 +146,7 @@ class CarMicExperimentTest {
         busy = true
         controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
         assertTrue(logs.any { it.contains("entry=0x10024 accepted=false reason=call-busy") })
-        assertFalse(controller.startImmediate(MicInputRoute.INDEPENDENT_107))
+        assertFalse(controller.startImmediate(MicInputRoute.SHARED_100))
         assertTrue(logs.any { it.contains("entry=user accepted=false reason=call-busy") })
     }
 
@@ -176,7 +177,9 @@ class CarMicExperimentTest {
         assertNull(gate.armedMode())
         assertFalse(controller.startImmediate(MicInputRoute.INDEPENDENT_107))
         assertNull(gate.armedMode())
-        assertTrue(logs.any { it.contains("entry=user accepted=false reason=no-client") })
+        assertTrue(logs.any { it.contains("mode=B0_107 entry=user accepted=false reason=107-disabled") })
+        assertFalse(controller.startImmediate(MicInputRoute.SHARED_100))
+        assertTrue(logs.any { it.contains("mode=B0_100 entry=user accepted=false reason=no-client") })
         assertTrue(gate.arm(CarMicExperiment.B0_100))
         controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
         assertEquals(CarMicExperiment.B0_100, gate.armedMode())
@@ -244,6 +247,144 @@ class CarMicExperimentTest {
     }
 
     @Test
+    fun disabled107RouteRejectsImmediateAndArmedStarts() {
+        val logs = mutableListOf<String>()
+        val controller = newController(logs = logs)
+        assertFalse(controller.startImmediate(MicInputRoute.INDEPENDENT_107))
+        assertFalse(controller.arm(CarMicExperiment.B1_107))
+        assertTrue(logs.any { it.contains("mode=B0_107 entry=user accepted=false reason=107-disabled") })
+        assertTrue(logs.any { it.contains("mode=B1_107 entry=arm accepted=false reason=107-disabled") })
+        assertTrue(controller.statusText().contains("107 会拉断投屏"))
+        assertTrue(controller.statusText().contains("已禁用"))
+        assertTrue(controller.arm(CarMicExperiment.B1_100))
+    }
+
+    @Test
+    fun b0IgnoresVoiceExitDuringPreflightAndSendsOneSetup() {
+        LoopbackClient(recordAccepted = true).use { loop ->
+            loop.peer.reply = { it.respond(400) }
+            val finished = CountDownLatch(1)
+            lateinit var controller: CarMicExperimentController
+            controller =
+                newController(
+                    client = { loop.client },
+                    sharedSecret = { ByteArray(32) },
+                    network = {
+                        controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 1)))
+                        controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 0)))
+                        testNetwork()
+                    },
+                    onRunFinished = { _, _ -> finished.countDown() },
+                )
+            assertTrue(controller.startImmediate(MicInputRoute.SHARED_100))
+            assertEquals("SETUP", loop.peer.next()?.method)
+            assertTrue(finished.await(2, TimeUnit.SECONDS))
+            assertTrue(controller.statusText(), controller.statusText().contains("blocked=none"))
+            assertNull("明确拒绝不补偿、不重试", loop.peer.next(100))
+        }
+    }
+
+    @Test
+    fun b0StillHonorsExplicitStopsAndCallsDuringPreflight() {
+        LoopbackClient(recordAccepted = true).use { loop ->
+            var busy = false
+            lateinit var interrupt: () -> Unit
+            val controller =
+                newController(
+                    client = { loop.client },
+                    sharedSecret = { ByteArray(32) },
+                    network = {
+                        interrupt()
+                        testNetwork()
+                    },
+                    callBusy = { busy },
+                )
+            val stops =
+                listOf<() -> Unit>(
+                    { controller.stopAll("user-stop") },
+                    { controller.stopAll("control-channel-closed") },
+                    { controller.resetForNewSession() },
+                    { controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END) },
+                    { busy = true },
+                )
+            for (stop in stops) {
+                interrupt = stop
+                assertFalse(controller.startImmediate(MicInputRoute.SHARED_100))
+                assertTrue(controller.statusText(), controller.statusText().contains("active=none"))
+            }
+            assertNull(loop.peer.next(100))
+        }
+    }
+
+    @Test
+    fun ambiguousSetup200TearsDownOnly100AndKeepsItsLeaseUntilDisconnect() {
+        LoopbackClient(recordAccepted = true).use { loop ->
+            val mutex = MicType100Mutex()
+            val finished = CountDownLatch(1)
+            val logs = java.util.Collections.synchronizedList(mutableListOf<String>())
+            loop.peer.reply = { request ->
+                if (request.method == "SETUP") {
+                    request.respond(200, BinaryPlist.encode(mapOf("status" to 0L, "streams" to emptyList<Any>())))
+                } else {
+                    request.respond(200)
+                }
+            }
+            val controller =
+                newController(
+                    logs = logs,
+                    client = { loop.client },
+                    sharedSecret = { ByteArray(32) },
+                    network = { testNetwork() },
+                    type100Mutex = mutex,
+                    onRunFinished = { _, _ -> finished.countDown() },
+                )
+            assertTrue(controller.startImmediate(MicInputRoute.SHARED_100))
+            assertEquals("SETUP", loop.peer.next()?.method)
+            assertTrue(finished.await(6, TimeUnit.SECONDS))
+            val teardown = loop.peer.next(100)
+            assertEquals("TEARDOWN", teardown?.method)
+            assertArrayEquals(MicInputProfileSelector.teardownBody(100L), teardown!!.body)
+            assertTrue(logs.any { "MIC_END" in it && "remoteRelease=ok" in it && "observeComplete=true" in it })
+            assertTrue(controller.statusText(), controller.statusText().contains("blocked=SETUP_UNKNOWN"))
+            assertNull(mutex.tryAcquirePlayback())
+            assertFalse(controller.startImmediate(MicInputRoute.SHARED_100))
+            assertNull("不重复释放或重新建流", loop.peer.next(100))
+            loop.client.close()
+            controller.onAirPlayConnectionRetired()
+            assertFalse(mutex.isInputBusy())
+        }
+    }
+
+    @Test
+    fun b0IgnoresVoiceModuleExitButB1Stops() {
+        LoopbackClient().use { loop ->
+            val client = loop.client
+            val epoch = client.connectionGeneration
+            val b0Logs = mutableListOf<String>()
+            val b0 = newController(logs = b0Logs, client = { client })
+            val b0Session = idleInputSession(pcm100(), epoch, null, log = { b0Logs += it })
+            field(CarMicExperimentController::class.java, "activeMode").set(b0, CarMicExperiment.B0_100)
+            field(CarMicExperimentController::class.java, "inputSession").set(b0, b0Session)
+            b0.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 1)))
+            b0.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 0)))
+            assertTrue(b0Logs.any { it.contains("VOICE_MODULE exit ignored active=B0_100") })
+            assertFalse(b0Logs.any { it.contains("停止请求") && it.contains("voice-exit") })
+            assertTrue(b0.statusText().contains("active=B0_100"))
+            b0.onVoiceCommand(CarLifeProtocol.MD_MIC_END)
+            assertTrue(b0Logs.any { it.contains("停止请求") && it.contains("recognition-end") })
+
+            val b1Logs = mutableListOf<String>()
+            val b1 = newController(logs = b1Logs, client = { client })
+            val b1Session = idleInputSession(pcm100(), epoch, null, log = { b1Logs += it })
+            field(CarMicExperimentController::class.java, "activeMode").set(b1, CarMicExperiment.B1_100)
+            field(CarMicExperimentController::class.java, "inputSession").set(b1, b1Session)
+            b1.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 1)))
+            b1.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 0)))
+            assertTrue(b1Logs.any { it.contains("停止请求") && it.contains("voice-exit") })
+        }
+    }
+
+    @Test
     fun releaseFailureKeepsType100LeaseUntilOriginalConnectionRetires() {
         LoopbackClient().use { loop ->
             val client = loop.client
@@ -257,7 +398,7 @@ class CarMicExperimentTest {
             assertTrue(controller.statusText(), controller.statusText().contains("blocked=RELEASE_UNKNOWN"))
             assertTrue(mutex.isInputBusy())
             assertNull(mutex.tryAcquirePlayback())
-            assertFalse(controller.arm(CarMicExperiment.B1_107))
+            assertFalse(controller.arm(CarMicExperiment.B1_100))
             controller.resetForNewSession()
             assertTrue(controller.statusText().contains("blocked=RELEASE_UNKNOWN"))
             assertTrue(mutex.isInputBusy())
@@ -574,26 +715,6 @@ class CarMicExperimentTest {
     fun inputPreflightRequiresActiveSessionAndB1FormalVideoAndChannels() {
         LoopbackClient().use { loop ->
             val client = loop.client
-            field(AirPlayClient::class.java, "negotiatedInfo").set(
-                client,
-                mapOf(
-                    "audioFormats" to
-                        listOf(
-                            mapOf(
-                                "type" to 107L,
-                                "audioType" to "speechRecognition",
-                                "audioInputFormats" to 0x10L,
-                                "audioOutputFormats" to 0L,
-                            ),
-                            mapOf(
-                                "type" to 100L,
-                                "audioType" to "speechRecognition",
-                                "audioInputFormats" to 0x40L,
-                                "audioOutputFormats" to 0x40L,
-                            ),
-                        ),
-                ),
-            )
             var carLifeSession: CarLifeSession? = null
             val controller =
                 newController(
@@ -709,6 +830,16 @@ class CarMicExperimentTest {
             decodeRateHz = 16_000,
         )
 
+    private fun pcm100() =
+        MicInputProfile(
+            route = MicInputRoute.SHARED_100,
+            audioType = "speechRecognition",
+            formatBit = 0x40L,
+            codec = MicInputCodec.PCM16,
+            clockRateHz = 24_000,
+            decodeRateHz = 24_000,
+        )
+
     private fun failedEndInfo() =
         MicInputEndInfo(
             mode = "107",
@@ -810,13 +941,10 @@ class CarMicExperimentTest {
         return ctor.newInstance()
     }
 
-    private class LoopbackClient : Closeable {
-        private val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
-        private val accepted = AtomicReference<Socket?>()
-        private val acceptThread =
-            thread(isDaemon = true, name = "carmic-test-peer") {
-                runCatching { accepted.set(server.accept()) }
-            }
+    private inner class LoopbackClient(
+        recordAccepted: Boolean = false,
+    ) : Closeable {
+        val peer = AirPlayRecordLifecycleTest.Peer()
         val client: AirPlayClient
 
         init {
@@ -826,7 +954,7 @@ class CarMicExperimentTest {
                     passphrase = "",
                     channel = 0,
                     securityType = 0,
-                    airPlayPort = server.localPort,
+                    airPlayPort = peer.port,
                     deviceIdentifier = null,
                     publicKey = null,
                     sourceVersion = null,
@@ -834,13 +962,32 @@ class CarMicExperimentTest {
                 )
             client = AirPlayClient(endpoint, log = {})
             check(client.reconnect()) { "loopback reconnect failed" }
+            field(AirPlayClient::class.java, "recordAccepted").set(client, recordAccepted)
+            field(AirPlayClient::class.java, "negotiatedInfo").set(
+                client,
+                mapOf(
+                    "audioFormats" to
+                        listOf(
+                            mapOf(
+                                "type" to 107L,
+                                "audioType" to "speechRecognition",
+                                "audioInputFormats" to 0x10L,
+                                "audioOutputFormats" to 0L,
+                            ),
+                            mapOf(
+                                "type" to 100L,
+                                "audioType" to "speechRecognition",
+                                "audioInputFormats" to 0x40L,
+                                "audioOutputFormats" to 0x40L,
+                            ),
+                        ),
+                ),
+            )
         }
 
         override fun close() {
             runCatching { client.close() }
-            runCatching { accepted.get()?.close() }
-            runCatching { server.close() }
-            acceptThread.join(1_000)
+            peer.close()
         }
     }
 }

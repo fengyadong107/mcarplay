@@ -85,6 +85,9 @@ internal class CarMicExperimentController(
     private val lock = Any()
     private val routeToken = AtomicLong()
     private val revokeVersion = AtomicLong()
+
+    // B0 预检时尚无 activeMode，只跟踪能撤销独立输入的停止事件。
+    private var b0StartVersion = 0L
     private val random = SecureRandom()
     private val voiceModuleTracker = MicVoiceModuleTracker()
     private val input100Leases = HashMap<Long, InputLease>()
@@ -147,6 +150,15 @@ internal class CarMicExperimentController(
         return blockedReason
     }
 
+    private fun rejectDisabled107(
+        mode: CarMicExperiment,
+        entry: String,
+    ): Boolean {
+        lastResult = mode.disabledReason ?: return false
+        log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=$entry accepted=false reason=107-disabled")
+        return true
+    }
+
     fun onAirPlayConnectionRetired() {
         reconcileConnectionState()
     }
@@ -170,6 +182,7 @@ internal class CarMicExperimentController(
             lastResult = "输入流已 BLOCKED：$blocked"
             return false
         }
+        if (rejectDisabled107(mode, "arm")) return false
         if (callBusy()) {
             lastResult = "拒绝：call-busy"
             log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=arm accepted=false reason=call-busy")
@@ -186,6 +199,7 @@ internal class CarMicExperimentController(
             lastResult = "不可用：仅 standardDebug"
             return false
         }
+        val expectedRevoke = synchronized(lock) { b0StartVersion }
         if (activeMode != null) {
             lastResult = "已有实验进行中：${activeMode?.name}"
             return false
@@ -200,12 +214,12 @@ internal class CarMicExperimentController(
                 MicInputRoute.INDEPENDENT_107 -> CarMicExperiment.B0_107
                 MicInputRoute.SHARED_100 -> CarMicExperiment.B0_100
             }
+        if (rejectDisabled107(mode, "user")) return false
         if (callBusy()) {
             lastResult = "拒绝：call-busy"
             log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=user accepted=false reason=call-busy")
             return false
         }
-        val expectedRevoke = revokeVersion.get()
         voiceModuleTracker.reset()
         if (!gate.armAndConsume(mode)) return false
         val prep = prepareInput(route, formalCarLife = false)
@@ -230,13 +244,18 @@ internal class CarMicExperimentController(
         }
     }
 
+    private fun invalidateStartsLocked(fromVoiceModule: Boolean = false) {
+        val version = revokeVersion.incrementAndGet()
+        if (!fromVoiceModule) b0StartVersion = version
+    }
+
     fun stopAll(reason: String) {
         gate.clear()
         val currentRun: InjectionRun?
         val currentInput: CarMicInputSession?
         val hadActive: Boolean
         synchronized(lock) {
-            revokeVersion.incrementAndGet()
+            invalidateStartsLocked()
             currentRun = injectionRun
             currentInput = inputSession
             hadActive = currentRun != null || currentInput != null
@@ -255,7 +274,7 @@ internal class CarMicExperimentController(
         val currentRun: InjectionRun?
         val currentInput: CarMicInputSession?
         synchronized(lock) {
-            revokeVersion.incrementAndGet()
+            invalidateStartsLocked()
             currentRun = injectionRun
             currentInput = inputSession
             currentRun?.stop("session-reset", normal = false)
@@ -277,10 +296,7 @@ internal class CarMicExperimentController(
     }
 
     private fun onModuleStatus(modules: List<CarLifeProtocol.ModuleStatus>) {
-        val exited = voiceModuleTracker.onModuleStatus(modules)
-        if (!exited) return
-        log("CAR-MIC: VOICE_MODULE exit active=${activeMode?.name ?: "none"}")
-        revokeCurrent("voice-exit")
+        if (voiceModuleTracker.onModuleStatus(modules)) revokeCurrent("voice-exit", fromVoiceModule = true)
     }
 
     private fun onRecognition() {
@@ -290,6 +306,7 @@ internal class CarMicExperimentController(
             log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=immediate-only")
             return
         }
+        if (rejectDisabled107(armed, "0x10024")) return
         if (activeMode != null) {
             log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=busy")
             return
@@ -357,17 +374,25 @@ internal class CarMicExperimentController(
         revokeCurrent("recognition-end")
     }
 
-    private fun revokeCurrent(reason: String) {
+    private fun revokeCurrent(
+        reason: String,
+        fromVoiceModule: Boolean = false,
+    ) {
         val mode: CarMicExperiment?
         val run: InjectionRun?
         val session: CarMicInputSession?
         synchronized(lock) {
-            revokeVersion.incrementAndGet()
             mode = activeMode
+            if (fromVoiceModule && mode?.isImmediateInput == true) {
+                log("CAR-MIC: VOICE_MODULE exit ignored active=${mode.name}")
+                return
+            }
+            invalidateStartsLocked(fromVoiceModule)
             run = injectionRun
             session = inputSession
             if (mode?.isInjection == true || mode?.isNoInput == true) run?.stop(reason, normal = false)
         }
+        if (fromVoiceModule) log("CAR-MIC: VOICE_MODULE exit active=${mode?.name ?: "none"}")
         if (mode?.isInjection == true || mode?.isNoInput == true) {
             run?.writer?.close()
             return
@@ -660,7 +685,8 @@ internal class CarMicExperimentController(
                 lastResult = "拒绝：call-busy"
                 return false
             }
-            if (revokeVersion.get() != expectedRevoke) {
+            val startVersion = if (mode.isImmediateInput) b0StartVersion else revokeVersion.get()
+            if (startVersion != expectedRevoke) {
                 log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=$entry accepted=false reason=revoked")
                 lastResult = "已撤销：${mode.label}"
                 return false
