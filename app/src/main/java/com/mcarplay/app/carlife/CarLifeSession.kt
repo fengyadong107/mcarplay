@@ -857,7 +857,10 @@ class CarLifeSession(
         }
     }
 
-    internal fun openVoiceMicWriter(): MicVoiceWriter? {
+    internal fun openVoiceMicWriter(
+        authorized: () -> Boolean = { true },
+        onFirstPcmSent: () -> Unit = {},
+    ): MicVoiceWriter? {
         if (!running.get()) return null
         val activeConnector = connector ?: return null
         val socket = activeConnector.socket(CarLifeChannel.VOICE) ?: return null
@@ -868,15 +871,24 @@ class CarLifeSession(
                 if (existing.isWorkerAlive()) return null
                 voiceMicWriter = null
             }
+            var firstPcm = true
             val writer =
                 MicVoiceWriter(
                     output = socket.getOutputStream(),
                     encrypt = { cipher.encrypt(it) },
                     isValid = {
-                        running.get() &&
+                        authorized() &&
+                            running.get() &&
                             connector === activeConnector &&
                             activeConnector.socket(CarLifeChannel.VOICE) === socket &&
                             !socket.isClosed
+                    },
+                    onSent = { kind ->
+                        voiceObserver.onSent(kind)
+                        if (firstPcm && kind == CarLifeProtocol.VR_AUDIO_MIC_DATA) {
+                            firstPcm = false
+                            onFirstPcmSent()
+                        }
                     },
                     onWriteFailed = { reason -> onVoiceMicWriteFailed(activeConnector, socket, reason, timeout = false) },
                     onWriteTimeout = { reason -> onVoiceMicWriteFailed(activeConnector, socket, reason, timeout = true) },
@@ -929,7 +941,10 @@ class CarLifeSession(
                 connectionClosed(CarLifeChannel.COMMAND, socket)
                 false
             }
-        if (sent) log("CARLIFE: TX 0x18072 0B（麦克风准备应答，实验）")
+        if (sent) {
+            voiceObserver.onSent(CarLifeProtocol.HU_MIC_PREPARED)
+            log("CARLIFE: TX 0x18072 0B（麦克风准备应答，实验）")
+        }
         return sent
     }
 

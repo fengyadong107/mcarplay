@@ -118,6 +118,12 @@ test('readLogs hides a name declared in an older record wherever newer records r
   assert.equal((await api.readLogs({ deviceId: 'learn', contains: 'MIB3' })).lines.length, 0);
 });
 
+test('keeps microphone results but hides legacy stream identifiers', () => {
+  const line = 'MIC_OBSERVATION round=3 mode=C_100 item=recognition result=matched complete=false tx0x58001=25';
+  assert.equal(createRedactor()(line + ' connId=4938234 streamConnectionID=6117734'),
+    line + ' connId=<redacted> streamConnectionID=<redacted>');
+});
+
 test('matches the app redactor on names, identifiers and app constants', () => {
   const redact = createRedactor([], ['FamilyCar', 'CarPlay']);
   const names = redact('ssid=Private Family WiFi channel=48 security=2\njoining Private Family WiFi\n目标「Family Pad」\nFamily Pad disconnected\n连接 FamilyCar 失败');

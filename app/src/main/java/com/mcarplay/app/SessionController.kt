@@ -37,6 +37,7 @@ import com.mcarplay.app.carlife.CarWithSessionFlag
 import com.mcarplay.app.carlife.mapCarLifeTouch
 import com.mcarplay.app.carmic.CarMicExperiment
 import com.mcarplay.app.carmic.CarMicExperimentController
+import com.mcarplay.app.carmic.CarMicObservation
 import com.mcarplay.app.carmic.MicInputRoute
 import com.mcarplay.app.carmic.MicType100Mutex
 import com.mcarplay.app.compat.CompatibilityPrefs
@@ -602,11 +603,25 @@ object SessionController {
     }
 
     @Volatile
-    private var carMicFinishedListener: ((CarMicExperiment, String) -> Unit)? = null
+    private var carMicFinishedListener: (() -> Unit)? = null
 
-    internal fun setCarMicExperimentFinishedListener(listener: ((CarMicExperiment, String) -> Unit)?) {
+    private val carMicHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    internal fun setCarMicExperimentFinishedListener(listener: (() -> Unit)?) {
         carMicFinishedListener = listener
+        if (listener != null && pendingCarMicObservation() != null) listener()
     }
+
+    internal fun pendingCarMicObservation(): CarMicObservation? {
+        carMicController.expireAuthorization()
+        return carMicController.observations.pending
+    }
+
+    internal fun answerCarMicObservation(
+        round: Long,
+        index: Int,
+        code: String,
+    ): Boolean = carMicController.observations.answer(round, index, code)
 
     private val carMicController: CarMicExperimentController by lazy {
         CarMicExperimentController(
@@ -624,7 +639,9 @@ object SessionController {
             type100Mutex = carMicType100Mutex,
             isPlayback100Running = { audioSender?.isRunning == true && activeAudioProfile?.streamType == 100L },
             callBusy = { callAudioBusy() },
-            onRunFinished = { mode, result -> carMicFinishedListener?.invoke(mode, result) },
+            onRunFinished = { _, _ ->
+                carMicHandler.post { carMicFinishedListener?.invoke() }
+            },
         )
     }
 
@@ -634,9 +651,13 @@ object SessionController {
 
     internal fun startCarMicB0(route: MicInputRoute): Boolean = carMicController.startImmediate(route)
 
-    internal fun stopCarMicExperiment() = carMicController.stopAll("user-stop")
+    internal fun stopCarMicExperiment(leavingPage: Boolean = false) {
+        carMicController.stopAll(if (leavingPage) "page-left" else "user-stop")
+    }
 
-    internal fun carMicExperimentStatus(): String = carMicController.statusText()
+    internal fun carMicExperimentStatus(): String = carMicController.panelStatus()
+
+    internal fun carMicExperimentInProgress(): Boolean = carMicController.inProgress()
 
     /** 本次会话是否在车机侧播放声音（由「启动连接」弹窗选择）。 */
     @Volatile

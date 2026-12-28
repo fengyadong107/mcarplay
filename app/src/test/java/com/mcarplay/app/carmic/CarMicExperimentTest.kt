@@ -3,10 +3,12 @@ package com.mcarplay.app.carmic
 import android.app.Application
 import android.net.Network
 import com.mcarplay.app.airplay.AirPlayClient
+import com.mcarplay.app.airplay.AirPlayCrypto
 import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest
 import com.mcarplay.app.airplay.BinaryPlist
 import com.mcarplay.app.carlife.CarLifeChannel
 import com.mcarplay.app.carlife.CarLifeChannelConnector
+import com.mcarplay.app.carlife.CarLifePayloadCipher
 import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
 import com.mcarplay.app.carlife.CarLifeStateMachine
@@ -20,8 +22,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -29,6 +37,20 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 class CarMicExperimentTest {
+    @Test
+    fun selectableModesSeparateLiveSpeechFromInjectionAndCaptureOnly() {
+        assertEquals(
+            listOf(CarMicExperiment.C_100, CarMicExperiment.A1, CarMicExperiment.B0_100),
+            CarMicExperiment.selectableModes,
+        )
+        assertEquals(listOf("今天天气怎么样"), CarMicExperiment.selectableModes.mapNotNull { it.phraseText })
+        assertEquals(MicInputRoute.SHARED_100, CarMicExperiment.C_100.inputRoute)
+        assertFalse(CarMicExperiment.C_100.isInjection)
+        assertFalse(CarMicExperiment.C_100.isImmediateInput)
+        assertTrue(CarMicExperiment.B0_100.isImmediateInput)
+        assertNotEquals(CarMicExperiment.A1.phraseId, CarMicExperiment.A1_OTHER.phraseId)
+    }
+
     @Test
     fun gateOnlyAllowsSupportedBuildsAndSingleUseWithinTtl() {
         var now = 1_000L
@@ -618,6 +640,37 @@ class CarMicExperimentTest {
     }
 
     @Test
+    fun triggerBeforeDeadlineDoesNotExpireWhileCheckingForCalls() {
+        var now = 0L
+        val gate = CarMicExperimentGate(buildSupported = { true }, clock = { now })
+        val logs = mutableListOf<String>()
+        var onCheck: () -> Boolean = { false }
+        val controller = newController(logs = logs, gate = gate, callBusy = { onCheck() })
+        assertTrue(controller.arm(CarMicExperiment.C_100))
+        now = CarMicExperimentGate.TTL_MS - 1
+        onCheck = {
+            now += 5
+            controller.expireAuthorization()
+            true
+        }
+        controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+        assertTrue(logs.single { "MIC_RESULT" in it }.contains("reason=call-busy"))
+        assertTrue(controller.observations.answer(controller.observations.pending!!.round, 0, "skipped"))
+
+        onCheck = { false }
+        assertTrue(controller.arm(CarMicExperiment.C_100))
+        onCheck = {
+            controller.stopAll("user-stop")
+            onCheck = { false }
+            assertTrue(controller.arm(CarMicExperiment.A1))
+            true
+        }
+        controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+        assertEquals(CarMicExperiment.A1, gate.armedMode())
+        assertNull(controller.observations.pending)
+    }
+
+    @Test
     fun oldRecognitionCannotConsumeNewAuthorizationAfterStopAndRearm() {
         val logs = java.util.Collections.synchronizedList(mutableListOf<String>())
         val blockCallBusy = AtomicBoolean(false)
@@ -729,13 +782,14 @@ class CarMicExperimentTest {
                     "prepareInput",
                     MicInputRoute::class.java,
                     java.lang.Boolean.TYPE,
+                    java.lang.Boolean.TYPE,
                 )
 
             fun reason(
                 route: MicInputRoute,
                 formal: Boolean,
             ): String {
-                val prep = prepare.invoke(controller, route, formal)
+                val prep = prepare.invoke(controller, route, formal, false)
                 val context = field(prep.javaClass, "context").get(prep)
                 return if (context != null) "ok" else field(prep.javaClass, "reason").get(prep) as String
             }
@@ -747,15 +801,9 @@ class CarMicExperimentTest {
             val connectors = mutableListOf<CarLifeChannelConnector>()
 
             fun formalSession(): CarLifeSession {
-                val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
                 val connector = CarLifeChannelConnector(connect = { Socket() })
-                connector.connectAll(timeoutMs = 100)
                 connectors += connector
-                field(CarLifeSession::class.java, "connector").set(session, connector)
-                (field(CarLifeSession::class.java, "running").get(session) as AtomicBoolean).set(true)
-                val stateMachine = field(CarLifeSession::class.java, "stateMachine").get(session)
-                field(CarLifeStateMachine::class.java, "state").set(stateMachine, CarLifeStateMachine.State.VIDEO_RUNNING)
-                return session
+                return videoSession(connector)
             }
             try {
                 val session = formalSession()
@@ -778,8 +826,251 @@ class CarMicExperimentTest {
         }
     }
 
+    @Test
+    fun c100WritesResampledEncryptedAudioOnceAndAsksAboutRecognitionAfterVoiceExit() {
+        LiveMicRound().use { round ->
+            val controller = round.controller
+            val writer = round.startWithPcm(packets = 2)
+            var acceptedAtExit: Boolean? = null
+            round.onVoiceExit = { acceptedAtExit = writer.offerPcm(ByteArray(1024)) }
+            controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 1)))
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 0)))
+            assertEquals("记录语音退出时应已停写", false, acceptedAtExit)
+            val pending = round.checkStopped(writer, "voice-exit", valid = true)
+
+            val wire = round.voice.toByteArray()
+            val (length, _, kind) = CarLifeProtocol.decodeVideoHeader(wire.copyOfRange(0, 12))
+            assertEquals(0x58001, kind)
+            assertEquals(1040, length)
+            assertEquals(12 + length, wire.size)
+            val pcm = round.cipher.decrypt(wire.copyOfRange(12, wire.size))
+            assertEquals(1024, pcm.size)
+            // 两包各 20 ms，重采样后正负电平的分界应在第 320 个样本附近。
+            val samples = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            assertTrue(samples.get(300) > 15_000)
+            assertTrue(samples.get(340) < -15_000)
+
+            assertEquals(listOf("recognition", "reply"), pending.questions.map { it.key })
+            assertFalse(controller.arm(CarMicExperiment.C_100))
+            val answers = controller.observations
+            assertFalse(answers.answer(pending.round, 0, "matched"))
+            assertEquals(1, answers.pending!!.nextIndex)
+            assertTrue(answers.answer(pending.round, 1, "once"))
+            assertNull(answers.pending)
+            assertTrue(controller.arm(CarMicExperiment.C_100))
+        }
+    }
+
+    @Test
+    fun c100DropsPartialFrameOnMicEndAndDoesNotCountItAsRecognition() {
+        LiveMicRound().use { round ->
+            val writer = round.startWithPcm(packets = 1)
+            round.controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END)
+            val pending = round.checkStopped(writer, "recognition-end", valid = false)
+            assertEquals(0, round.voice.size())
+            assertEquals("interruption", pending.questions.single().key)
+            assertTrue(round.controller.observations.answer(pending.round, 0, "voice_ended"))
+        }
+    }
+
+    @Test
+    fun c100RevokedDuringPreflightDoesNotOpenOrReuseTheTicket() {
+        LiveMicRound().use { round ->
+            val controller = round.controller
+            round.duringPreflight = { controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END) }
+            assertTrue(controller.arm(CarMicExperiment.C_100))
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+            assertEquals(1, round.logs.count { "entry=0x10024 accepted=false reason=revoked" in it })
+            assertNull(round.loop.peer.next(100))
+            assertEquals(0, round.voice.size())
+            assertTrue(controller.statusText(), "armed=none active=none" in controller.statusText())
+        }
+    }
+
+    @Test
+    fun c100RejectsOpusOnlyWithoutOpeningAnInputStream() {
+        LiveMicRound(formats100 = 0x20000000L).use { round ->
+            assertTrue(round.controller.arm(CarMicExperiment.C_100))
+            round.controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+            assertTrue(round.logs.toString(), round.logs.any { "mode=C_100 valid=false reason=UNSUPPORTED" in it })
+            assertNull(round.loop.peer.next(100))
+            assertEquals(0, round.voice.size())
+        }
+    }
+
+    @Test
+    fun c100VoiceOpenFailureDoesNotSendSetupOrTeardownOrBlockTheConnection() {
+        LiveMicRound(failVoiceOpen = true).use { round ->
+            val controller = round.controller
+            assertTrue(controller.arm(CarMicExperiment.C_100))
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+            assertTrue(round.finished.await(2, TimeUnit.SECONDS))
+            assertNull(round.loop.peer.next(100))
+            assertEquals(0, round.voice.size())
+            assertFalse(round.mutex.isInputBusy())
+            assertTrue(controller.statusText(), "active=none blocked=none" in controller.statusText())
+            val result = round.logs.single { "MIC_RESULT" in it }
+            assertTrue(result, "mode=C_100 valid=false reason=setup-voice-unavailable releaseWarning=false" in result)
+            val pending = checkNotNull(controller.observations.pending)
+            assertTrue(controller.observations.answer(pending.round, 0, "skipped"))
+            assertTrue(controller.arm(CarMicExperiment.C_100))
+        }
+    }
+
+    private inner class LiveMicRound(
+        formats100: Long = 0x40L,
+        failVoiceOpen: Boolean = false,
+    ) : Closeable {
+        val loop = LoopbackClient(recordAccepted = true, formats100 = formats100)
+        val logs = CopyOnWriteArrayList<String>()
+        val voice = ByteArrayOutputStream()
+        val cipher = CarLifePayloadCipher(ByteArray(16) { it.toByte() })
+        var duringPreflight: () -> Unit = {}
+        var onVoiceExit: () -> Unit = {}
+        private val voiceSocket =
+            object : Socket() {
+                override fun getOutputStream(): ByteArrayOutputStream {
+                    if (failVoiceOpen) throw IOException("VOICE closed")
+                    return voice
+                }
+            }
+        private val connector = CarLifeChannelConnector(connect = { if (it == CarLifeChannel.VOICE.port) voiceSocket else Socket() })
+        private val session = videoSession(connector, cipher)
+        private val secret = ByteArray(32) { (it * 3).toByte() }
+        val mutex = MicType100Mutex()
+        val finished = CountDownLatch(1)
+        val controller =
+            newController(
+                log = { line ->
+                    logs += line
+                    if ("VOICE_MODULE exit active=C_100" in line) onVoiceExit()
+                },
+                client = { loop.client },
+                sharedSecret = { secret },
+                network = {
+                    duringPreflight()
+                    testNetwork()
+                },
+                carLife = { session },
+                type100Mutex = mutex,
+                opusSupported = { true },
+                onRunFinished = { mode, _ -> if (mode == CarMicExperiment.C_100) finished.countDown() },
+            )
+
+        fun startWithPcm(packets: Int): MicVoiceWriter {
+            loop.peer.reply = {}
+            assertTrue(controller.arm(CarMicExperiment.C_100))
+            assertNull(loop.peer.next(100))
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+            val setup = checkNotNull(loop.peer.next()) { logs.toString() }
+            assertEquals("SETUP", setup.method)
+            val root = BinaryPlist.parse(setup.body) as Map<*, *>
+            val stream = (root["streams"] as List<*>).single() as Map<*, *>
+            assertEquals(100L, stream["type"])
+            assertEquals("speechRecognition", stream["audioType"])
+            assertEquals(true, stream["input"])
+            assertEquals(0x40L, stream["audioFormat"])
+            assertEquals(480L, stream["spf"])
+            val port = (stream["dataPort"] as Long).toInt()
+            val key = MicRtpDecoder.deriveInputKey(secret, stream["streamConnectionID"] as Long)
+            val writer =
+                synchronized(checkNotNull(field(CarLifeSession::class.java, "voiceMicLock").get(session))) {
+                    field(CarLifeSession::class.java, "voiceMicWriter").get(session) as MicVoiceWriter
+                }
+            setup.respond(200, setup.body)
+            DatagramSocket().use { udp ->
+                val peer = InetAddress.getByName("127.0.0.1")
+                for (sequence in 1..packets) {
+                    val wire = pcmPacket(key, sequence)
+                    udp.send(DatagramPacket(wire, wire.size, peer, port))
+                }
+            }
+            // 等待计数更新后再撤销，避免在 output.write 返回前中止，误判为未成功写入。
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            val expectedFrames = packets * 320 / 512
+            while (System.nanoTime() < deadline) {
+                if (logs.any { "首个有效 PCM" in it } && writer.sentFrames() == expectedFrames) return writer
+                Thread.sleep(5)
+            }
+            error("未完成收音或写入 ${writer.statsSummary()} $logs")
+        }
+
+        fun checkStopped(
+            writer: MicVoiceWriter,
+            reason: String,
+            valid: Boolean,
+        ): CarMicObservation {
+            assertFalse(writer.offerPcm(ByteArray(1024)))
+            val teardown = checkNotNull(loop.peer.next()) { logs.toString() }
+            assertEquals("TEARDOWN", teardown.method)
+            assertEquals(mapOf("streams" to listOf(mapOf("type" to 100L))), BinaryPlist.parse(teardown.body))
+            assertTrue(writer.awaitStopped(500))
+            assertNull(controller.observations.pending)
+            assertTrue(mutex.isInputBusy())
+            teardown.respond(200)
+            assertTrue(finished.await(6, TimeUnit.SECONDS))
+            assertFalse(mutex.isInputBusy())
+            assertNull(loop.peer.next(100))
+            assertEquals(1, logs.count { "mode=C_100 entry=0x10024 accepted=true" in it })
+            val rx = logs.single { "MIC_RX" in it }
+            assertTrue(rx, "timingOrigin=request srcRate=24000 dstRate=16000" in rx)
+            assertTrue(rx, "authenticated=${if (valid) 2 else 1} " in rx)
+            val end = logs.single { "MIC_END" in it }
+            assertTrue(end, "remoteRelease=ok observeComplete=true" in end && "observePeerPackets=0" in end)
+            assertTrue(end, end.substringAfter("observeMs=").substringBefore(' ').toLong() >= 3_000L)
+            val pending = checkNotNull(controller.observations.pending) { logs.toString() }
+            assertEquals(CarMicExperiment.C_100, pending.mode)
+            val result = logs.single { "MIC_RESULT" in it }
+            assertTrue(result, "round=${pending.round} mode=C_100 valid=$valid reason=$reason releaseWarning=false" in result)
+            return pending
+        }
+
+        override fun close() {
+            controller.stopAll("cleanup")
+            connector.close()
+            loop.close()
+        }
+    }
+
+    private fun pcmPacket(
+        key: ByteArray,
+        sequence: Int,
+    ): ByteArray {
+        val header =
+            ByteBuffer
+                .allocate(12)
+                .put(0x80.toByte())
+                .put(100)
+                .putShort(sequence.toShort())
+                .putInt(sequence * 480)
+                .putInt(0x12345678)
+                .array()
+        val highByte = if (sequence == 1) 0x40 else 0xC0
+        val pcm = ByteArray(960) { if (it % 2 == 0) highByte.toByte() else 0 }
+        val nonce = AirPlayCrypto.nonce64(sequence.toLong())
+        val sealed = AirPlayCrypto.chachaSeal(key, nonce, pcm, header.copyOfRange(4, 12))
+        return header + sealed + nonce.copyOfRange(4, 12)
+    }
+
+    private fun videoSession(
+        connector: CarLifeChannelConnector,
+        cipher: CarLifePayloadCipher? = null,
+    ): CarLifeSession {
+        val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
+        connector.connectAll(timeoutMs = 100)
+        field(CarLifeSession::class.java, "connector").set(session, connector)
+        (field(CarLifeSession::class.java, "running").get(session) as AtomicBoolean).set(true)
+        val stateMachine = field(CarLifeSession::class.java, "stateMachine").get(session)
+        field(CarLifeStateMachine::class.java, "state").set(stateMachine, CarLifeStateMachine.State.VIDEO_RUNNING)
+        field(CarLifeStateMachine::class.java, "payloadCipher").set(stateMachine, cipher)
+        return session
+    }
+
     private fun newController(
         logs: MutableList<String> = mutableListOf(),
+        log: (String) -> Unit = { logs += it },
         client: () -> AirPlayClient? = { null },
         sharedSecret: () -> ByteArray? = { null },
         network: () -> Network? = { null },
@@ -793,7 +1084,7 @@ class CarMicExperimentTest {
         noInputTimeoutMs: Long = CarMicExperimentController.NO_INPUT_TIMEOUT_MS,
         onRunFinished: (CarMicExperiment, String) -> Unit = { _, _ -> },
     ) = CarMicExperimentController(
-        log = { logs += it },
+        log = log,
         client = client,
         sharedSecret = sharedSecret,
         network = network,
@@ -943,6 +1234,7 @@ class CarMicExperimentTest {
 
     private inner class LoopbackClient(
         recordAccepted: Boolean = false,
+        formats100: Long = 0x40L,
     ) : Closeable {
         val peer = AirPlayRecordLifecycleTest.Peer()
         val client: AirPlayClient
@@ -977,8 +1269,8 @@ class CarMicExperimentTest {
                             mapOf(
                                 "type" to 100L,
                                 "audioType" to "speechRecognition",
-                                "audioInputFormats" to 0x40L,
-                                "audioOutputFormats" to 0x40L,
+                                "audioInputFormats" to formats100,
+                                "audioOutputFormats" to formats100,
                             ),
                         ),
                 ),

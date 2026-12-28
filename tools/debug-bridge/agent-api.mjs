@@ -108,7 +108,7 @@ export function createRedactor(secrets = [], knownNames = []) {
         return stamp ? `${stamp} [wire payload omitted]` : '[wire payload omitted]';
       }
       line = line.replace(/authorization\s*[:=]\s*(?:Bearer|Basic)\s+[^\s]+/gi, 'Authorization=<redacted>');
-      line = line.replace(/(pass(?:word|phrase)?|psk|secret|token|authorization|privateKey|publicKey|aesKey|sessionKey|writeKey|readKey|seed|deviceId|androidId|serial(?:Number)?|pairingId|pairingIdentifier|identifier|authKey|userId|imei|imsi|cuid|nonce|signature|binding|receiverBinding|bindingId|capabilityDigest|environmentDigest|密码|密钥|配对码)["']?\s*[:=：]\s*(?:"[^"]*"|'[^']*'|[^\s,;；）}]+)/gi, '$1=<redacted>');
+      line = line.replace(/(pass(?:word|phrase)?|psk|secret|token|authorization|privateKey|publicKey|aesKey|sessionKey|writeKey|readKey|seed|deviceId|androidId|serial(?:Number)?|pairingId|pairingIdentifier|identifier|authKey|userId|imei|imsi|connId|streamConnectionID|cuid|nonce|signature|binding|receiverBinding|bindingId|capabilityDigest|environmentDigest|密码|密钥|配对码)["']?\s*[:=：]\s*(?:"[^"]*"|'[^']*'|[^\s,;；）}]+)/gi, '$1=<redacted>');
       line = line.replace(QUOTED_NETWORK, (_, key, value) => `${key}=${name(value)}`);
       line = line.replace(BARE_NETWORK, (_, key, value) => `${key}=${name(value)}`);
       line = line.replace(NAMED_PEER, (_, key, value) => `${key}=${name(value)}`);

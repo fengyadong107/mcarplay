@@ -134,6 +134,7 @@ class CarMicInputSessionTest {
     @Test
     fun clearRejectionSkipsTeardownButUncertainRejectionCompensatesOnce() {
         for (uncertain in listOf(false, true)) {
+            val events = mutableListOf<String>()
             val teardownCount = AtomicInteger()
             val finished = CountDownLatch(1)
             val session =
@@ -149,6 +150,7 @@ class CarMicInputSessionTest {
                         MicInputSetupOutcome("http-400", assessment, 1, uncertain)
                     },
                     teardown = { _, _ ->
+                        events += "teardown"
                         teardownCount.incrementAndGet()
                         true
                     },
@@ -156,11 +158,16 @@ class CarMicInputSessionTest {
                     log = {},
                     onFinished = { finished.countDown() },
                     observeMs = 20L,
+                    onCaptureStopped = {
+                        events += "stopped"
+                        error("stop callback failed")
+                    },
                 )
             assertTrue(session.start())
             assertTrue(finished.await(2, TimeUnit.SECONDS))
             val info = session.endInfo!!
             assertFalse(info.setupAccepted)
+            assertEquals(if (uncertain) listOf("stopped", "teardown") else listOf("stopped"), events)
             assertEquals(if (uncertain) 1 else 0, teardownCount.get())
             assertEquals(if (uncertain) "ok" else "skipped", info.remoteRelease)
             assertEquals(uncertain, info.setupUncertain)
@@ -424,6 +431,7 @@ class CarMicInputSessionTest {
     fun stopDuringSetupSkipsDecoderAndReleasesImmediately() {
         val setupEntered = CountDownLatch(1)
         val releaseSetup = CountDownLatch(1)
+        val events = mutableListOf<String>()
         val decoderCalls = AtomicInteger()
         val teardownCount = AtomicInteger()
         val finished = CountDownLatch(1)
@@ -441,11 +449,12 @@ class CarMicInputSessionTest {
                     MicInputSetupOutcome("200", accepted(), 1, false)
                 },
                 teardown = { _, _ ->
+                    events += "teardown"
                     teardownCount.incrementAndGet()
                     true
                 },
                 isValid = { true },
-                log = {},
+                log = { if ("停止请求" in it) events += "stop-log" },
                 onFinished = { finished.countDown() },
                 observeMs = 20L,
                 maxDurationMs = 5_000L,
@@ -453,12 +462,16 @@ class CarMicInputSessionTest {
                     decoderCalls.incrementAndGet()
                     PcmMicDecoder(16_000)
                 },
+                onCaptureStopped = { events += "stopped" },
             )
         assertTrue(session.start())
         assertTrue(setupEntered.await(2, TimeUnit.SECONDS))
         session.requestStop("user-stop")
+        session.requestStop("duplicate")
+        assertEquals(listOf("stopped", "stop-log"), events)
         releaseSetup.countDown()
         assertTrue(finished.await(2, TimeUnit.SECONDS))
+        assertEquals(listOf("stopped", "stop-log", "teardown"), events)
         assertEquals(0, decoderCalls.get())
         assertEquals(1, teardownCount.get())
         val info = session.endInfo!!
@@ -594,6 +607,130 @@ class CarMicInputSessionTest {
             } else {
                 assertTrue(info.stats, info.stats.contains("datagrams=0"))
             }
+        }
+    }
+
+    @Test
+    fun requestTimeIncludesSetupAndDefaultTimeBeginsAtReceive() {
+        for (request in listOf(0L, null)) {
+            val result = timedInput(1_499L, 2_000L, 2_499L, 3_000L, 3_499L, requestedAtMs = request)
+            assertEquals("done", result.info.reason)
+            assertEquals(5, result.deliveries)
+            assertEquals(1_600L, result.info.decodedSamples)
+            assertEquals(if (request == null) 999L else 1_499L, result.info.firstPcmMs)
+            val origin = if (request == null) "receive" else "request"
+            assertTrue(result.info.stats, "timingOrigin=$origin" in result.info.stats)
+            assertEquals(2, result.levels.size)
+            assertEquals("CAR-MIC: MIC_LEVEL samples=960 peakPct=0 rmsPct=0", result.levels.first())
+            val active = Regex("CAR-MIC: MIC_LEVEL samples=640 peakPct=[1-9][0-9] rmsPct=[1-9][0-9]")
+            assertTrue(result.levels.last(), active.matches(result.levels.last()))
+        }
+    }
+
+    @Test
+    fun expiredDuringSetupOrFirstDecodeNeverPublishesPcm() {
+        val setup = timedInput(1_501L, setupAtMs = 1_500L)
+        assertEquals("NO_RTP", setup.info.reason)
+        val decode = timedInput(1_500L)
+        assertEquals("NO_PCM", decode.info.reason)
+        for (result in listOf(setup, decode)) {
+            assertEquals(0, result.deliveries)
+            assertEquals(-1L, result.info.firstPcmMs)
+            assertEquals(0L, result.info.decodedSamples)
+            assertEquals("ok", result.info.remoteRelease)
+        }
+    }
+
+    @Test
+    fun lateSecondDecodeCannotRestartIdleOrExtendTotalBudget() {
+        val idle = timedInput(1_499L, 2_499L)
+        assertEquals("NO_RTP", idle.info.reason)
+        val total = timedInput(1_499L, 2_000L, maxDurationMs = 2_000L)
+        assertEquals("max-duration", total.info.reason)
+        for (result in listOf(idle, total)) {
+            assertEquals(1, result.deliveries)
+            assertEquals(1_499L, result.info.firstPcmMs)
+            assertEquals(320L, result.info.decodedSamples)
+        }
+    }
+
+    private data class TimedInput(
+        val info: MicInputEndInfo,
+        val deliveries: Int,
+        val levels: List<String>,
+    )
+
+    private fun timedInput(
+        vararg decodedAtMs: Long,
+        requestedAtMs: Long? = 0L,
+        setupAtMs: Long = 500L,
+        maxDurationMs: Long = 30_000L,
+    ): TimedInput {
+        var now = 100L
+        var deliveries = 0
+        val levels = mutableListOf<String>()
+        val events = mutableListOf<String>()
+        val finished = CountDownLatch(1)
+        val pcm = PcmMicDecoder(24_000)
+        val decoder =
+            object : MicDecoder by pcm {
+                private var index = 0
+
+                override fun decode(payload: ByteArray): ByteArray {
+                    now = decodedAtMs[index++]
+                    return pcm.decode(payload)
+                }
+            }
+        lateinit var session: CarMicInputSession
+        session =
+            CarMicInputSession(
+                profile = MicInputProfile(MicInputRoute.SHARED_100, "speechRecognition", 0x40L, MicInputCodec.PCM16, 24_000, 24_000),
+                sharedSecret = secret,
+                connectionId = connectionId,
+                epoch = 5L,
+                peerAddress = InetAddress.getByName("127.0.0.1"),
+                network = null,
+                setup = { _, _, port, _ ->
+                    now = setupAtMs
+                    // 每包 20 ms，前 3 包静音，后续为半量程 PCM16 大端样本。
+                    repeat(decodedAtMs.size) { index ->
+                        val payload = ByteArray(960) { if (index >= 3 && it % 2 == 0) 0x40 else 0 }
+                        sendPacket(port, wire(100, index + 1, index + 1L, payload))
+                    }
+                    MicInputSetupOutcome("200", accepted(), 1, false)
+                },
+                teardown = { _, _ ->
+                    events += "teardown"
+                    true
+                },
+                isValid = { true },
+                sink = {
+                    deliveries++
+                    if (deliveries == decodedAtMs.size) session.requestStop("done")
+                },
+                log = {
+                    if ("MIC_LEVEL" in it) levels += it
+                    if ("MIC_RX" in it) events += "rx-log"
+                },
+                onFinished = { finished.countDown() },
+                maxDurationMs = maxDurationMs,
+                firstPcmTimeoutMs = 1_500L,
+                idleTimeoutMs = 1_000L,
+                observeMs = 0L,
+                nowMs = { now },
+                decoderFactory = { decoder },
+                requestedAtMs = requestedAtMs,
+                onCaptureStopped = { events += "stopped" },
+            )
+        try {
+            assertTrue(session.start())
+            assertTrue(finished.await(2, TimeUnit.SECONDS))
+            val info = session.endInfo!!
+            val expected = if (info.stats.isEmpty()) listOf("stopped", "teardown") else listOf("stopped", "rx-log", "teardown")
+            assertEquals(expected, events)
+            return TimedInput(info, deliveries, levels)
+        } finally {
+            session.close()
         }
     }
 

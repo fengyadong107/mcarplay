@@ -8,11 +8,12 @@ internal enum class CarMicExperiment(
     val phraseId: String? = null,
     val phraseText: String? = null,
 ) {
-    A1("A1 调试短句注入", "a1_phrase", "今天天气怎么样"),
+    C_100("C100 车机麦克风语音识别"),
+    A1("A1 注入「今天天气怎么样」", "a1_phrase", "今天天气怎么样"),
     A1_PREPARED("A1 + 0x18072 准备应答", "a1_phrase", "今天天气怎么样"),
     A1_DONE("A1 + 0x58009 结束帧", "a1_phrase", "今天天气怎么样"),
-    A1_OTHER("A1 不同短句（对照）", "a1_other", "现在几点了"),
-    A1_NO_INPUT("A1 无输入（对照）"),
+    A1_OTHER("A1 对照「现在几点了」", "a1_other", "现在几点了"),
+    A1_NO_INPUT("A1 无输入对照"),
     B0_107("B0 107 输入流（立即）"),
     B0_100("B0 100 输入流（立即）"),
     B1_107("B1 107（等 0x10024）"),
@@ -29,9 +30,13 @@ internal enum class CarMicExperiment(
         get() =
             when (this) {
                 B0_107, B1_107 -> MicInputRoute.INDEPENDENT_107
-                B0_100, B1_100 -> MicInputRoute.SHARED_100
+                B0_100, B1_100, C_100 -> MicInputRoute.SHARED_100
                 else -> null
             }
+
+    companion object {
+        val selectableModes: List<CarMicExperiment> = listOf(C_100, A1, B0_100)
+    }
 }
 
 /** 跟踪 0x10026 语音模块（id=4）状态，仅在看到 4=1 后的 4=0 视为语音退出。 */
@@ -140,6 +145,14 @@ internal class CarMicExperimentGate(
     @Synchronized
     fun armedMode(): CarMicExperiment? = currentTicketLocked()?.mode
 
+    /** 以请求到达时刻判定授权，通话状态查询等后续预检不能再消费或清除新票。 */
+    @Synchronized
+    fun takeForRecognition(): CarMicExperiment? {
+        val mode = currentTicketLocked()?.mode ?: return null
+        if (!mode.isImmediateInput) armed = null
+        return mode
+    }
+
     @Synchronized
     fun consume(mode: CarMicExperiment): Boolean {
         val current = currentTicketLocked() ?: return false
@@ -168,12 +181,22 @@ internal class CarMicExperimentGate(
         armed = null
     }
 
+    @Synchronized
+    fun takeExpired(): CarMicExperiment? {
+        val mode = armed ?: return null
+        if (clock() - armedAtMs < TTL_MS) return null
+        armed = null
+        return mode
+    }
+
     private fun currentTicketLocked(): Ticket? {
         val mode = armed ?: return null
-        if (!buildSupported() || clock() - armedAtMs >= TTL_MS) {
+        if (!buildSupported()) {
             armed = null
             return null
         }
+        // 到期后立即拒绝消费，保留模式供页面在下一次刷新时登记未触发结果。
+        if (clock() - armedAtMs >= TTL_MS) return null
         return Ticket(mode, ticketId)
     }
 

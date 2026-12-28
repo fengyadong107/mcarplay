@@ -1,12 +1,15 @@
 package com.mcarplay.app.settings
 
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.R
@@ -15,12 +18,16 @@ import com.mcarplay.app.audio.AudioDuckingPrefs
 import com.mcarplay.app.bt.AutoConnectPrefs
 import com.mcarplay.app.bt.TargetDevicePrefs
 import com.mcarplay.app.carmic.CarMicExperiment
+import com.mcarplay.app.carmic.CarMicObservation
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.PassatReturnStrategy
 import com.mcarplay.app.ui.DarkMessageDialog
 import com.mcarplay.app.ui.LogExportController
+import com.mcarplay.app.ui.PanelWindow
 import com.mcarplay.app.ui.kit.SettingGroup
 import com.mcarplay.app.ui.kit.SettingRow
+import com.mcarplay.app.ui.kit.UiButtonKind
+import com.mcarplay.app.ui.kit.UiButtons
 import com.mcarplay.app.util.LogExporter
 
 /**
@@ -30,31 +37,22 @@ import com.mcarplay.app.util.LogExporter
  */
 class DisplayPanelFragment : SettingsPanelFragment() {
     private var carMicStatusRow: SettingRow? = null
-    private var carMicRefresh: Runnable? = null
+    private val carMicModeRows = mutableListOf<SettingRow>()
+    private var carMicStepsDialog: AlertDialog? = null
+    private var carMicObservationDialog: AlertDialog? = null
+    private val carMicRefresh = Runnable { refreshCarMicStatus() }
     private var carMicResumed = false
-
-    private val carMicFinishedListener: (CarMicExperiment, String) -> Unit = { _, _ ->
-        val row = carMicStatusRow
-        if (row != null) {
-            row.post {
-                if (!carMicResumed || !isAdded) return@post
-                row.setSummary(SessionController.carMicExperimentStatus())
-                autoExportCarMicReport()
-            }
-        }
-    }
 
     override fun onResume() {
         super.onResume()
+        if (carMicStatusRow == null) return
         carMicResumed = true
-        SessionController.setCarMicExperimentFinishedListener(carMicFinishedListener)
-        carMicRefresh?.run()
+        SessionController.setCarMicExperimentFinishedListener(::refreshCarMicStatus)
+        refreshCarMicStatus()
     }
 
     override fun onPause() {
-        carMicResumed = false
-        SessionController.setCarMicExperimentFinishedListener(null)
-        carMicRefresh?.let { runnable -> carMicStatusRow?.removeCallbacks(runnable) }
+        clearCarMicUi()
         revokeCarMicExperiment()
         super.onPause()
     }
@@ -65,17 +63,26 @@ class DisplayPanelFragment : SettingsPanelFragment() {
     }
 
     override fun onDestroyView() {
-        carMicResumed = false
-        carMicRefresh?.let { runnable -> carMicStatusRow?.removeCallbacks(runnable) }
-        carMicRefresh = null
+        clearCarMicUi()
+        carMicModeRows.clear()
         carMicStatusRow = null
         revokeCarMicExperiment()
         super.onDestroyView()
     }
 
+    private fun clearCarMicUi() {
+        if (carMicResumed) SessionController.setCarMicExperimentFinishedListener(null)
+        carMicResumed = false
+        carMicStatusRow?.removeCallbacks(carMicRefresh)
+        carMicStepsDialog?.dismiss()
+        carMicStepsDialog = null
+        carMicObservationDialog?.dismiss()
+        carMicObservationDialog = null
+    }
+
     private fun revokeCarMicExperiment() {
         if (BuildConfig.FLAVOR == "standard" && BuildConfig.DEBUG && SessionController.isCarMicExperimentSupported()) {
-            SessionController.stopCarMicExperiment()
+            SessionController.stopCarMicExperiment(leavingPage = true)
         }
     }
 
@@ -365,7 +372,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             }
         val title =
             TextView(ctx).apply {
-                text = "车机麦克风实验（standardDebug，单次授权 30 秒）"
+                setText(R.string.car_mic_panel_title)
                 setTextColor(ctx.getColor(R.color.ui_text_secondary))
                 textSize = 12f
                 setPadding(0, 0, 0, pad / 2)
@@ -374,43 +381,24 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         val group = SettingGroup(ctx)
         val statusRow = SettingRow(ctx).setTitle("实验状态").setSummary(SessionController.carMicExperimentStatus())
         carMicStatusRow = statusRow
-        val refresh =
-            object : Runnable {
-                override fun run() {
-                    if (!carMicResumed || !isAdded) return
-                    val row = carMicStatusRow ?: return
-                    row.setSummary(SessionController.carMicExperimentStatus())
-                    row.postDelayed(this, CAR_MIC_STATUS_REFRESH_MS)
-                }
-            }
-        carMicRefresh = refresh
-        group.addRow(statusRow.onClick { carMicStatusRow?.setSummary(SessionController.carMicExperimentStatus()) })
-        CarMicExperiment.entries.forEach { mode ->
-            val row = SettingRow(ctx).setTitle(mode.label)
-            val disabledReason = mode.disabledReason
-            if (disabledReason != null) {
-                row.setSummary(disabledReason)
-                row.isEnabled = false
-                row.isClickable = false
-                row.isFocusable = false
-                row.alpha = 0.6f
-                group.addRow(row)
-                return@forEach
-            }
+        group.addRow(statusRow.onClick(::refreshCarMicStatus))
+        CarMicExperiment.selectableModes.forEach { mode ->
             val summary =
-                when {
-                    mode.isNoInput -> "点击授权；下一次 0x10024 不注入，语音态退出后导出"
-                    mode.isInjection -> "点击授权；下一次 0x10024 后 100ms 注入「${mode.phraseText}」"
-                    mode.isImmediateInput -> "确认后立即收音，最长 30 秒（不写 9242）"
-                    else -> "点击授权；下一次 0x10024 起输入流（只收不写 9242）"
+                when (mode) {
+                    CarMicExperiment.C_100 -> "主测试 · 点车机语音入口，靠近车机麦克风说一句话"
+                    CarMicExperiment.A1 -> "对照 · 自动发送固定短句，无需说话"
+                    CarMicExperiment.B0_100 -> "对照 · 立即独立收音，最长 30 秒，不送去识别"
+                    else -> return@forEach
                 }
-            group.addRow(row.setSummary(summary).onClick { showCarMicSteps(mode) })
+            val row = SettingRow(ctx).setTitle(mode.label).setSummary(summary).onClick { showCarMicSteps(mode) }
+            carMicModeRows.add(row)
+            group.addRow(row)
         }
         group.addRow(
             SettingRow(ctx).setTitle("停止实验").setSummary("清除授权并撤销当前输入/注入").onClick {
                 SessionController.stopCarMicExperiment()
                 val status = SessionController.carMicExperimentStatus()
-                carMicStatusRow?.setSummary(status)
+                refreshCarMicStatus()
                 hostToast(if (status.contains("停止中")) "正在停止麦克风实验（释放输入流）" else "已撤销麦克风实验授权")
             },
         )
@@ -421,45 +409,134 @@ class DisplayPanelFragment : SettingsPanelFragment() {
         )
     }
 
-    private fun showCarMicSteps(mode: CarMicExperiment) {
-        val act = activity ?: return
-        DarkMessageDialog.show(
-            act,
-            title = "${mode.label} 操作步骤",
-            message = carMicSteps(mode),
-            actions =
-                listOf(
-                    DarkMessageDialog.Action("取消") {},
-                    DarkMessageDialog.Action("确定并开始", DarkMessageDialog.Emphasis.PRIMARY) {
-                        startCarMicExperiment(mode)
-                    },
-                ),
-        )
-    }
-
-    private fun carMicSteps(mode: CarMicExperiment): String =
-        when {
-            mode.isNoInput ->
-                "1. 车机 CarWith 麦克风来源选「车机」，手机附近保持安静。\n" +
-                    "2. 点击「确定并开始」后 30 秒内，在车机点一次语音入口（触发 0x10024，超时自动失效）。\n" +
-                    "3. 本轮不注入任何音频；语音态退出（或 8 秒超时）后自动结束并导出诊断报告。"
-            mode.isInjection ->
-                "1. 车机 CarWith 麦克风来源选「车机」，手机附近保持安静。\n" +
-                    "2. 点击「确定并开始」后 30 秒内，在车机点一次语音入口（触发 0x10024），" +
-                    "随后注入内置短句「${mode.phraseText}」。\n" +
-                    "3. 注入结束后自动停止并导出诊断报告。"
-            mode.isImmediateInput ->
-                "1. 确认已正常连接车机并投屏，无通话占用。\n" +
-                    "2. 点击「确定并开始」后立即建立输入流（只接收解码，不写 9242）。\n" +
-                    "3. 车内安静 2 秒，再靠近车机麦克风说几句话。\n" +
-                    "4. 独立收音最长 30 秒，可点「停止实验」提前结束。停止后自动导出诊断报告。"
-            else ->
-                "1. 确认投屏视频正常，车机 CarWith 麦克风来源选「车机」。\n" +
-                    "2. 点击「确定并开始」后 30 秒内，在车机点一次语音入口（触发 0x10024，超时自动失效）。\n" +
-                    "3. 正常说话几秒，结束后自动停止并导出诊断报告，也可点「停止实验」。"
+    private fun refreshCarMicStatus() {
+        val row = carMicStatusRow ?: return
+        if (!carMicResumed || !isAdded) return
+        row.removeCallbacks(carMicRefresh)
+        val pending = SessionController.pendingCarMicObservation()
+        val canStart = pending == null && !SessionController.carMicExperimentInProgress()
+        carMicModeRows.forEach {
+            it.isEnabled = canStart
+            it.alpha = if (canStart) 1f else 0.5f
+        }
+        if (pending == null) {
+            row.setSummary(SessionController.carMicExperimentStatus())
+            row.postDelayed(carMicRefresh, CAR_MIC_STATUS_REFRESH_MS)
+            return
         }
 
+        carMicStepsDialog?.dismiss()
+        carMicStepsDialog = null
+        row.setSummary("第 ${pending.round} 轮 · ${pending.summary} · 待选结果")
+        val remaining = pending.readyAtMs - SystemClock.elapsedRealtime()
+        if (remaining > 0) {
+            row.postDelayed(carMicRefresh, remaining)
+        } else if (carMicObservationDialog == null) {
+            showCarMicObservation(pending)
+        }
+    }
+
+    private fun showCarMicSteps(mode: CarMicExperiment) {
+        val act = activity ?: return
+        if (!carMicResumed || act.isFinishing || act.isDestroyed || carMicStepsDialog?.isShowing == true) return
+        if (SessionController.pendingCarMicObservation() != null) return refreshCarMicStatus()
+        lateinit var dialog: AlertDialog
+        dialog =
+            DarkMessageDialog.show(
+                act,
+                title = "${mode.label} 操作步骤",
+                message = carMicSteps(mode),
+                actions =
+                    listOf(
+                        DarkMessageDialog.Action("取消") {},
+                        DarkMessageDialog.Action("已驻车，开始", DarkMessageDialog.Emphasis.PRIMARY) {
+                            if (carMicStepsDialog === dialog && dialog.isShowing) startCarMicExperiment(mode)
+                        },
+                    ),
+            )
+        carMicStepsDialog = dialog
+    }
+
+    private fun carMicSteps(mode: CarMicExperiment): String {
+        val steps =
+            when (mode) {
+                CarMicExperiment.C_100 ->
+                    "2. 开始后 30 秒内，点一次车机屏幕上的语音入口。\n" +
+                        "3. 靠近车机麦克风说一句临时想的短句，观察识别结果。"
+                CarMicExperiment.B0_100 ->
+                    "2. 开始后立即独立收音，最长 30 秒，无需点语音入口。\n" +
+                        "3. 先安静 2 秒，再靠近车机麦克风说几句话。本轮不送去识别。"
+                else ->
+                    "2. 开始后 30 秒内，点一次车机屏幕上的语音入口。\n" +
+                        "3. 自动发送「${mode.phraseText}」。请勿说话，观察屏幕约 3 秒。"
+            }
+        return "1. 驻车后确认 CarWith 麦克风来源为「车机」，手机附近保持安静。\n" +
+            "$steps\n4. 请停留在此页，可随时点「停止实验」。结束后点选结果，自动导出报告。"
+    }
+
+    private fun showCarMicObservation(pending: CarMicObservation) {
+        val act = activity as? AppCompatActivity ?: return
+        if (act.isFinishing || act.isDestroyed) return
+        val index = pending.nextIndex
+        val question = pending.questions[index]
+        val pad = resources.getDimensionPixelSize(R.dimen.ui_space_4)
+        val gap = resources.getDimensionPixelSize(R.dimen.ui_space_2)
+        val content =
+            LinearLayout(act).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(pad, pad, pad, pad)
+            }
+        val title = TextView(act, null, 0, R.style.TextAppearance_Ui_Label)
+        title.text = getString(R.string.car_mic_round_summary, pending.round, pending.mode.label, pending.summary)
+        content.addView(title)
+        val prompt = TextView(act, null, 0, R.style.TextAppearance_Ui_Title)
+        prompt.text = getString(R.string.car_mic_question_progress, index + 1, pending.questions.size, question.prompt)
+        prompt.setPadding(0, pad, 0, 0)
+        content.addView(prompt)
+        // 问题和选项一起滚动，横屏也能点到末项「跳过」。
+        val scroll =
+            ScrollView(act).apply {
+                setBackgroundResource(R.drawable.bg_dialog_panel)
+                addView(content)
+            }
+        val dialog =
+            AlertDialog
+                .Builder(act)
+                .setView(scroll)
+                .setCancelable(false)
+                .create()
+
+        fun answer(code: String) {
+            if (!carMicResumed || carMicObservationDialog !== dialog || act.isFinishing || act.isDestroyed) return
+            carMicObservationDialog = null
+            dialog.dismiss()
+            val complete = SessionController.answerCarMicObservation(pending.round, index, code)
+            refreshCarMicStatus()
+            if (complete) autoExportCarMicReport()
+        }
+
+        val columns = if (resources.configuration.screenWidthDp >= 600) 2 else 1
+        question.options.chunked(columns).forEach { options ->
+            val row = LinearLayout(act)
+            row.setPadding(0, gap, 0, 0)
+            options.forEach { (label, code) ->
+                val button = UiButtons.create(act, UiButtonKind.SECONDARY, label)
+                button.setOnClickListener { answer(code) }
+                val params = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                if (row.childCount > 0) params.marginStart = gap
+                row.addView(button, params)
+            }
+            content.addView(row)
+        }
+        carMicObservationDialog = dialog
+        dialog.setOnShowListener { PanelWindow.apply(dialog, act) }
+        dialog.show()
+    }
+
     private fun startCarMicExperiment(mode: CarMicExperiment) {
+        val act = activity ?: return
+        if (!carMicResumed || act.isFinishing || act.isDestroyed || SessionController.pendingCarMicObservation() != null) return
+        if (SessionController.carMicExperimentInProgress()) return refreshCarMicStatus()
         val ok =
             if (mode.isImmediateInput) {
                 mode.inputRoute?.let(SessionController::startCarMicB0) == true
@@ -467,7 +544,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
                 SessionController.armCarMicExperiment(mode)
             }
         val status = SessionController.carMicExperimentStatus()
-        carMicStatusRow?.setSummary(status)
+        refreshCarMicStatus()
         hostToast(
             if (ok) {
                 "已请求：${mode.label}"
@@ -490,7 +567,9 @@ class DisplayPanelFragment : SettingsPanelFragment() {
                     override fun snack(
                         message: String,
                         durationMs: Long,
-                    ) = this@DisplayPanelFragment.hostToast(message)
+                    ) {
+                        if (carMicResumed && activity === act) hostToast(message)
+                    }
 
                     override fun diagnosticNames(): List<String> =
                         listOfNotNull(

@@ -21,6 +21,7 @@ internal class MicVoiceWriter(
     private val queueCapacity: Int = QUEUE_CAPACITY,
     private val staleMs: Long = STALE_MS,
     private val writeTimeoutMs: Long = WRITE_TIMEOUT_MS,
+    private val onSent: (Int) -> Unit = {},
 ) {
     private sealed class Item {
         class Data(
@@ -149,6 +150,10 @@ internal class MicVoiceWriter(
 
     fun isWorkerAlive(): Boolean = workerAlive.get()
 
+    fun sentFrames(): Int = synchronized(lock) { framesWritten }
+
+    fun hasFailed(): Boolean = failure != null
+
     fun statsSummary(): String =
         synchronized(lock) {
             "frames=$framesWritten bytes=$bytesWritten droppedQueue=$droppedQueue droppedStale=$droppedStale " +
@@ -194,12 +199,7 @@ internal class MicVoiceWriter(
                     continue
                 }
                 if (age > maxQueueMs) maxQueueMs = age
-                if (writeFrame(CarLifeProtocol.VR_AUDIO_MIC_DATA, data.pcm, generationNow)) {
-                    synchronized(lock) {
-                        framesWritten++
-                        bytesWritten += data.pcm.size
-                    }
-                }
+                writeFrame(CarLifeProtocol.VR_AUDIO_MIC_DATA, data.pcm, generationNow)
             }
         } catch (_: InterruptedException) {
         } finally {
@@ -233,15 +233,19 @@ internal class MicVoiceWriter(
             output.write(wire)
             output.flush()
             writingSinceMs = -1L
-            return synchronized(lock) {
+            // flush 已成功的帧按实记账，即使退出信号恰好也在此时到达。
+            synchronized(lock) {
+                if (kind == CarLifeProtocol.VR_AUDIO_MIC_DATA) {
+                    framesWritten++
+                    bytesWritten += pcm.size
+                }
                 if (!closed.get() && generation == expectedGeneration) {
                     lastWriteMs = (nowMs() - started).coerceAtLeast(0L)
                     lastWriteResult = "ok"
-                    true
-                } else {
-                    false
                 }
             }
+            runCatching { onSent(kind) }
+            return true
         } catch (error: Exception) {
             writingSinceMs = -1L
             val reason = "write-${error.javaClass.simpleName}"

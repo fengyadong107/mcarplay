@@ -8,6 +8,14 @@ import org.junit.Test
 
 class DiagnosticRedactorTest {
     @Test
+    fun micResultsRetainRoundAndAudioCountersWithoutStreamIdentifiers() {
+        val line = "MIC_OBSERVATION round=3 mode=C_100 item=recognition result=matched complete=false"
+        val counters = "MIC_LEVEL samples=16000 rmsPct=12 peakPct=35 round=3 experiment=C_100 tx0x58001=25"
+        val safe = DiagnosticRedactor().redact("$line\n$counters connId=4938234 streamConnectionID=6117734")
+        assertEquals("$line\n$counters connId=<redacted> streamConnectionID=<redacted>", safe)
+    }
+
+    @Test
     fun handoffAndTouchCountersSurviveRedactionWithoutReceiverIdentifiers() {
         val handoff = "HANDOFF: link=42 result=discovery_identity elapsedMs=80"
         val touch = "CARLIFE_SESSION_DIAGNOSTICS touch=[reports=3 contacts=6 mapped=3 downOk=1 moveOk=2 upOk=1 failed=0 maxWriteMs=26]"

@@ -36,6 +36,7 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * AirPlay 客户端（Phase 2）：
@@ -743,28 +744,36 @@ class AirPlayClient(
         }
     }
 
-    /** 解析并打印 /feedback 应答（bplist）。字段对照 catplay `StreamFeedback`：
-     *  sr / type / streamConnectionID / sampleTime / timestamp / timestampRawNs
-     *  （没有包计数——车机回的是自己侧的播放时钟，可据此判断音频流是否被推进）。 */
+    /** /feedback 只记录流类型和播放时钟的数值，不输出连接标识或原始应答。 */
     private fun logFeedbackBody(body: ByteArray) {
         val root =
             runCatching { BinaryPlist.parse(body) as? Map<*, *> }.getOrNull()
         if (root == null) {
-            log("AIRPLAY: feedback body 解析失败（${body.size}B）hex=${body.joinToString("") { "%02x".format(it) }}")
+            log("AIRPLAY: feedback body 解析失败（${body.size}B）")
             return
         }
         val streams = root["streams"] as? List<*>
         if (streams == null) {
-            log("AIRPLAY: feedback 无 streams 键（keys=${root.keys}）全字段=$root")
+            log("AIRPLAY: feedback 无有效 streams（${body.size}B）")
             return
         }
         streams.forEachIndexed { index, entry ->
             val stream = entry as? Map<*, *> ?: return@forEachIndexed
-            log(
-                "AIRPLAY: feedback.stream[$index] type=${stream["type"]} sr=${stream["sr"]} " +
-                    "connId=${stream["streamConnectionID"]} sampleTime=${stream["sampleTime"]} " +
-                    "ts=${stream["timestamp"]} tsRawNs=${stream["timestampRawNs"]} 全字段=$stream",
-            )
+            val line = StringBuilder("AIRPLAY: feedback.stream[$index]")
+
+            fun appendNumber(
+                key: String,
+                label: String = key,
+            ) {
+                val value = stream[key] as? Number ?: return
+                if (value.toDouble().isFinite()) line.append(" $label=$value")
+            }
+            appendNumber("type")
+            appendNumber("sr")
+            appendNumber("sampleTime")
+            appendNumber("timestamp", "ts")
+            appendNumber("timestampRawNs", "tsRawNs")
+            log(line.toString())
         }
     }
 
@@ -2554,6 +2563,7 @@ class AirPlayClient(
         connectionId: Long,
         dataPort: Int,
         expectedEpoch: Long,
+        timeoutMillis: Int = 3_000,
         authorize: () -> Boolean,
     ): MicInputSetupOutcome {
         val startedAt = SystemClock.uptimeMillis()
@@ -2584,7 +2594,7 @@ class AirPlayClient(
                     "SETUP",
                     "rtsp://$host:${endpoint.airPlayPort}/",
                     body,
-                    timeoutMillis = 3_000,
+                    timeoutMillis = timeoutMillis,
                     contentType = "application/x-apple-binary-plist",
                     expectedEpoch = expectedEpoch,
                     authorize = authorize,
@@ -3567,6 +3577,8 @@ class AirPlayClient(
         fun remainingNanos(): Long = deadlineNanos - System.nanoTime()
 
         val queue = java.util.concurrent.LinkedBlockingQueue<Pair<String, ByteArray>>(1)
+        // 带授权的 SETUP 在实写前仍可撤销。写线程和超时的调用方只有一方能接管写锁的释放。
+        val inputWritePending = authorize?.let { AtomicBoolean(true) }
         val acquired =
             try {
                 val waitNanos = remainingNanos()
@@ -3650,6 +3662,21 @@ class AirPlayClient(
             val writeFuture =
                 try {
                     rtspWriteExecutor.submit {
+                        if (authorize != null) {
+                            val pending = checkNotNull(inputWritePending)
+                            if (!pending.get() || !authorize()) throw InputNotAuthorizedException()
+                            if (client !== socket ||
+                                (expectedEpoch != null && expectedEpoch != connectionEpoch) ||
+                                (sessionStopping && !allowDuringStop) ||
+                                controlChannelClosed ||
+                                client.isClosed
+                            ) {
+                                throw RtspNotSentException("控制连接已失效（未发送，$method $path）")
+                            }
+                            if (remainingNanos() <= 0L || !pending.compareAndSet(true, false)) {
+                                throw RtspNotSentException("RTSP 写入前超时或已撤销（未发送，$method $path）")
+                            }
+                        }
                         try {
                             output.write(wire)
                             output.flush()
@@ -3682,13 +3709,17 @@ class AirPlayClient(
             }
         } catch (error: Throwable) {
             if (registered) pendingResponses.remove(cseq)
-            if (!handedOff) {
+            val cancelledBeforeWrite = handedOff && inputWritePending?.compareAndSet(true, false) == true
+            if (!handedOff || cancelledBeforeWrite) {
                 val snapshot = cipherSnapshot
                 val activeEncryption = encryption
                 if (activeEncryption != null && snapshot != null) {
                     synchronized(activeEncryption) { activeEncryption.restoreWriteCounter(snapshot) }
                 }
                 rtspWriteLock.release()
+            }
+            if (cancelledBeforeWrite && error !is InputNotAuthorizedException && error !is RtspNotSentException) {
+                throw RtspNotSentException("RTSP 写入前取消（未发送，$method $path）", error)
             }
             throw error
         }

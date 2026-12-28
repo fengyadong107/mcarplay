@@ -6,6 +6,9 @@ package com.mcarplay.app.carlife
  */
 internal class CarLifeVoiceObserver {
     private val counts = linkedMapOf<Int, Int>()
+    private var sentPrepared = 0
+    private var sentMicData = 0
+    private var sentDone = 0
     private var recognitionAtMs: Long? = null
     private var awaitingMediaInit = false
     private var wakeupWithoutRecognition = 0
@@ -39,6 +42,7 @@ internal class CarLifeVoiceObserver {
                 }
                 recognitionAtMs = atMs
                 awaitingMediaInit = true
+                lastRecognitionToMediaInitMs = null
             }
 
             CarLifeProtocol.MD_MIC_PREPARE -> {
@@ -97,6 +101,16 @@ internal class CarLifeVoiceObserver {
         return "CARLIFE-VOICE: 9242 收到 kind=${hexKind(kind)} len=$size 第${count}次 relMs=$atMs"
     }
 
+    /** 仅在写入成功后计数，发送音频不逐帧打日志。 */
+    @Synchronized
+    fun onSent(kind: Int) {
+        when (kind) {
+            CarLifeProtocol.HU_MIC_PREPARED -> sentPrepared++
+            CarLifeProtocol.VR_AUDIO_MIC_DATA -> sentMicData++
+            CarLifeProtocol.VR_AUDIO_DONE -> sentDone++
+        }
+    }
+
     @Synchronized
     fun summary(): String {
         fun count(kind: Int): Int = counts[kind] ?: 0
@@ -112,7 +126,8 @@ internal class CarLifeVoiceObserver {
             "prepareBeforeRecognition=$prepareBeforeRecognition " +
             "recToPrepareMs=${lastRecognitionToPrepareMs ?: "none"} " +
             "recToWakeupMs=${lastRecognitionToWakeupMs ?: "none"} " +
-            "recToMediaInitMs=${lastRecognitionToMediaInitMs ?: "none"}"
+            "recToMediaInitMs=${lastRecognitionToMediaInitMs ?: "none"} " +
+            "tx0x18072=$sentPrepared tx0x58001=$sentMicData tx0x58009=$sentDone"
     }
 
     private fun formatModules(entries: List<CarLifeProtocol.ModuleStatus>): String {

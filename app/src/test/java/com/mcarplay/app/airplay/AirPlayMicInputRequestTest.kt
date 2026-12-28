@@ -1,6 +1,9 @@
 package com.mcarplay.app.airplay
 
 import com.mcarplay.app.audio.AudioProfile
+import com.mcarplay.app.carmic.MicInputCodec
+import com.mcarplay.app.carmic.MicInputProfile
+import com.mcarplay.app.carmic.MicInputRoute
 import com.mcarplay.app.iap2.Iap2SenderSession
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,9 +19,146 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class AirPlayMicInputRequestTest {
+    private val micProfile = MicInputProfile(MicInputRoute.SHARED_100, "speechRecognition", 0x40L, MicInputCodec.PCM16, 24_000, 24_000)
+
+    @Test
+    fun revocationAtSocketWriteSkipsEncryptedSetupAndNextSetupSucceeds() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val client = AirPlayClient(endpoint(peer.port), log = {})
+            try {
+                assertTrue(client.reconnect())
+                val phoneCipher = installEncryptedControl(client, peer)
+                peer.reply = { it.respond(200, it.body) }
+                val epoch = client.connectionGeneration
+                val checks = AtomicInteger()
+                val denied = client.setupMicInput(micProfile, 1L, 9_000, epoch) { checks.incrementAndGet() == 1 }
+                assertEquals(2, checks.get())
+                assertEquals("denied", denied.transport)
+                assertFalse(denied.uncertain)
+                assertEquals(0L, phoneCipher.writeCounterSnapshot())
+                assertNull(peer.next(100))
+
+                val accepted = client.setupMicInput(micProfile, 2L, 9_001, epoch) { true }
+                assertTrue(accepted.assessment?.accepted == true)
+                assertFalse(accepted.uncertain)
+                assertEquals("SETUP", peer.next()?.method)
+                assertEquals(1L, phoneCipher.writeCounterSnapshot())
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun setupExpiringDuringFinalAuthorizationIsNeverWrittenLate() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            val client = AirPlayClient(endpoint(peer.port), log = {})
+            val release = CountDownLatch(1)
+            try {
+                assertTrue(client.reconnect())
+                val phoneCipher = installEncryptedControl(client, peer)
+                val checks = AtomicInteger()
+                val expired =
+                    client.setupMicInput(micProfile, 1L, 9_000, client.connectionGeneration, timeoutMillis = 500) {
+                        if (checks.incrementAndGet() == 2) release.await(3, TimeUnit.SECONDS)
+                        true
+                    }
+                assertEquals(2, checks.get())
+                assertEquals("not-sent", expired.transport)
+                assertFalse(expired.uncertain)
+                assertEquals(0L, phoneCipher.writeCounterSnapshot())
+                release.countDown()
+
+                val response = invokeRequest(client, "GET", "/after-expiry", ByteArray(0), 1_500) as Pair<*, *>
+                assertTrue((response.first as String).contains("200"))
+                assertEquals("/after-expiry", peer.next()?.path)
+                assertEquals(1L, phoneCipher.writeCounterSnapshot())
+            } finally {
+                release.countDown()
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun micSetupUsesRemainingBudgetAndDistinguishesExpiredFromUnanswered() {
+        AirPlayRecordLifecycleTest.Peer().use { peer ->
+            peer.reply = {}
+            val client = AirPlayClient(endpoint(peer.port), log = {})
+            try {
+                assertTrue(client.reconnect())
+                val epoch = client.connectionGeneration
+                val denied = client.setupMicInput(micProfile, 1L, 9_000, epoch) { false }
+                assertEquals("denied", denied.transport)
+                assertFalse(denied.uncertain)
+                val expired = client.setupMicInput(micProfile, 1L, 9_000, epoch, timeoutMillis = 0) { true }
+                assertEquals("not-sent", expired.transport)
+                assertFalse(expired.uncertain)
+                assertNull(peer.next(100))
+
+                val started = System.nanoTime()
+                val unanswered = client.setupMicInput(micProfile, 1L, 9_000, epoch, timeoutMillis = 300) { true }
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                assertEquals("SETUP", peer.next()?.method)
+                assertEquals("timeout", unanswered.transport)
+                assertTrue(unanswered.uncertain)
+                assertTrue("elapsed=$elapsed", elapsed in 250L..2_000L)
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun feedbackLogsOnlyNumericClockFieldsEvenForMalformedReplies() {
+        val logs = mutableListOf<String>()
+        val client = AirPlayClient(endpoint(1), log = { logs.add(it) })
+        try {
+            val logFeedback =
+                AirPlayClient::class.java
+                    .getDeclaredMethod("logFeedbackBody", ByteArray::class.java)
+                    .apply { isAccessible = true }
+            val stream =
+                mapOf(
+                    "type" to 100,
+                    "sr" to 24_000,
+                    "sampleTime" to 123.5,
+                    "timestamp" to 42L,
+                    "timestampRawNs" to 456L,
+                    "streamConnectionID" to 9_876_543L,
+                    "private" to "device-name",
+                )
+            val invalid =
+                mapOf(
+                    "type" to "private-type",
+                    "sr" to listOf("private-rate"),
+                    "sampleTime" to mapOf("id" to 987),
+                    "timestamp" to Double.NaN,
+                    "timestampRawNs" to true,
+                )
+            logFeedback.invoke(client, BinaryPlist.encode(mapOf("streams" to listOf(stream, invalid))))
+            val missing = BinaryPlist.encode(mapOf("private-key" to "device-name"))
+            logFeedback.invoke(client, missing)
+            val malformed = "private-body".toByteArray()
+            logFeedback.invoke(client, malformed)
+            assertEquals(
+                listOf(
+                    "AIRPLAY: feedback.stream[0] type=100 sr=24000 sampleTime=123.5 ts=42 tsRawNs=456",
+                    "AIRPLAY: feedback.stream[1]",
+                    "AIRPLAY: feedback 无有效 streams（${missing.size}B）",
+                    "AIRPLAY: feedback body 解析失败（${malformed.size}B）",
+                ),
+                logs,
+            )
+        } finally {
+            client.close()
+        }
+    }
+
     @Test
     fun requestDeadlineCoversWriteLockWaitAndDoesNotSendAfterExpiry() {
         AirPlayRecordLifecycleTest.Peer().use { peer ->

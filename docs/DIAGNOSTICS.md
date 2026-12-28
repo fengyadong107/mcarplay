@@ -244,27 +244,53 @@ still-redacted recent runtime history.
   (`本轮汇总 run=…`) is logged at session end and embedded in `CARLIFE_SESSION_*`
   summaries with counts for those kinds, `wakeupWithoutRecognition`,
   `prepareBeforeRecognition`, and the last `0x10024` to `0x10071`, `0x10022` and media
-  re-initialization intervals. The summary records zero counts too and does not include
-  audio samples, transcripts or CarWith's private microphone-source setting.
+  re-initialization intervals. The separate `tx0x18072`, `tx0x58001` and `tx0x58009`
+  counters count successful local writes across the session. A C100 round should
+  increase only `tx0x58001`. The summary includes zero counts and omits audio samples,
+  transcripts and CarWith's private microphone-source setting.
   `EVENT: changeModes params=…` and `EVENT: requestUI params=…` print plist structure
   (numbers preserved, strings/data reduced to lengths) so `appStates`, `entity`,
   `speechMode` and resource constraints can be reviewed without payload content.
   Control/event channel EOF callbacks are recorded as `EVENT: … EOF（连接代次 N）——停止麦克风实验`;
   in standardDebug they revoke an active microphone experiment and clear its authorization.
-- Experimental microphone-uplink lines (`CAR-MIC:`) exist only for the single-use
-  standardDebug experiment gate (A1/B0/B1, plus A1 different-phrase and no-input controls).
-  `MIC_REQUEST` records mode, phrase id (debug only), entry, consumption and rejection
-  reason; `MIC_SETUP` records stream type, format, transport class, elapsed milliseconds,
-  echo booleans and a response summary (`response=streams=[type[:status],…] rootStatus=…`,
-  or `streams=missing`/`streams=invalid`/`root=empty`/`root=invalid`; never stream
-  connection IDs, ports, addresses or raw payload); `MIC_RX` records authentication,
-  decoding, loss, source/framing rejection, sample and packet counts, first-packet/first-PCM
-  milliseconds and coarse peak/RMS level; `MIC_VR_WRITE` records frame/queue/drop/tail
-  counters and write result class; `MIC_NO_INPUT` records the no-input control stop reason
-  and elapsed milliseconds; `MIC_END` records stop reason, whether release was expected,
-  release result, whether the full post-TEARDOWN observation window completed, drained
-  backlog count and the post-TEARDOWN observation packet count. No raw audio, packets,
-  transcripts, keys or identifiers are logged.
+- The single-use `standardDebug` microphone panel offers `C_100` (live uplink), `A1`
+  (fixed weather phrase) and `B0_100` (capture only). Type 107 is disabled. Correlate
+  `CAR-MIC:` lines by local `round` within the same process. On input lines,
+  `mode=100` denotes the stream type and `experiment` identifies the test.
+  - `MIC_REQUEST` records arming, entry, acceptance or rejection, and the debug phrase
+    ID when applicable. C100/A1 authorization expires after 30 seconds without
+    `0x10024`. The next panel refresh logs `MIC_RESULT` with `valid=false` and
+    `reason=not-triggered`, then asks about `interruption`. Leaving the panel clears
+    unused authorization. Older reports may include `MIC_NO_INPUT` with the no-input
+    control's stop reason and duration.
+  - `MIC_SETUP` records type, format, transport status, duration, echo flags and response
+    shape (`response=streams=[type[:status],…] rootStatus=…`, `streams=missing`,
+    `streams=invalid`, `root=empty` or `root=invalid`). It omits stream IDs, ports,
+    addresses and payloads.
+  - `MIC_RX` summarizes packet validation, loss, decode errors, samples, peak/RMS,
+    `firstPacketMs` and `firstPcmMs`. C100 starts timing at `0x10024`
+    (`timingOrigin=request`, including SETUP). B0 starts at the receive loop
+    (`timingOrigin=receive`). `MIC_LEVEL` reports `samples`, `peakPct` and `rmsPct`
+    over roughly one second of incoming type 100 audio. Percentages are truncated,
+    so zero alone does not establish silence.
+  - `MIC_VR_WRITE` records successful frames, bytes, queue drops, tail status and
+    writer errors. For C100, compare `firstPcmMs` with `firstWriteMs` from the same
+    request to the first successful 9242 write. A value of `-1` means the event was
+    not observed. Local writes alone cannot confirm recognition.
+  - `MIC_END` records the stop reason and remote release. When release is expected,
+    check `remoteRelease=ok`, `observeComplete=true`, `observeMs>=3000` and
+    `observePeerPackets=0`. `observeDrained` counts backlog removed before the window.
+  - `MIC_RESULT` records `valid`, `reason` and `releaseWarning`. A valid round qualifies
+    for mode-specific feedback. Each tap logs `MIC_OBSERVATION` with `round`,
+    `mode`, `item`, a fixed `result` code and `complete`. C100/A1 ask about
+    `recognition` (`matched`, `clipped`, `unexpected_result`, `no_result`, `audio_only`)
+    and `reply` (`once`, `none`, `echo`, `distorted`). B0 asks about `capture`
+    (`quiet_then_speech`, `speech`, `quiet`, `noise`). Incomplete rounds ask about
+    `interruption` (`voice_ended`, `still_listening`, `no_ui`). The last answer,
+    `exited` or `skipped` completes feedback and triggers a local support export.
+    Unanswered items resume in the same process without restoring authorization
+    or recording. Reports stay local. These events omit raw audio, packets,
+    transcripts, keys and device identifiers.
 - `POWER` notes record screen-off, screen-on, unlock and Doze transitions while
   streaming: interactive, keyguard locked/secure, Doze and battery-optimization
   exemption flags only. `STREAM_END_SCREEN_OFF afterScreenOffMs=…` marks a stream
@@ -324,7 +350,9 @@ still-redacted recent runtime history.
   permanent; clearing app data removes it.
 
 Redacted exports remove common credentials, key fields, wire dumps, contact/location fields
-and URLs. MAC/IP addresses and known receiver/network names use report-local
+and URLs. Both support-report redaction and the read-only debug bridge log API mask
+`connId` and `streamConnectionID` values in retained logs, including older entries.
+MAC/IP addresses and known receiver/network names use report-local
 aliases. Details redacted before journal storage use generic placeholders, not
 cross-event identities. APK/signing fingerprints are deliberately retained.
 Arbitrary free text cannot be guaranteed anonymous: review before sharing.

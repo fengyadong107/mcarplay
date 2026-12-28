@@ -44,6 +44,40 @@ class CarLifeVoiceObserverTest {
     }
 
     @Test
+    fun newRecognitionClearsOldMediaIntervalAndTimesFromLastRepeatedStart() {
+        val observer = CarLifeVoiceObserver()
+        observer.onCommand(CarLifeProtocol.MD_MIC_RECOGNITION, ByteArray(0), 100)
+        observer.onMediaInit(3_500)
+        assertTrue("recToMediaInitMs=3400" in observer.summary().split(' '))
+
+        observer.onCommand(CarLifeProtocol.MD_MIC_RECOGNITION, ByteArray(0), 9_000)
+        assertTrue("recToMediaInitMs=none" in observer.summary().split(' '))
+        observer.onCommand(CarLifeProtocol.MD_MIC_PREPARE, ByteArray(0), 9_002)
+        observer.onCommand(CarLifeProtocol.MD_MIC_RECOGNITION, ByteArray(0), 9_004)
+        assertTrue("recToMediaInitMs=none" in observer.summary().split(' '))
+        observer.onMediaInit(12_204)
+        assertNull(observer.onMediaInit(12_500))
+        assertTrue("recToMediaInitMs=3200" in observer.summary().split(' '))
+    }
+
+    @Test
+    fun successfulWritesAreCountedSeparatelyFromReceivedCommandsAndFrames() {
+        val observer = CarLifeVoiceObserver()
+        val initial = observer.summary().split(' ')
+        assertTrue(initial.containsAll(listOf("tx0x18072=0", "tx0x58001=0", "tx0x58009=0")))
+        observer.onSent(CarLifeProtocol.HU_MIC_PREPARED)
+        repeat(200) { observer.onSent(CarLifeProtocol.VR_AUDIO_MIC_DATA) }
+        repeat(2) { observer.onSent(CarLifeProtocol.VR_AUDIO_DONE) }
+        observer.onSent(CarLifeProtocol.VR_AUDIO_INTERRUPT)
+        val first = observer.onVoiceFrame(CarLifeProtocol.VR_AUDIO_MIC_DATA, 32, 100)
+        assertTrue(first.orEmpty(), first.orEmpty().contains("第1次"))
+        val summary = observer.summary()
+        val fields = summary.split(' ')
+        assertTrue(summary, fields.containsAll(listOf("0x18072=0", "0x58001=1", "0x50006=0(empty=0)")))
+        assertTrue(summary, fields.containsAll(listOf("tx0x18072=1", "tx0x58001=200", "tx0x58009=2")))
+    }
+
+    @Test
     fun summaryRecordsZeroRecognitionAndVoiceChannelFrames() {
         val observer = CarLifeVoiceObserver()
         observer.onCommand(CarLifeProtocol.MD_MIC_WAKEUP, ByteArray(0), 5)

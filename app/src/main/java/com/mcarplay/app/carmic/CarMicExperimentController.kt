@@ -10,8 +10,7 @@ import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 批次 2a/2b 实验协调器：A1 调试短句注入、B0/B1 独立输入流验证。
- * 仅 standardDebug 可授权；A1 与 B 族各自独立门控，B0/B1 不写 9242。
+ * 仅 standardDebug 可单次授权。C100 将车机音频送入原 9242，A1 只注入固定短句，B 族只收音。
  */
 internal class CarMicExperimentController(
     private val log: (String) -> Unit,
@@ -39,7 +38,9 @@ internal class CarMicExperimentController(
         val network: Network?,
         val peer: InetAddress,
         val profile: MicInputProfile,
-    )
+    ) {
+        var live: LiveMicUplink? = null
+    }
 
     private data class InputPrep(
         val context: InputContext?,
@@ -91,6 +92,7 @@ internal class CarMicExperimentController(
     private val random = SecureRandom()
     private val voiceModuleTracker = MicVoiceModuleTracker()
     private val input100Leases = HashMap<Long, InputLease>()
+    val observations = CarMicObservations(log)
 
     @Volatile
     private var activeMode: CarMicExperiment? = null
@@ -114,6 +116,12 @@ internal class CarMicExperimentController(
     private var lastResult = "无"
 
     fun isSupported(): Boolean = gate.isSupported()
+
+    private fun awaitingAnswer(): Boolean {
+        if (observations.pending == null) return false
+        lastResult = "请先填写上一轮结果或选择跳过"
+        return true
+    }
 
     private fun keyCurrent(key: ConnectionKey): Boolean {
         val active = client()
@@ -177,6 +185,7 @@ internal class CarMicExperimentController(
             lastResult = "已有实验进行中：${activeMode?.name}"
             return false
         }
+        if (awaitingAnswer()) return false
         val blocked = currentBlockedReason()
         if (mode.inputRoute != null && blocked != null) {
             lastResult = "输入流已 BLOCKED：$blocked"
@@ -188,8 +197,10 @@ internal class CarMicExperimentController(
             log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=arm accepted=false reason=call-busy")
             return false
         }
-        if (!gate.arm(mode)) return false
-        lastResult = "已授权 ${mode.name}（30s 内等待 0x10024）"
+        synchronized(lock) {
+            if (activeMode != null || awaitingAnswer() || !gate.arm(mode)) return false
+            lastResult = "已授权 ${mode.name}（30s 内等待 0x10024）"
+        }
         log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=arm accepted=true")
         return true
     }
@@ -204,6 +215,7 @@ internal class CarMicExperimentController(
             lastResult = "已有实验进行中：${activeMode?.name}"
             return false
         }
+        if (awaitingAnswer()) return false
         val blocked = currentBlockedReason()
         if (blocked != null) {
             lastResult = "输入流已 BLOCKED：$blocked"
@@ -229,7 +241,7 @@ internal class CarMicExperimentController(
             lastResult = "拒绝：${prep.reason}"
             return false
         }
-        return launchInput(mode, context, entry = "user", expectedRevoke = expectedRevoke)
+        return launchInput(mode, context, entry = "user", expectedRevoke = expectedRevoke, requestedAtMs = nowMs())
     }
 
     fun onVoiceCommand(
@@ -250,34 +262,37 @@ internal class CarMicExperimentController(
     }
 
     fun stopAll(reason: String) {
-        gate.clear()
         val currentRun: InjectionRun?
         val currentInput: CarMicInputSession?
         val hadActive: Boolean
         synchronized(lock) {
-            invalidateStartsLocked()
+            val armed = gate.armedMode()
+            gate.clear()
             currentRun = injectionRun
             currentInput = inputSession
             hadActive = currentRun != null || currentInput != null
             currentRun?.stop(reason, normal = false)
+            currentInput?.requestStop(reason)
+            invalidateStartsLocked()
+            if (armed != null) lastResult = "已撤销 ${armed.name} 授权"
             if (hadActive) lastResult = "停止中：$reason"
         }
         if (currentRun != null) {
             currentRun.writer?.close()
         }
-        currentInput?.requestStop(reason)
     }
 
     fun resetForNewSession() {
-        gate.clear()
         reconcileConnectionState()
         val currentRun: InjectionRun?
         val currentInput: CarMicInputSession?
         synchronized(lock) {
-            invalidateStartsLocked()
+            gate.clear()
             currentRun = injectionRun
             currentInput = inputSession
             currentRun?.stop("session-reset", normal = false)
+            currentInput?.requestStop("session-reset")
+            invalidateStartsLocked()
             voiceModuleTracker.reset()
             if (blockedConnection == null) blockedReason = null
             lastResult = if (currentRun != null || currentInput != null) "停止中：session-reset" else "新会话已复位"
@@ -285,7 +300,6 @@ internal class CarMicExperimentController(
         currentRun?.let {
             it.writer?.close()
         }
-        currentInput?.requestStop("session-reset")
     }
 
     fun statusText(): String {
@@ -295,34 +309,60 @@ internal class CarMicExperimentController(
             "active=${activeMode?.name ?: "none"} blocked=$blocked last=$lastResult"
     }
 
+    fun inProgress(): Boolean = activeMode != null || gate.armedMode() != null
+
+    fun panelStatus(): String {
+        if (currentBlockedReason() != null) return "停麦未确认，请断开投屏并检查车机"
+        if (gate.armedMode() != null) return "等待触发，请在授权后 30 秒内点车机屏幕的语音入口"
+        if (activeMode != null) {
+            if (inputSession?.isStopping() == true) return "停止中，正在确认车机停麦"
+            return lastResult
+        }
+        return when {
+            lastResult == "拒绝：call-busy" -> "通话占用音频，请稍后再试"
+            lastResult == "拒绝：BUSY" -> "车机音频通道正在播放，暂时无法收音"
+            lastResult.startsWith("拒绝") -> "请检查投屏连接和车机麦克风设置"
+            else -> "当前未收音，选择一项开始实验"
+        }
+    }
+
+    fun expireAuthorization() {
+        synchronized(lock) {
+            val mode = gate.takeExpired() ?: return
+            if (activeMode != null || observations.pending != null || mode !in CarMicExperiment.selectableModes) return
+            lastResult = "授权到期，未收到车机语音请求"
+            observations.completed(routeToken.incrementAndGet(), mode, false, "not-triggered")
+        }
+    }
+
     private fun onModuleStatus(modules: List<CarLifeProtocol.ModuleStatus>) {
         if (voiceModuleTracker.onModuleStatus(modules)) revokeCurrent("voice-exit", fromVoiceModule = true)
     }
 
     private fun onRecognition() {
-        val ticket = gate.ticket() ?: return
-        val armed = ticket.mode
-        if (armed.isImmediateInput) {
-            log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=immediate-only")
-            return
-        }
-        if (rejectDisabled107(armed, "0x10024")) return
-        if (activeMode != null) {
-            log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=busy")
-            return
-        }
-        if (callBusy()) {
-            gate.clear()
-            log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=call-busy")
-            lastResult = "拒绝：call-busy"
-            return
-        }
-        val expectedRevoke = revokeVersion.get()
-        voiceModuleTracker.reset()
-        if (!gate.consume(ticket)) {
+        val requestedAtMs = nowMs()
+        val armed: CarMicExperiment
+        val expectedRevoke =
+            synchronized(lock) {
+                armed = gate.takeForRecognition() ?: return
+                if (armed.isImmediateInput) {
+                    log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=immediate-only")
+                    return
+                }
+                if (rejectDisabled107(armed, "0x10024")) return
+                if (activeMode != null || awaitingAnswer()) {
+                    log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=busy")
+                    return
+                }
+                voiceModuleTracker.reset()
+                revokeVersion.get()
+            }
+        val busy = callBusy()
+        if (revokeVersion.get() != expectedRevoke) {
             log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=expired")
             return
         }
+        if (busy) return rejectTrigger(armed, expectedRevoke, "call-busy")
         if (armed.isInjection || armed.isNoInput) {
             startInjection(armed, expectedRevoke)
             return
@@ -334,14 +374,28 @@ internal class CarMicExperimentController(
             lastResult = "输入流已 BLOCKED：$blocked"
             return
         }
-        val prep = prepareInput(route, formalCarLife = !armed.isImmediateInput)
+        val owner = carLife()
+        val prep = prepareInput(route, formalCarLife = true, pcmOnly = armed == CarMicExperiment.C_100)
         val context = prep.context
-        if (context == null) {
-            log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=${prep.reason}")
-            lastResult = "拒绝：${prep.reason}"
-            return
+        if (context == null || owner == null || carLife() !== owner) {
+            return rejectTrigger(armed, expectedRevoke, prep.reason.ifEmpty { "session-invalid" })
         }
-        launchInput(armed, context, entry = "0x10024", expectedRevoke = expectedRevoke)
+        launchInput(armed, context, "0x10024", expectedRevoke, requestedAtMs, owner)
+    }
+
+    private fun rejectTrigger(
+        mode: CarMicExperiment,
+        expectedRevoke: Long,
+        reason: String,
+    ) {
+        log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=0x10024 accepted=false reason=$reason")
+        synchronized(lock) {
+            if (activeMode != null || observations.pending != null || revokeVersion.get() != expectedRevoke) return
+            lastResult = "拒绝：$reason"
+            if (mode != CarMicExperiment.C_100) return
+            observations.completed(routeToken.incrementAndGet(), mode, false, reason)
+        }
+        notifyRunFinished(mode, lastResult)
     }
 
     private fun onPrepare() {
@@ -380,26 +434,25 @@ internal class CarMicExperimentController(
     ) {
         val mode: CarMicExperiment?
         val run: InjectionRun?
-        val session: CarMicInputSession?
         synchronized(lock) {
             mode = activeMode
             if (fromVoiceModule && mode?.isImmediateInput == true) {
                 log("CAR-MIC: VOICE_MODULE exit ignored active=${mode.name}")
                 return
             }
-            invalidateStartsLocked(fromVoiceModule)
             run = injectionRun
-            session = inputSession
             if (mode?.isInjection == true || mode?.isNoInput == true) run?.stop(reason, normal = false)
+            // 先发布结束原因并停写，再撤销代次，避免收音线程把正常退出误判为连接失效。
+            if (mode?.inputRoute != null) {
+                inputSession?.requestStop(reason)
+                lastResult = "停止中：$reason"
+            }
+            invalidateStartsLocked(fromVoiceModule)
         }
         if (fromVoiceModule) log("CAR-MIC: VOICE_MODULE exit active=${mode?.name ?: "none"}")
         if (mode?.isInjection == true || mode?.isNoInput == true) {
             run?.writer?.close()
             return
-        }
-        if (mode?.inputRoute != null) {
-            session?.requestStop(reason)
-            lastResult = "停止中：$reason"
         }
     }
 
@@ -428,7 +481,7 @@ internal class CarMicExperimentController(
         var runRevoke = 0L
         val run =
             synchronized(lock) {
-                if (activeMode != null) {
+                if (activeMode != null || observations.pending != null) {
                     log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=0x10024 accepted=false reason=busy")
                     return
                 }
@@ -456,7 +509,7 @@ internal class CarMicExperimentController(
         } else {
             log(
                 "CAR-MIC: MIC_REQUEST mode=${mode.name} entry=0x10024 accepted=true " +
-                    "short=${mode.phraseId} delayMs=$injectionDelayMs",
+                    "short=${mode.phraseId} delayMs=$injectionDelayMs round=$runToken",
             )
         }
         Thread({ runInjection(run) }, "car-mic-a1-${mode.name.lowercase()}").apply {
@@ -496,6 +549,7 @@ internal class CarMicExperimentController(
     private fun runInjection(run: InjectionRun) {
         var writer: MicVoiceWriter? = null
         var frames = 0
+        var complete = false
         var logged = false
         try {
             if (run.mode.isNoInput) {
@@ -519,7 +573,7 @@ internal class CarMicExperimentController(
             val pcm = bytes?.let { MicWav.pcm16Mono16k(it) }
             val frameSize = MicVoiceWriter.PCM_FRAME_BYTES
             if (pcm == null || pcm.size < frameSize) {
-                log("CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} frames=0 reason=no-debug-wav")
+                log("CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} round=${run.token} frames=0 reason=no-debug-wav")
                 lastResult = "失败：调试 WAV 不可用"
                 logged = true
                 return
@@ -531,9 +585,9 @@ internal class CarMicExperimentController(
                 run.stop("session-invalid", normal = false)
                 return
             }
-            val opened = run.session.openVoiceMicWriter()
+            val opened = run.session.openVoiceMicWriter(authorized = { run.stopReason == null && carLife() === run.session })
             if (opened == null) {
-                log("CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} frames=0 reason=VOICE_WRITE_FAILED")
+                log("CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} round=${run.token} frames=0 reason=VOICE_WRITE_FAILED")
                 lastResult = "失败：VOICE 写线程未建立"
                 logged = true
                 return
@@ -573,12 +627,13 @@ internal class CarMicExperimentController(
                 stats = opened.statsSummary()
             }
             run.session.clearVoiceMicWriter(opened)
+            complete = stopped && run.stopReason == null && !opened.hasFailed() && opened.sentFrames() == totalFrames
             if (!stopped) {
                 synchronized(lock) { if (blockedConnection == null) blockedReason = "VOICE_WRITER_STUCK" }
                 log("CAR-MIC: BLOCKED mode=${run.mode.name} reason=VOICE_WRITER_STUCK")
             }
             log(
-                "CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} frames=$frames bytes=${frames * frameSize} " +
+                "CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} round=${run.token} offeredFrames=$frames " +
                     "stop=${run.stopReason ?: "phrase-complete"} writerStopped=$stopped $stats",
             )
             logged = true
@@ -595,13 +650,13 @@ internal class CarMicExperimentController(
                     log("CAR-MIC: BLOCKED mode=${run.mode.name} reason=VOICE_WRITER_STUCK")
                 }
             }
-            log("CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} 失败 reason=${error.javaClass.simpleName}")
+            log("CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} round=${run.token} 失败 reason=${error.javaClass.simpleName}")
             logged = true
             lastResult = "注入失败：${error.javaClass.simpleName}"
         } finally {
             if (!logged) {
                 log(
-                    "CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} frames=$frames " +
+                    "CAR-MIC: MIC_VR_WRITE mode=${run.mode.name} round=${run.token} offeredFrames=$frames frames=0 " +
                         "stop=${run.stopReason ?: "not-started"} writer=not-opened",
                 )
             }
@@ -610,6 +665,12 @@ internal class CarMicExperimentController(
             synchronized(lock) {
                 if (injectionRun === run) {
                     injectionRun = null
+                    observations.completed(
+                        run.token,
+                        run.mode,
+                        complete,
+                        run.stopReason ?: if (complete) "phrase-complete" else "injection-incomplete",
+                    )
                     activeMode = null
                     voiceModuleTracker.reset()
                     if (!logged) {
@@ -642,6 +703,7 @@ internal class CarMicExperimentController(
     private fun prepareInput(
         route: MicInputRoute,
         formalCarLife: Boolean,
+        pcmOnly: Boolean = false,
     ): InputPrep {
         if (callBusy()) return InputPrep(null, "call-busy")
         if (route == MicInputRoute.SHARED_100 && type100Mutex.isPlaybackBusy(isPlayback100Running)) {
@@ -661,8 +723,10 @@ internal class CarMicExperimentController(
         val secret = sharedSecret()?.takeIf { it.isNotEmpty() } ?: return InputPrep(null, "no-secret")
         val activeNetwork = network() ?: return InputPrep(null, "no-network")
         val peer = activeClient.currentPeerAddress() ?: return InputPrep(null, "no-peer")
-        val profile =
-            activeClient.micInputProfile(route, opusSupported()) ?: return InputPrep(null, "UNSUPPORTED")
+        // 已声明 100 PCM 时无需在界面或命令线程探测 Opus，C100 也不回退到未验证的编码。
+        val pcm = if (route == MicInputRoute.SHARED_100) activeClient.micInputProfile(route, false) else null
+        val profile = pcm ?: (if (pcmOnly) null else activeClient.micInputProfile(route, opusSupported()))
+        if (profile == null) return InputPrep(null, "UNSUPPORTED")
         return InputPrep(InputContext(activeClient, epoch, secret, activeNetwork, peer, profile), "")
     }
 
@@ -671,12 +735,14 @@ internal class CarMicExperimentController(
         context: InputContext,
         entry: String,
         expectedRevoke: Long,
+        requestedAtMs: Long,
+        owner: CarLifeSession? = null,
     ): Boolean {
         var runToken = 0L
         var runRevoke = 0L
         lateinit var session: CarMicInputSession
         synchronized(lock) {
-            if (activeMode != null) {
+            if (activeMode != null || observations.pending != null) {
                 log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=$entry accepted=false reason=busy")
                 return false
             }
@@ -706,21 +772,37 @@ internal class CarMicExperimentController(
 
             fun formalCarLifeReady(): Boolean {
                 if (mode.isImmediateInput) return true
-                val session = carLife() ?: return false
-                return session.isRunning &&
-                    session.isVideoRunning() &&
-                    session.isChannelOpen(CarLifeChannel.COMMAND) &&
-                    session.isChannelOpen(CarLifeChannel.VOICE)
+                return owner != null &&
+                    owner === carLife() &&
+                    owner.isRunning &&
+                    owner.isVideoRunning() &&
+                    owner.isChannelOpen(CarLifeChannel.COMMAND) &&
+                    owner.isChannelOpen(CarLifeChannel.VOICE)
             }
 
             fun authorized() =
                 routeToken.get() == runToken &&
                     revokeVersion.get() == runRevoke &&
-                    activeMode != null &&
+                    activeMode == mode &&
                     inputSession === session &&
+                    !session.isStopping() &&
+                    client() === context.client &&
                     context.client.isConnectionCurrent(context.epoch) &&
                     context.client.sessionActive &&
                     formalCarLifeReady()
+
+            val live =
+                if (mode == CarMicExperiment.C_100) {
+                    LiveMicUplink(checkNotNull(owner), requestedAtMs, nowMs, ::authorized)
+                } else {
+                    null
+                }
+            context.live = live
+
+            fun withinSetupWindow() = live == null || nowMs() - requestedAtMs < LiveMicUplink.FIRST_PCM_MS
+
+            fun denied(reason: String) = MicInputSetupOutcome("denied", MicInputProfileSelector.rejected(reason), 0, false)
+
             session =
                 CarMicInputSession(
                     profile = context.profile,
@@ -730,25 +812,38 @@ internal class CarMicExperimentController(
                     peerAddress = context.peer,
                     network = context.network,
                     setup = { profile, id, port, epoch ->
-                        if (!authorized()) {
-                            MicInputSetupOutcome("denied", MicInputProfileSelector.rejected("not-authorized"), 0, false)
-                        } else {
-                            onInputSetupAttempt()
-                            context.client.setupMicInput(profile, id, port, epoch) { authorized() }
+                        when {
+                            !authorized() || callBusy() -> denied("not-authorized")
+                            live != null && !live.open() -> denied("voice-unavailable")
+                            !withinSetupWindow() -> denied("first-pcm-timeout")
+                            else -> {
+                                onInputSetupAttempt()
+                                val remaining =
+                                    if (live != null) {
+                                        (LiveMicUplink.FIRST_PCM_MS - (nowMs() - requestedAtMs)).coerceAtLeast(1L).toInt()
+                                    } else {
+                                        3_000
+                                    }
+                                context.client.setupMicInput(profile, id, port, epoch, remaining) {
+                                    authorized() && withinSetupWindow()
+                                }
+                            }
                         }
                     },
                     teardown = { streamType, epoch -> context.client.teardownMicInput(streamType, epoch) },
-                    isValid = {
-                        routeToken.get() == runToken &&
-                            revokeVersion.get() == runRevoke &&
-                            context.client.isConnectionCurrent(context.epoch) &&
-                            context.client.sessionActive &&
-                            formalCarLifeReady()
+                    isValid = ::authorized,
+                    sink = { pcm ->
+                        if (live != null && !live.offer(pcm)) session.requestStop("voice-write-failed")
                     },
-                    sink = {},
-                    log = log,
+                    log = { line -> log("$line round=$runToken experiment=${mode.name}") },
                     onFinished = { finished -> finishInput(runToken, finished, context) },
                     releaseValid = { context.client.isConnectionCurrent(context.epoch) },
+                    nowMs = nowMs,
+                    requestedAtMs = if (live != null) requestedAtMs else null,
+                    maxDurationMs = LiveMicUplink.MAX_DURATION_MS,
+                    firstPcmTimeoutMs = if (live != null) LiveMicUplink.FIRST_PCM_MS else 5_000L,
+                    idleTimeoutMs = if (live != null) 1_000L else 3_000L,
+                    onCaptureStopped = { live?.stop() },
                 )
             activeMode = mode
             inputSession = session
@@ -756,7 +851,7 @@ internal class CarMicExperimentController(
         }
         log(
             "CAR-MIC: MIC_REQUEST mode=${mode.name} entry=$entry accepted=true " +
-                "format=${context.profile.label}",
+                "format=${context.profile.label} round=$runToken",
         )
         if (!session.start()) {
             finishInput(runToken, session, context)
@@ -772,6 +867,14 @@ internal class CarMicExperimentController(
         context: InputContext,
     ) {
         val info = session.endInfo
+        val live = context.live
+        val writerStopped = live?.finish() ?: true
+        if (live != null) {
+            log(
+                "CAR-MIC: MIC_VR_WRITE mode=C_100 round=$runToken stop=${info?.reason} writerStopped=$writerStopped " +
+                    "firstPcmMs=${info?.firstPcmMs} ${live.stats()}",
+            )
+        }
         val key = ConnectionKey(context.client, context.epoch)
         val connectionCurrent = keyCurrent(key)
         val blocked =
@@ -783,6 +886,7 @@ internal class CarMicExperimentController(
                     info.releaseExpected && info.remoteRelease != "ok" -> "RELEASE_UNKNOWN"
                     info.remoteRelease == "ok" && !info.observeComplete -> "RELEASE_UNOBSERVED"
                     info.observePeerPackets > 0 -> "RTP_AFTER_TEARDOWN"
+                    !writerStopped -> "VOICE_WRITER_STUCK"
                     else -> null
                 }
             }
@@ -810,10 +914,24 @@ internal class CarMicExperimentController(
         if (!keepLease) releaseInput100Lease(runToken)
         var finished: Pair<CarMicExperiment, String>? = null
         synchronized(lock) {
-            if (current) {
-                if (inputSession === session) inputSession = null
+            if (current && inputSession === session) {
+                inputSession = null
                 val mode = activeMode
                 if (mode?.inputRoute != null) {
+                    val reason = info?.reason ?: "start-failed"
+                    val normalEnd =
+                        if (mode.isImmediateInput) {
+                            reason == "user-stop" || reason == "max-duration"
+                        } else {
+                            reason == "voice-exit" || reason == "recognition-end"
+                        }
+                    val usable =
+                        normalEnd &&
+                            connectionCurrent &&
+                            info?.setupAccepted == true &&
+                            info.decodedSamples > 0 &&
+                            (live == null || live.hasSentAudio())
+                    observations.completed(runToken, mode, usable, reason, releaseWarning = blocked != null)
                     activeMode = null
                     finished = mode to lastResult
                 }

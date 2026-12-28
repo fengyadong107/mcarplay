@@ -30,11 +30,13 @@ internal data class MicInputEndInfo(
     val observeComplete: Boolean = false,
     val observeActualMs: Long = 0L,
     val observeDrained: Long = 0L,
+    val firstPcmMs: Long = -1L,
+    val decodedSamples: Long = 0L,
 )
 
 /**
- * 批次 2b 供音端：绑定本轮网络与本地 UDP 端口，按 type 发出一次输入流 SETUP，
- * 只接收、认证、解码并统计（不写 9242）。停止后按 type TEARDOWN，并保留 UDP 观察窗。
+ * 绑定本轮网络与本地 UDP 端口，按 type 发出一次输入流 SETUP，认证、解码并将 PCM 交给 sink。
+ * 停止后先通知下游停止采集，再按 type TEARDOWN 并保留 UDP 观察窗。
  */
 internal class CarMicInputSession(
     val profile: MicInputProfile,
@@ -56,6 +58,8 @@ internal class CarMicInputSession(
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val decoderFactory: (MicInputProfile) -> MicDecoder? = MicDecoderFactory::create,
     private val releaseValid: () -> Boolean = isValid,
+    private val requestedAtMs: Long? = null,
+    private val onCaptureStopped: () -> Unit = {},
 ) {
     private data class ObserveResult(
         val all: Long,
@@ -67,6 +71,8 @@ internal class CarMicInputSession(
 
     private val started = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    private val captureStopped = AtomicBoolean(false)
+    private val timingOrigin = if (requestedAtMs == null) "receive" else "request"
 
     @Volatile
     private var stopReason: String? = null
@@ -116,10 +122,21 @@ internal class CarMicInputSession(
         return true
     }
 
+    fun isStopping(): Boolean = stopReason != null || captureStopped.get()
+
     fun requestStop(reason: String) {
-        if (stopReason == null) {
+        synchronized(captureStopped) {
+            if (stopReason != null) return
             stopReason = reason
-            log("CAR-MIC: 停止请求 mode=${profile.route.label} reason=$reason")
+            notifyCaptureStopped()
+        }
+        runCatching { log("CAR-MIC: 停止请求 mode=${profile.route.label} reason=$reason") }
+    }
+
+    private fun notifyCaptureStopped() {
+        // 若外部停止与接收线程退出同时发生，TEARDOWN 也要等停止回调返回。
+        synchronized(captureStopped) {
+            if (captureStopped.compareAndSet(false, true)) runCatching { onCaptureStopped() }
         }
     }
 
@@ -131,7 +148,6 @@ internal class CarMicInputSession(
     }
 
     private fun run() {
-        val runStartedAt = nowMs()
         var endReason = "unknown"
         var setupAttempted = false
         var setupCompleted = false
@@ -142,11 +158,12 @@ internal class CarMicInputSession(
         var release = "skipped"
         var teardownAttempted = false
         var observed = ObserveResult(0, 0, 0, false, 0)
-        var lastStats = ""
+        var lastStats: String? = null
         var decoder: MicDecoder? = null
         var rtp: MicRtpDecoder? = null
         var dataSocket: DatagramSocket? = null
         try {
+            val sessionStartedAt = requestedAtMs ?: nowMs()
             val opened = openSocket()
             if (opened == null) {
                 endReason = "socket-bind-failed"
@@ -164,6 +181,12 @@ internal class CarMicInputSession(
                 return
             }
             val setupStarted = nowMs()
+            if (requestedAtMs != null) {
+                timeoutReason(setupStarted, sessionStartedAt)?.let {
+                    endReason = it
+                    return
+                }
+            }
             setupAttempted = true
             val outcome = setup(profile, connectionId, dataPort, epoch)
             setupCompleted = true
@@ -191,8 +214,8 @@ internal class CarMicInputSession(
                 endReason = "session-invalid"
                 return
             }
-            if (nowMs() - runStartedAt >= maxDurationMs) {
-                endReason = "max-duration"
+            timeoutReason(nowMs(), sessionStartedAt)?.let {
+                endReason = it
                 return
             }
             decoder = decoderFactory(profile)
@@ -208,8 +231,8 @@ internal class CarMicInputSession(
                 endReason = "session-invalid"
                 return
             }
-            if (nowMs() - runStartedAt >= maxDurationMs) {
-                endReason = "max-duration"
+            timeoutReason(nowMs(), sessionStartedAt)?.let {
+                endReason = it
                 return
             }
             val key = MicRtpDecoder.deriveInputKey(sharedSecret, connectionId)
@@ -217,15 +240,17 @@ internal class CarMicInputSession(
             rtp = decoderRtp
             adapterRateHz = decoder.outputRateHz
             adapter = MicPcmAdapter(adapterRateHz, profile.channels)
-            endReason = receiveLoop(opened, decoderRtp, decoder, runStartedAt)
+            endReason = receiveLoop(opened, decoderRtp, decoder, sessionStartedAt)
             lastStats = statsSummary(decoderRtp)
-            log("CAR-MIC: MIC_RX mode=${profile.route.label} reason=$endReason $lastStats")
         } catch (error: Exception) {
             endReason = "error-${error.javaClass.simpleName}"
             if (setupAttempted && !setupCompleted) setupUncertain = true
-            rtp?.let { lastStats = statsSummary(it) }
-            log("CAR-MIC: MIC_RX mode=${profile.route.label} reason=$endReason $lastStats")
+            lastStats = rtp?.let { statsSummary(it) }.orEmpty()
         } finally {
+            notifyCaptureStopped()
+            lastStats?.let { stats ->
+                runCatching { log("CAR-MIC: MIC_RX mode=${profile.route.label} reason=$endReason $stats") }
+            }
             releaseExpected = setupAttempted && (setupAccepted || setupUncertain || setupAllocated)
             if (releaseExpected) {
                 if (!closed.get() && releaseValid()) {
@@ -249,11 +274,13 @@ internal class CarMicInputSession(
                     remoteRelease = release,
                     observePackets = observed.all,
                     observePeerPackets = observed.peer,
-                    stats = lastStats,
+                    stats = lastStats.orEmpty(),
                     releaseExpected = releaseExpected,
                     observeComplete = observed.complete,
                     observeActualMs = observed.actualMs,
                     observeDrained = observed.drained,
+                    firstPcmMs = firstPcmMs,
+                    decodedSamples = decodedSamples,
                 )
             log(
                 "CAR-MIC: MIC_END mode=${profile.route.label} reason=$endReason setupAccepted=$setupAccepted " +
@@ -273,21 +300,18 @@ internal class CarMicInputSession(
         decoder: MicDecoder,
         sessionStartedAt: Long,
     ): String {
-        val startedAt = nowMs()
-        var firstValidAt: Long? = null
-        var lastValidAt = startedAt
+        val startedAt = requestedAtMs ?: nowMs()
+        var lastValidAt: Long? = null
+        var levelStartedAt = 0L
+        var levelSamples = 0L
+        var levelPeak = 0
+        var levelSquareSum = 0.0
         val buffer = ByteArray(8192)
         while (true) {
             stopReason?.let { return it }
-            if (!isValid()) return "session-invalid"
+            if (!isValid()) return stopReason ?: "session-invalid"
             val now = nowMs()
-            if (now - sessionStartedAt >= maxDurationMs) return "max-duration"
-            if (firstValidAt == null && now - startedAt >= firstPcmTimeoutMs) {
-                return noValidPcmReason()
-            }
-            if (firstValidAt != null && now - lastValidAt >= idleTimeoutMs) {
-                return if (authFailed > 0) "AUTH_FAILED" else "NO_RTP"
-            }
+            timeoutReason(now, sessionStartedAt, startedAt, lastValidAt)?.let { return it }
             val datagram = DatagramPacket(buffer, buffer.size)
             val packet =
                 try {
@@ -335,28 +359,63 @@ internal class CarMicInputSession(
             }
             val pcm16 = adapter?.convert(decoded) ?: continue
             if (pcm16.isEmpty()) continue
-            var silent = true
+            var packetPeak = 0
+            var packetSquareSum = 0.0
             for (index in 0 until pcm16.size step 2) {
                 val sample = (((pcm16[index + 1].toInt() and 0xFF) shl 8) or (pcm16[index].toInt() and 0xFF)).toShort().toInt()
-                if (sample != 0) silent = false
-                val magnitude = kotlin.math.abs(sample)
-                if (magnitude > peak) peak = magnitude
-                squareSum += sample.toDouble() * sample
+                packetPeak = maxOf(packetPeak, kotlin.math.abs(sample))
+                packetSquareSum += sample.toDouble() * sample
             }
+            val canDeliver = !closed.get() && isValid()
+            val readyAt = nowMs()
+            // 取包、解码或授权检查都可能跨过本轮上行截止时间。
+            if (requestedAtMs != null) {
+                timeoutReason(readyAt, sessionStartedAt, startedAt, lastValidAt)?.let { return it }
+            }
+            peak = maxOf(peak, packetPeak)
+            squareSum += packetSquareSum
             decodedSamples += pcm16.size / 2
+            val silent = packetPeak == 0
             if (silent) silentPackets++
-            if (firstValidAt == null) {
-                firstValidAt = now
-                firstPcmMs = nowMs() - startedAt
+            if (lastValidAt == null) firstPcmMs = readyAt - startedAt
+            if (canDeliver && stopReason == null) sink(pcm16)
+            if (lastValidAt == null) {
+                levelStartedAt = readyAt
                 log(
-                    "CAR-MIC: 首个有效 PCM mode=${profile.route.label} elapsedMs=$firstPcmMs " +
+                    "CAR-MIC: 首个有效 PCM mode=${profile.route.label} elapsedMs=$firstPcmMs timingOrigin=$timingOrigin " +
                         "bytes=${pcm16.size} rate=${decoder.outputRateHz}→16000 silent=$silent",
                 )
             }
-            lastValidAt = now
-            if (!closed.get() && isValid() && stopReason == null) sink(pcm16)
+            lastValidAt = if (requestedAtMs != null) readyAt else now
+            if (profile.route == MicInputRoute.SHARED_100) {
+                levelSamples += pcm16.size / 2
+                levelPeak = maxOf(levelPeak, packetPeak)
+                levelSquareSum += packetSquareSum
+                if (readyAt - levelStartedAt >= 1_000L) {
+                    val peakPct = levelPeak * 100 / 32768
+                    val rmsPct = (kotlin.math.sqrt(levelSquareSum / levelSamples) * 100 / 32768).toInt()
+                    log("CAR-MIC: MIC_LEVEL samples=$levelSamples peakPct=$peakPct rmsPct=$rmsPct")
+                    levelStartedAt = readyAt
+                    levelSamples = 0L
+                    levelPeak = 0
+                    levelSquareSum = 0.0
+                }
+            }
         }
     }
+
+    private fun timeoutReason(
+        now: Long,
+        sessionStartedAt: Long,
+        firstPcmStartedAt: Long? = requestedAtMs,
+        lastPcmAt: Long? = null,
+    ): String? =
+        when {
+            now - sessionStartedAt >= maxDurationMs -> "max-duration"
+            lastPcmAt != null && now - lastPcmAt >= idleTimeoutMs -> if (authFailed > 0) "AUTH_FAILED" else "NO_RTP"
+            lastPcmAt == null && firstPcmStartedAt != null && now - firstPcmStartedAt >= firstPcmTimeoutMs -> noValidPcmReason()
+            else -> null
+        }
 
     private fun noValidPcmReason(): String =
         when {
@@ -413,7 +472,7 @@ internal class CarMicInputSession(
             "malformed=$malformed authFailed=$authFailed duplicate=$duplicate reordered=$reordered " +
             "lost=${rtp.lostPackets} decodeErrors=$decodeErrors decodedBytes=$decodedBytes " +
             "samples=$decodedSamples silentPackets=$silentPackets peak=$peak rms=$rms " +
-            "firstPacketMs=$firstPacketMs firstPcmMs=$firstPcmMs srcRate=$adapterRateHz dstRate=16000"
+            "firstPacketMs=$firstPacketMs firstPcmMs=$firstPcmMs timingOrigin=$timingOrigin srcRate=$adapterRateHz dstRate=16000"
     }
 
     private fun openSocket(): DatagramSocket? =

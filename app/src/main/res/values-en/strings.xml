@@ -42,6 +42,9 @@
     <string name="app_name">mcarplay</string>
     <string name="app_subtitle">Unofficial experimental CarPlay-compatible sender</string>
     <string name="car_settings">Car settings</string>
+    <string name="car_mic_panel_title">Car microphone tests (standardDebug) · Park first. Select results after each test to export a report.</string>
+    <string name="car_mic_round_summary">Test %1$d · %2$s\n%3$s</string>
+    <string name="car_mic_question_progress">%1$d/%2$d · %3$s</string>
     <string name="carlife_self_test_content_description">CarWith self-test</string>
     <string name="carlife_self_test_title">CarWith stream self-test</string>
     <string name="carlife_self_test_idle">Start CarWith to verify real H.264; disconnect other receivers first</string>
