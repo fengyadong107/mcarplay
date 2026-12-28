@@ -481,7 +481,8 @@ vehicle compatibility; the affected user's phone/head unit must still be reteste
 | `LOCATION_REQUIRED` | Android 12 WLAN permission/location-service prerequisite. |
 | `ENDPOINT_PENDING` | Awaiting receiver information; not a terminal failure. |
 | `BT_LINK_CLOSED` | Control link ended before session establishment. |
-| `WIFI_JOIN_FAILED`, `WIFI_LOST` | WLAN, nearby-device permission, system join confirmation and hotspot. |
+| `WIFI_JOIN_FAILED` | Check WLAN, nearby-device permission, system join confirmation and hotspot. |
+| `WIFI_LOST` | The car Wi-Fi binding was lost or replaced. During ordinary discovery this ends the attempt before pairing. Check the next Wi-Fi join and any late `0x4301`. |
 | `PAIRING_FAILED` | AirPlay pairing responses and receiver state. |
 | `SETUP_FAILED` | SETUP status and advertised capabilities. |
 | `CARWITH_FAILED` | Component versions, entry, original permissions, handshake and source video. |
@@ -547,6 +548,14 @@ does not prove that attempt created the failing thread. Inspect the stack and ti
 静默超时会退避 30 秒，不计作对端断链。手动启动后的首次退避可将回连监听保留至原退避到期，不延长主动探测窗口。
 同一链路的 `LINK 0x4300 written`、`LINK 0x4300 ACK`、`iap2 first_4301` 分别记录末片写出完成、链路累计确认、
 读到首条完整端点消息。三者的 `atMs` 都从通道创建起算。链路确认不能证明车机已开启投屏，`unconfirmed` 表示缺少确认。
+
+普通连接在 `WIFI_JOINED` 后、首次交给 AirPlay 客户端前丢失或更换绑定时，以 `WIFI_LOST` 结束本轮发现。
+等待邀请和 mDNS 的任务会退出，旧邀请和解析缓存清零。若蓝牙仍在且有尚未消费的真实 `0x4301`，可用该帧重新入网。
+热点仍有效但未发现服务的 `nsd=no_service`、奇瑞提前断链恢复和已开始的配对或推流分别走原流程。
+
+收到 AES 种子后先回 ACK。有效的空载荷 `ENCRYPT_READY` 才开启命令解密。加密就绪且渠道准入通过前，语音相关命令只记录脱敏观察。
+首轮在种子后收到额外非空明文时开始限时等待 READY，通常为 5 秒。已附着且启用首帧观察的会话额外留出补入口时间，默认合计 13 秒。
+后续状态帧不延长时限。等待超时按普通失败结束，不触发解密重试。种子后完全静默时不会启动这项计时。
 
 正式投屏在视频初始化前明确遇到命令通道解密失败时，旧七路退出、会话仍有效且应用在前台才可重试一次公开入口。
 `HANDSHAKE_RETRY` 记录入口请求结果。重试时七路连接和命令握手各有 5 秒等待预算。若仍报 `CARWITH_HANDSHAKE_FAILED`，

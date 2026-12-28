@@ -175,6 +175,21 @@ class ConnectionTimelineTest {
     }
 
     @Test
+    fun discoveryLossEndsOnlyTheBoundAttemptEvenIfTheWarningArrivesLate() {
+        val id = timeline.begin("receiver")
+        timeline.stage(id, ConnectionStage.DISCOVERY)
+        timeline.abandon(id, cancelled = false, fallback = DiagnosticCode.WIFI_LOST)
+        assertEquals("failed", timeline.snapshot()!!.status)
+        assertEquals(DiagnosticCode.WIFI_LOST, timeline.snapshot()!!.code)
+        val retry = timeline.begin("receiver")
+        timeline.stage(retry, ConnectionStage.DISCOVERY)
+        timeline.issue(id, DiagnosticCode.WIFI_LOST)
+        timeline.abandon(id, cancelled = false, fallback = DiagnosticCode.WIFI_LOST)
+        assertNull(timeline.snapshot()!!.code)
+        assertEquals("waiting", timeline.snapshot()!!.status)
+    }
+
+    @Test
     fun realCancelIsUserStopAndUncancelledJoinFailureUsesFallback() {
         val cancelled = timeline.begin("receiver")
         timeline.abandon(cancelled, cancelled = true, fallback = DiagnosticCode.WIFI_JOIN_FAILED)

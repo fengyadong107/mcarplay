@@ -102,8 +102,9 @@ internal class ExternalAudioPacer(
 
     private var startAt = 0L
 
-    /** 上一个帧槽补的是静音（断流中）：此时不再等宽限，帧槽一到就补。 */
-    private var filling = false
+    /** 首个 Fill 后进入断流，直到 Send 才结束，Wait 和 Skip 不改变状态。 */
+    var filling = false
+        private set
 
     /** 帧时长（向下取整，只用于估算跳过的帧数）。 */
     private val frameNanos = samplesPerFrame * NANOS_PER_SECOND / sampleRate

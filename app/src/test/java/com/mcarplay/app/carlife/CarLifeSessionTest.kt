@@ -172,9 +172,36 @@ class CarLifeSessionTest {
         assertEquals(2, run.requests)
         assertEquals(2, run.connections)
         assertEquals(2, run.logs.count { "TX 0x18001" in it })
+        assertEquals(2, run.logs.count { it == "CARLIFE: 收到 ENCRYPT_READY" })
+        assertEquals(2, run.logs.count { it == "CARLIFE: 命令通道解密失败" })
         assertEquals(DiagnosticCode.CARWITH_HANDSHAKE_FAILED, run.session.endDiagnosticCode)
         assertEquals(1, run.ended.size)
         assertTrue((run.logs + run.ended + run.session.diagnosticSummary()).none { "private-input" in it })
+    }
+
+    @Test
+    fun malformedUnknownFrameWithoutReadyTimesOutWithoutDecryptionRetry() {
+        val run = HandshakeRun()
+        run.timeoutBeforeReady = true
+        run.connect()
+        assertEquals(1, run.requests)
+        assertEquals(1, run.connections)
+        assertEquals(DiagnosticCode.CARWITH_FAILED, run.session.endDiagnosticCode)
+        assertTrue(run.logs.any { "kind=0x10099" in it && "非protobuf" in it })
+        assertTrue(run.ended.single().contains("等待 ENCRYPT_READY 超时"))
+        assertTrue((run.logs + run.ended).none { "解密失败" in it || "private-input" in it })
+    }
+
+    @Test
+    fun attachedReadyDeadlineLeavesTimeForFirstFrameEntryRequest() {
+        val run = HandshakeRun()
+        run.attachExisting = true
+        run.timeoutBeforeReady = true
+        run.connect()
+        assertTrue(run.readyTimeoutMs > CarLifeSession.ATTACHED_FIRST_FRAME_WAIT_MS)
+        assertTrue(run.readyTimeoutMs <= CarLifeSession.ATTACHED_FIRST_FRAME_WAIT_MS + 5_000)
+        assertEquals(1, run.connections)
+        assertTrue(run.ended.single().contains("等待 ENCRYPT_READY 超时"))
     }
 
     @Test
@@ -285,6 +312,9 @@ class CarLifeSessionTest {
         var foreground = true
         var current = true
         var protocolErrorAt = 0
+        var attachExisting = false
+        var readyTimeoutMs = 0
+        var timeoutBeforeReady = false
         var timeoutOnRetry = false
         var retryResult = CarLifeLauncher.EntryLaunchResult.REQUESTED
         var onClose: () -> Unit = {}
@@ -331,7 +361,7 @@ class CarLifeSessionTest {
             var refused = false
             return CarLifeChannelConnector(
                 connect = { port ->
-                    if (!refused) {
+                    if (!attachExisting && !refused) {
                         refused = true
                         throw ConnectException("connection refused")
                     }
@@ -368,13 +398,51 @@ class CarLifeSessionTest {
                 assertNull(machine.payloadCipher)
                 if (connections == 2 && timeoutOnRetry) throw SocketTimeoutException("private-input")
                 if (connections == protocolErrorAt) return CarLifeProtocol.encodeCommand(CarLifeProtocol.MD_AUTH_RESULT).inputStream()
-                CarLifeStateMachine::class.java
-                    .getDeclaredField("payloadCipher")
-                    .apply { isAccessible = true }
-                    .set(machine, CarLifePayloadCipher(ByteArray(16)))
+                val originalTimeout = 20_000
+                soTimeout = originalTimeout
                 val match = CarLifeProtocol.encodeCommand(CarLifeProtocol.MD_PROTOCOL_MATCH)
-                val invalid = CarLifeProtocol.encodeCommand(CarLifeProtocol.MD_ENCRYPT_READY, "private-input".toByteArray())
-                return (match + invalid).inputStream()
+                val unknown = CarLifeProtocol.encodeCommand(0x10099, byteArrayOf(0x0F))
+                val ready = CarLifeProtocol.encodeCommand(CarLifeProtocol.MD_ENCRYPT_READY)
+                val invalid = CarLifeProtocol.encodeCommand(CarLifeProtocol.MD_AUTH_RESULT, "private-input".toByteArray())
+                return object : ByteArrayInputStream(match + unknown + ready + invalid) {
+                    override fun read(
+                        buffer: ByteArray,
+                        offset: Int,
+                        length: Int,
+                    ): Int {
+                        when (pos) {
+                            match.size -> stubAcceptedSeed(machine)
+                            match.size + unknown.size -> {
+                                readyTimeoutMs = soTimeout
+                                if (!attachExisting) assertTrue(soTimeout in 1..5_000)
+                                if (timeoutBeforeReady) throw SocketTimeoutException("private-input")
+                            }
+                            match.size + unknown.size + ready.size -> {
+                                assertTrue(machine.commandDecryptionActive)
+                                if (connections == 1) assertEquals(originalTimeout, soTimeout) else assertTrue(soTimeout in 1..5_000)
+                            }
+                        }
+                        return super.read(buffer, offset, length)
+                    }
+                }
+            }
+
+            /** 保留协议匹配和心跳，跳过密钥交换，实际接收空 READY 和随后的损坏命令。 */
+            private fun stubAcceptedSeed(machine: CarLifeStateMachine) {
+                assertEquals(CarLifeStateMachine.State.PROTOCOL_MATCHED, machine.state)
+
+                fun setField(
+                    name: String,
+                    value: Any,
+                ) {
+                    CarLifeStateMachine::class.java
+                        .getDeclaredField(name)
+                        .apply { isAccessible = true }
+                        .set(machine, value)
+                }
+                setField("state", CarLifeStateMachine.State.RSA_PUBLISHED)
+                setField("seedAccepted", true)
+                setField("payloadCipher", CarLifePayloadCipher(ByteArray(16)))
             }
         }
     }
@@ -699,6 +767,37 @@ class CarLifeSessionTest {
         val summary = session.diagnosticSummary()
         assertTrue(summary, summary.contains("voice=[0x10024=1"))
         assertTrue(summary, summary.contains("0x58001=1 0x50006=1(empty=1)"))
+    }
+
+    @Test
+    fun pendingHandshakeLogsVoiceCommandsWithoutTriggeringMicOrScreenCallbacks() {
+        val lines = mutableListOf<String>()
+        val calls = mutableListOf<Int>()
+        val session =
+            CarLifeSession(
+                Application(),
+                onAccessUnit = {},
+                onEnded = {},
+                log = { lines += it },
+                onVoiceCommand = { kind, _ -> calls += kind },
+                onReturnToCar = { calls += CarLifeProtocol.MD_RETURN_TO_CAR },
+            )
+        val router = field("commandRouter").get(session) as CarLifeCommandRouter
+        val handle =
+            CarLifeSession::class.java
+                .getDeclaredMethod("handleCommand", CarLifeFrame::class.java, CarLifeCommandRouter.Result::class.java)
+                .apply { isAccessible = true }
+        val status = CarLifeProtocol.pbBytes(2, CarLifeProtocol.pbInt(1, 4) + CarLifeProtocol.pbInt(2, 1))
+        val frames =
+            listOf(
+                CarLifeFrame(CarLifeProtocol.PORT_COMMAND, CarLifeProtocol.MD_MODULE_STATUS, 0, 0, status),
+                CarLifeFrame(CarLifeProtocol.PORT_COMMAND, CarLifeProtocol.MD_MIC_RECOGNITION, 0, 0, ByteArray(0)),
+                CarLifeFrame(CarLifeProtocol.PORT_COMMAND, CarLifeProtocol.MD_RETURN_TO_CAR, 0, 0, ByteArray(0)),
+            )
+        for (frame in frames) handle.invoke(session, frame, router.route(frame))
+        assertTrue(calls.isEmpty())
+        assertTrue(lines.any { "CARLIFE-VOICE: 命令 kind=0x10026" in it && "4(语音)=1" in it })
+        assertTrue(session.diagnosticSummary().contains("voice=[0x10024=1"))
     }
 
     @Test

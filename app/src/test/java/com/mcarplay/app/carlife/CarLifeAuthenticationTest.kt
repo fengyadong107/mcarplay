@@ -65,6 +65,19 @@ class CarLifeAuthenticationTest {
     }
 
     @Test
+    fun plaintextAdmissionAfterRsaPublicationFailsEvenBeforeSeed() {
+        val machine = connectedMachine(CarLifeSeedExchange())
+        machine.onInfo(infoPayload())
+        machine.onAuthResponse(CarLifeProtocol.pbString(1, proof))
+        machine.onFeatureRequest()
+        assertEquals(listOf(CarLifeProtocol.HU_RSA_PUBLIC_KEY), machine.onRsaKeyRequest().map { it.kind })
+
+        assertTrue(machine.onPeerAuthResult(CarLifeProtocol.pbInt(1, 1)).isEmpty())
+        assertEquals(CarLifeStateMachine.State.FAILED, machine.state)
+        assertFalse(machine.canInitializeVideo)
+    }
+
+    @Test
     fun encryptedLateAdmissionStillGatesVideoInitialization() {
         val machine = connectedMachine(CarLifeSeedExchange())
         machine.onInfo(infoPayload())
@@ -74,6 +87,8 @@ class CarLifeAuthenticationTest {
         )
         assertEquals(listOf(CarLifeProtocol.HU_FEATURE_RESPONSE), machine.onFeatureRequest().map { it.kind })
         finishEncryption(machine)
+        assertTrue(machine.commandDecryptionActive)
+        assertFalse(machine.canHandleUserCommands)
         assertFalse(machine.canInitializeVideo)
         assertTrue(machine.requestVideoInit().isEmpty())
         assertEquals(CarLifeStateMachine.State.ENCRYPTED, machine.state)
@@ -92,6 +107,7 @@ class CarLifeAuthenticationTest {
             admission.actions.map { it.kind },
         )
         assertTrue(admission.encryptionReady)
+        assertTrue(machine.canHandleUserCommands)
         assertEquals(listOf(CarLifeProtocol.VIDEO_ENCODER_INIT), machine.requestVideoInit().map { it.kind })
     }
 

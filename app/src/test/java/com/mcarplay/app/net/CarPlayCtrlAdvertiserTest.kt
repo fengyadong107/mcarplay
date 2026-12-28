@@ -19,6 +19,21 @@ import org.junit.Test
  */
 class CarPlayCtrlAdvertiserTest {
     @Test
+    fun inviteAcceptedBeforeNetworkLossCannotWakeTheNextDiscovery() {
+        val invites = CarPlayCtrlAdvertiser.Invitations()
+        val first = invites.epoch
+        assertEquals(1, invites.record(first, 10L))
+        invites.reset()
+        assertNull(invites.record(first, 20L))
+        assertEquals(0, invites.count)
+        assertEquals(0L, invites.lastAt)
+        assertEquals(1, invites.record(invites.epoch, 30L))
+        assertNull(invites.record(first, 40L))
+        assertEquals(1, invites.count)
+        assertEquals(30L, invites.lastAt)
+    }
+
+    @Test
     fun onlyFailedHandoffOnSameLiveBindingCanRetryOnce() {
         var requests = 0
         val retry = CarPlayCtrlAdvertiser.HandoffRetry("car", 42L) { requests++ }

@@ -568,13 +568,19 @@ class CarLifeSession(
             }
     }
 
-    /** 命令头和包体都可能短读，重试阶段所有 read 共用一个截止时刻。 */
+    /** 命令头和包体都可能短读，限时握手期间所有 read 共用一个截止时刻。 */
     internal class RetryHandshakeInput(
         input: InputStream,
         private val socket: Socket,
+        extraWaitMs: Long = 0,
         private val now: () -> Long,
     ) : FilterInputStream(input) {
-        private val deadline = now() + RETRY_HANDSHAKE_MS
+        private val deadline = now() + RETRY_HANDSHAKE_MS + extraWaitMs
+        private val originalTimeout = socket.soTimeout
+
+        fun restoreTimeout() {
+            socket.soTimeout = originalTimeout
+        }
 
         override fun read(
             buffer: ByteArray,
@@ -598,21 +604,36 @@ class CarLifeSession(
             activeConnector.socket(CarLifeChannel.COMMAND)
                 ?: throw EOFException("CarLife command channel is missing")
         val input = socket.getInputStream()
-        var handshake = if (retrying) RetryHandshakeInput(input, socket, ::monotonicMs) else null
+        var handshake = if (retrying) RetryHandshakeInput(input, socket, now = ::monotonicMs) else null
         while (running.get()) {
-            val frame = readCarLifeSocket(handshake ?: input, CarLifeChannel.COMMAND.port)
+            val frame =
+                try {
+                    readCarLifeSocket(handshake ?: input, CarLifeChannel.COMMAND.port)
+                } catch (error: SocketTimeoutException) {
+                    if (retrying || handshake == null) throw error
+                    fail("CarLife 等待 ENCRYPT_READY 超时")
+                    return null
+                }
             if (!running.get()) return null
-            if (handshake != null && entryRecovery?.handshakeRetryActive() != true) {
+            if (retrying && handshake != null && entryRecovery?.handshakeRetryActive() != true) {
                 failHandshake()
                 return null
             }
             commandFramesReceived++
+            val awaitingReady = stateMachine.awaitingEncryptReady
             val result = commandRouter.route(frame)
             handleCommand(frame, result)
             if (stateMachine.state == CarLifeStateMachine.State.FAILED) return result
-            if (handshake != null && stateMachine.videoFormat != null) {
-                socket.soTimeout = 0
-                handshake = null
+            if (handshake != null) {
+                val complete = if (retrying) stateMachine.videoFormat != null else stateMachine.commandDecryptionActive
+                if (complete) {
+                    handshake.restoreTimeout()
+                    handshake = null
+                }
+            } else if (!retrying && awaitingReady && frame.payload.isNotEmpty()) {
+                // 首轮只在种子后收到额外明文时开始计时。附着会话须给无首帧补入口留出时间。
+                val extraWaitMs = if (attachWatchThread != null) attachedFirstFrameWaitMs else 0L
+                handshake = RetryHandshakeInput(input, socket, extraWaitMs, ::monotonicMs)
             }
         }
         return null
@@ -626,13 +647,15 @@ class CarLifeSession(
         val voicePayload = result.voicePayload
         if (voicePayload != null) {
             log(voiceObserver.onCommand(frame.kind, voicePayload, elapsedMs()))
-            val modules =
-                if (frame.kind == CarLifeProtocol.MD_MODULE_STATUS) {
-                    CarLifeProtocol.parseModuleStatus(voicePayload)
-                } else {
-                    emptyList()
-                }
-            runCatching { onVoiceCommand(frame.kind, modules) }
+            if (!result.voiceObservationOnly) {
+                val modules =
+                    if (frame.kind == CarLifeProtocol.MD_MODULE_STATUS) {
+                        CarLifeProtocol.parseModuleStatus(voicePayload)
+                    } else {
+                        emptyList()
+                    }
+                runCatching { onVoiceCommand(frame.kind, modules) }
+            }
         }
         result.actions.forEach(::sendAction)
         if (result.returnToCar) onReturnToCar()

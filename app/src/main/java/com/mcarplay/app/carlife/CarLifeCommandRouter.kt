@@ -17,25 +17,36 @@ class CarLifeCommandRouter(
         /** 用户点了「返回车机」：应把主屏与主音频交还车机。 */
         val returnToCar: Boolean = false,
         val commandDecryptionFailed: Boolean = false,
-        /** 语音相关命令的解密后载荷；批次 1 交给会话全量记录，不做协议处理。 */
+        /** 语音命令的明文载荷，供会话全量观察。 */
         val voicePayload: ByteArray? = null,
+        /** 加密与渠道准入都完成前，只记录，禁止触发麦克风控制。 */
+        val voiceObservationOnly: Boolean = false,
     )
 
     /** 只在命令读取线程上访问。 */
     private val unknownKindCounts = HashMap<Int, Int>()
 
     fun route(frame: CarLifeFrame): Result {
-        if (frame.channel != CarLifeProtocol.PORT_COMMAND) {
+        if (frame.channel != CarLifeProtocol.PORT_COMMAND || stateMachine.state == CarLifeStateMachine.State.FAILED) {
             return Result(failed = true)
         }
         val decoded =
             try {
-                val cipher = stateMachine.payloadCipher
-                if (cipher == null || frame.payload.isEmpty()) frame else frame.copy(payload = cipher.decrypt(frame.payload))
+                // CarLife 8.6.8 can send plaintext MODULE_STATUS between the seed and ENCRYPT_READY.
+                if (!stateMachine.commandDecryptionActive || frame.payload.isEmpty()) {
+                    frame
+                } else {
+                    val cipher = checkNotNull(stateMachine.payloadCipher)
+                    frame.copy(payload = cipher.decrypt(frame.payload))
+                }
             } catch (_: Exception) {
                 stateMachine.fail()
                 return Result(log = "CARLIFE: 命令通道解密失败", failed = true, commandDecryptionFailed = true)
             }
+        // Keep the normal empty foreground handshake, but never act on an extra plaintext control payload.
+        if (stateMachine.awaitingEncryptReady && decoded.kind == CarLifeProtocol.MD_FOREGROUND && decoded.payload.isNotEmpty()) {
+            return Result(log = unknownCommandLog(decoded))
+        }
         return routeDecoded(decoded)
     }
 
@@ -54,7 +65,11 @@ class CarLifeCommandRouter(
             }
 
             CarLifeProtocol.MD_RETURN_TO_CAR ->
-                Result(log = "CARLIFE: 收到返回车机命令 kind=0x10021，交还主屏与主音频", returnToCar = true)
+                if (stateMachine.canHandleUserCommands) {
+                    Result(log = "CARLIFE: 收到返回车机命令 kind=0x10021，交还主屏与主音频", returnToCar = true)
+                } else {
+                    Result(log = unknownCommandLog(frame))
+                }
 
             CarLifeProtocol.MD_INFO -> {
                 val actions = stateMachine.onInfo(frame.payload)
@@ -125,7 +140,7 @@ class CarLifeCommandRouter(
 
             else ->
                 if (CarLifeProtocol.isVoiceCommand(frame.kind)) {
-                    Result(voicePayload = frame.payload)
+                    Result(voicePayload = frame.payload, voiceObservationOnly = !stateMachine.canHandleUserCommands)
                 } else {
                     Result(log = unknownCommandLog(frame))
                 }

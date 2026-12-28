@@ -46,9 +46,15 @@ class CarLifeStateMachine(
     var foregroundAcknowledged = false
         private set
 
-    /** Set only after a valid seed and peer ENCRYPT_READY. */
+    /** Installed on a valid seed. Incoming commands remain plaintext until ENCRYPT_READY. */
     var payloadCipher: CarLifePayloadCipher? = null
         private set
+
+    val awaitingEncryptReady: Boolean get() = state == State.RSA_PUBLISHED && seedAccepted
+
+    val commandDecryptionActive: Boolean get() = encryptReadyReceived && state != State.FAILED
+
+    val canHandleUserCommands: Boolean get() = commandDecryptionActive && peerAuthAccepted && payloadCipher != null
 
     var videoFormat: CarLifeProtocol.VideoFormat? = null
         private set
@@ -127,10 +133,9 @@ class CarLifeStateMachine(
         ) + sendFeaturesIfAuthenticated()
     }
 
-    /** Channel admission may arrive before the phone's challenge response. */
+    /** Early admission is valid before RSA publication. Late admission must wait for encrypted commands. */
     fun onPeerAuthResult(payload: ByteArray): List<Action> {
-        val admissionPending =
-            awaitingAuthentication() || state == State.FEATURES_READY || state == State.RSA_PUBLISHED || state == State.ENCRYPTED
+        val admissionPending = awaitingAuthentication() || state == State.FEATURES_READY || state == State.ENCRYPTED
         if (!admissionPending || peerAuthAccepted || CarLifeProtocol.firstIntField(payload, 1) != 1) return fail()
         peerAuthAccepted = true
         return listOf(Action(CarLifeProtocol.HU_MD_AUTH_RESULT_ACK)) + sendFeaturesIfAuthenticated()
@@ -173,7 +178,7 @@ class CarLifeStateMachine(
 
     /**
      * Accepts exactly one encrypted AES seed with a valid 16/24/32-byte size.
-     * No ACK or video START is emitted before peer ENCRYPT_READY.
+     * Send the AES ACK now so the peer can signal ENCRYPT_READY.
      */
     fun onEncryptedSeed(payload: ByteArray): List<Action> {
         if (state != State.RSA_PUBLISHED || seedAccepted) return fail()

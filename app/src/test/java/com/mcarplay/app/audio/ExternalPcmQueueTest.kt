@@ -32,6 +32,90 @@ class ExternalPcmQueueTest {
     }
 
     @Test
+    fun firstFillDropsOldMusicButLaterFillsAndSkipKeepTheResumedFragment() {
+        enqueue(1, at = 0)
+        assertEquals(ExternalAudioPacer.Step.Send, queue.next(pacer, frame, 0))
+        val firstFill = pacer.deadline(1) + ExternalAudioPacer.FILL_AFTER_NANOS
+        assertEquals(ExternalAudioPacer.Step.Wait(1), queue.next(pacer, frame, firstFill - 1))
+        assertTrue(queue.awaitFrame(7056 - frame.size, 1L))
+        assertEquals(ExternalAudioPacer.Step.Fill, queue.next(pacer, frame, firstFill))
+        assertTrue(frame.all { it == 1.toByte() })
+
+        val head = ByteArray(400) { 2 }
+        val tail = ByteArray(frame.size - head.size) { 3 }
+        queue.offer(head, ExternalPcmKind.MUSIC, firstFill)
+        queue.promptEnded(frame.size)
+        assertEquals(ExternalAudioPacer.Step.Fill, queue.next(pacer, frame, firstFill))
+        val stalled = firstFill + ExternalAudioPacer.MAX_LATE_NANOS
+        assertTrue(queue.next(pacer, frame, stalled) is ExternalAudioPacer.Step.Skip)
+        assertEquals(ExternalAudioPacer.Step.Fill, queue.next(pacer, frame, stalled))
+        val resumed = pacer.deadline(pacer.slots)
+        queue.offer(tail, ExternalPcmKind.MUSIC, resumed)
+        assertEquals(ExternalAudioPacer.Step.Send, queue.next(pacer, frame, resumed))
+        assertArrayEquals(head + tail, frame)
+    }
+
+    @Test
+    fun shortPromptAfterMediaGapPlaysOnEndWithoutWaitingForMusic() {
+        val prompt = ByteArray(1136) { 2 }
+        offerPromptAfterMediaGap(prompt)
+        queue.promptEnded(frame.size)
+        assertEquals(ExternalAudioPacer.Step.Send, queue.next(pacer, frame, pacer.deadline(pacer.slots)))
+        assertArrayEquals(prompt.copyOf(frame.size), frame)
+    }
+
+    @Test
+    fun shortPromptAfterMediaGapPlaysAfterGraceWithoutEndOrMusic() {
+        val prompt = ByteArray(1136) { 2 }
+        val end = offerPromptAfterMediaGap(prompt) + ExternalAudioPacer.FILL_AFTER_NANOS
+        while (pacer.deadline(pacer.slots) < end) {
+            assertEquals(ExternalAudioPacer.Step.Fill, queue.next(pacer, frame, pacer.deadline(pacer.slots)))
+        }
+        assertEquals(ExternalAudioPacer.Step.Wait(1), queue.next(pacer, frame, end - 1))
+        assertEquals(ExternalAudioPacer.Step.Send, queue.next(pacer, frame, pacer.deadline(pacer.slots)))
+        assertArrayEquals(prompt.copyOf(frame.size), frame)
+    }
+
+    private fun offerPromptAfterMediaGap(prompt: ByteArray): Long {
+        enqueue(1, at = 0)
+        assertEquals(ExternalAudioPacer.Step.Send, queue.next(pacer, frame, 0))
+        val firstFill = pacer.deadline(1) + ExternalAudioPacer.FILL_AFTER_NANOS
+        val at = firstFill + 300 * ms
+        while (pacer.deadline(pacer.slots) <= at) {
+            val now = maxOf(firstFill, pacer.deadline(pacer.slots))
+            assertEquals(ExternalAudioPacer.Step.Fill, queue.next(pacer, frame, now))
+        }
+        queue.offer(prompt, ExternalPcmKind.PROMPT, at)
+        return at
+    }
+
+    @Test
+    fun eachGapPreservesPromptAndMixedFragmentsButRemovesInterleavedMusic() {
+        val prompt = ByteArray(256) { 2 }
+        val mixed = ByteArray(256) { 3 }
+        val music = ByteArray(256) { 1 }
+        val resumed = ByteArray(frame.size - prompt.size - mixed.size) { 4 }
+        queue.offer(frame, ExternalPcmKind.MUSIC, 0)
+        assertEquals(ExternalAudioPacer.Step.Send, queue.next(pacer, frame, 0))
+        for (kind in listOf(ExternalPcmKind.MUSIC, ExternalPcmKind.MIXED)) {
+            val now = pacer.deadline(pacer.slots)
+            queue.offer(prompt, ExternalPcmKind.PROMPT, now)
+            queue.offer(music, ExternalPcmKind.MUSIC, now)
+            queue.offer(mixed, ExternalPcmKind.MIXED, now)
+            val firstFill = now + ExternalAudioPacer.FILL_AFTER_NANOS
+            while (pacer.deadline(pacer.slots) <= firstFill) {
+                assertEquals(ExternalAudioPacer.Step.Fill, queue.next(pacer, frame, firstFill))
+            }
+            val next = pacer.deadline(pacer.slots)
+            queue.offer(resumed.copyOf(400), kind, next)
+            queue.promptEnded(frame.size)
+            queue.offer(resumed.copyOfRange(400, resumed.size), kind, next)
+            assertEquals(ExternalAudioPacer.Step.Send, queue.next(pacer, frame, next))
+            assertArrayEquals(prompt + mixed + resumed, frame)
+        }
+    }
+
+    @Test
     fun stopPreventsPartlyConsumedMusicFromLeakingIntoFirstFrameAfterLongSilence() {
         enqueue(1, at = 0)
         assertEquals(ExternalAudioPacer.Step.Send, queue.next(pacer, frame, 0))

@@ -15,7 +15,9 @@ import javax.crypto.Cipher
 class CarLifeCommandRouterTest {
     @Test
     fun returnToCarCommandRequestsHandBackWithoutFailing() {
-        val (router, _) = router(keyPair())
+        val (router, _) = routerAfterSeed(earlyAdmission = true)
+        assertFalse(router.route(command(CarLifeProtocol.MD_RETURN_TO_CAR)).returnToCar)
+        assertTrue(router.route(command(CarLifeProtocol.MD_ENCRYPT_READY)).encryptionReady)
 
         val result = router.route(command(CarLifeProtocol.MD_RETURN_TO_CAR))
 
@@ -45,22 +47,21 @@ class CarLifeCommandRouterTest {
         assertTrue(info.log.orEmpty().contains("brand=Xiaomi model=2509FPN0BC sdk=29"))
     }
 
-    @Test
-    fun routesFullHandshakeThroughEmptyEncryptReadyToVideoStart() {
+    private fun routerAfterSeed(earlyAdmission: Boolean = false): Pair<CarLifeCommandRouter, CarLifeStateMachine> {
         val pair = keyPair()
         val (router, stateMachine) = router(pair)
         stateMachine.onConnected()
         connectToInfo(router)
 
         assertEquals(
-            listOf(
-                CarLifeProtocol.HU_AUTH_RESULT,
-            ),
+            listOf(CarLifeProtocol.HU_AUTH_RESULT),
             router.route(command(CarLifeProtocol.MD_AUTH_RESPONSE, authPayload(pair))).actions.map { it.kind },
         )
-        val admitted = router.route(command(CarLifeProtocol.MD_AUTH_RESULT, CarLifeProtocol.pbInt(1, 1)))
-        assertEquals(listOf(CarLifeProtocol.HU_MD_AUTH_RESULT_ACK), admitted.actions.map { it.kind })
-        assertFalse(admitted.failed)
+        if (earlyAdmission) {
+            val admitted = router.route(command(CarLifeProtocol.MD_AUTH_RESULT, CarLifeProtocol.pbInt(1, 1)))
+            assertEquals(listOf(CarLifeProtocol.HU_MD_AUTH_RESULT_ACK), admitted.actions.map { it.kind })
+            assertFalse(admitted.failed)
+        }
         assertEquals(
             listOf(CarLifeProtocol.HU_FEATURE_RESPONSE),
             router.route(command(CarLifeProtocol.MD_FEATURE_REQUEST)).actions.map { it.kind },
@@ -87,6 +88,15 @@ class CarLifeCommandRouterTest {
                 ).actions
                 .map { it.kind },
         )
+        assertEquals(CarLifeStateMachine.State.RSA_PUBLISHED, stateMachine.state)
+        assertFalse(stateMachine.commandDecryptionActive)
+        assertFalse(stateMachine.canHandleUserCommands)
+        return router to stateMachine
+    }
+
+    @Test
+    fun routesFullHandshakeThroughEmptyEncryptReadyToVideoStart() {
+        val (router, stateMachine) = routerAfterSeed(earlyAdmission = true)
         assertTrue(router.route(command(CarLifeProtocol.MD_ENCRYPT_READY)).encryptionReady)
         assertEquals(
             listOf(CarLifeProtocol.VIDEO_ENCODER_INIT),
@@ -105,11 +115,95 @@ class CarLifeCommandRouterTest {
             router.route(command(CarLifeProtocol.MD_FOREGROUND)).actions.map { it.kind },
         )
         assertEquals(CarLifeStateMachine.State.VIDEO_RUNNING, stateMachine.state)
+        assertTrue(stateMachine.commandDecryptionActive)
+        assertTrue(stateMachine.canHandleUserCommands)
         val failure = router.route(command(CarLifeProtocol.VIDEO_ENCODER_INIT_DONE, "private-input".toByteArray()))
         assertTrue(failure.failed)
         assertTrue(failure.commandDecryptionFailed)
         assertTrue(failure.actions.isEmpty())
         assertEquals("CARLIFE: 命令通道解密失败", failure.log)
+    }
+
+    @Test
+    fun plaintextModuleStatusBeforeReadyIsObservedAndOnlyAdmittedCommandsReachBusinessLogic() {
+        val (router, machine) = routerAfterSeed()
+        val payload = CarLifeProtocol.pbBytes(2, CarLifeProtocol.pbInt(1, 4) + CarLifeProtocol.pbInt(2, 1))
+        val status = router.route(command(CarLifeProtocol.MD_MODULE_STATUS, payload))
+        assertFalse(status.failed)
+        assertFalse(status.commandDecryptionFailed)
+        assertTrue(status.actions.isEmpty())
+        assertTrue(status.voicePayload?.contentEquals(payload) == true)
+        assertTrue(status.voiceObservationOnly)
+        assertTrue(router.route(command(CarLifeProtocol.MD_MIC_RECOGNITION)).voiceObservationOnly)
+        assertFalse(router.route(command(CarLifeProtocol.MD_RETURN_TO_CAR, payload)).returnToCar)
+        assertTrue(router.route(command(CarLifeProtocol.MD_FOREGROUND, payload)).actions.isEmpty())
+        assertFalse(machine.foregroundAcknowledged)
+        assertEquals(CarLifeStateMachine.State.RSA_PUBLISHED, machine.state)
+
+        val ready = router.route(command(CarLifeProtocol.MD_ENCRYPT_READY))
+        assertFalse(ready.failed)
+        assertFalse(ready.encryptionReady)
+        assertTrue(machine.commandDecryptionActive)
+        val cipher = checkNotNull(machine.payloadCipher)
+        val encryptedStatus = command(CarLifeProtocol.MD_MODULE_STATUS, cipher.encrypt(payload))
+        assertTrue(router.route(encryptedStatus).voiceObservationOnly)
+        assertFalse(router.route(command(CarLifeProtocol.MD_RETURN_TO_CAR)).returnToCar)
+
+        val admission = router.route(command(CarLifeProtocol.MD_AUTH_RESULT, cipher.encrypt(CarLifeProtocol.pbInt(1, 1))))
+        assertFalse(admission.failed)
+        assertTrue(admission.encryptionReady)
+        assertEquals(listOf(CarLifeProtocol.HU_MD_AUTH_RESULT_ACK), admission.actions.map { it.kind })
+        val admittedStatus = router.route(encryptedStatus)
+        assertFalse(admittedStatus.voiceObservationOnly)
+        assertTrue(admittedStatus.voicePayload?.contentEquals(payload) == true)
+        assertTrue(router.route(command(CarLifeProtocol.MD_RETURN_TO_CAR)).returnToCar)
+    }
+
+    @Test
+    fun plaintextAdmissionBetweenSeedAndReadyFailsWithoutDecryptionRetry() {
+        val (router, machine) = routerAfterSeed()
+        val admission = router.route(command(CarLifeProtocol.MD_AUTH_RESULT, CarLifeProtocol.pbInt(1, 1)))
+        assertTrue(admission.failed)
+        assertFalse(admission.commandDecryptionFailed)
+        assertFalse(admission.encryptionReady)
+        assertTrue(admission.actions.isEmpty())
+        assertEquals("CARLIFE: 手机渠道准入结果 拒绝或顺序无效", admission.log)
+        assertEquals(CarLifeStateMachine.State.FAILED, machine.state)
+        assertEquals(null, machine.payloadCipher)
+    }
+
+    @Test
+    fun nonEmptyReadyFailsValidationWithoutDecryptionRetry() {
+        val (router, machine) = routerAfterSeed(earlyAdmission = true)
+        val ready = router.route(command(CarLifeProtocol.MD_ENCRYPT_READY, byteArrayOf(1)))
+        assertTrue(ready.failed)
+        assertFalse(ready.commandDecryptionFailed)
+        assertFalse(ready.encryptionReady)
+        assertTrue(ready.actions.isEmpty())
+        assertEquals(CarLifeStateMachine.State.FAILED, machine.state)
+        assertFalse(machine.commandDecryptionActive)
+    }
+
+    @Test
+    fun plaintextAdmissionAndCorruptCommandsAfterReadyFailDecryption() {
+        val frames =
+            listOf(
+                command(CarLifeProtocol.MD_AUTH_RESULT, CarLifeProtocol.pbInt(1, 1)),
+                command(CarLifeProtocol.MD_MODULE_STATUS, byteArrayOf(1, 2, 3)),
+            )
+        for (frame in frames) {
+            val (router, machine) = routerAfterSeed()
+            assertFalse(router.route(command(CarLifeProtocol.MD_ENCRYPT_READY)).failed)
+            val failure = router.route(frame)
+            assertTrue(failure.failed)
+            assertTrue(failure.commandDecryptionFailed)
+            assertTrue(failure.actions.isEmpty())
+            assertEquals(null, failure.voicePayload)
+            assertEquals("CARLIFE: 命令通道解密失败", failure.log)
+            assertEquals(CarLifeStateMachine.State.FAILED, machine.state)
+            assertFalse(machine.commandDecryptionActive)
+            assertEquals(null, machine.payloadCipher)
+        }
     }
 
     @Test
@@ -164,7 +258,7 @@ class CarLifeCommandRouterTest {
         val results = (1..9).map { router.route(command(CarLifeProtocol.MD_MIC_RECOGNITION, payload)) }
         assertTrue(
             results.all {
-                it.voicePayload?.contentEquals(payload) == true && it.log == null && !it.failed
+                it.voicePayload?.contentEquals(payload) == true && it.voiceObservationOnly && it.log == null && !it.failed
             },
         )
         val modules = router.route(command(CarLifeProtocol.MD_MODULE_STATUS))

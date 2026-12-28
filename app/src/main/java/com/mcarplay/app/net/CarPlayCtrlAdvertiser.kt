@@ -70,6 +70,40 @@ class CarPlayCtrlAdvertiser(
     @Volatile
     private var registered = false
 
+    /** accept 后可能阻塞在 HTTP 头读取，旧连接不能在断网清零后写回邀请。 */
+    internal class Invitations {
+        @Volatile
+        var epoch = Any()
+            private set
+
+        @Volatile
+        var count = 0
+            private set
+
+        @Volatile
+        var lastAt = 0L
+            private set
+
+        @Synchronized
+        fun reset() {
+            count = 0
+            lastAt = 0L
+            epoch = Any()
+        }
+
+        @Synchronized
+        fun record(
+            accepted: Any,
+            now: Long,
+        ): Int? {
+            if (accepted !== epoch) return null
+            lastAt = now
+            return ++count
+        }
+    }
+
+    private val invitations = Invitations()
+
     /**
      * 车机 ctrl 邀请计数（每次 `GET /ctrl-int/1/connect` 加一）。
      *
@@ -77,9 +111,7 @@ class CarPlayCtrlAdvertiser(
      * AirPlay 窗口」，收到后立即连 AirPlay，不做固定 sleep。主控据此替代
      * 原先「交接端点后睡 1.6s」的时序猜测。
      */
-    @Volatile
-    var inviteCount: Int = 0
-        private set
+    val inviteCount: Int get() = invitations.count
 
     /**
      * 最近一次邀请的时刻（uptimeMillis；0 = 本轮尚无）。
@@ -88,9 +120,7 @@ class CarPlayCtrlAdvertiser(
      * 邀请后 7s/13s 连入成功，42s 前的旧邀请或邀请到达前抢先连入，初始 SETUP
      * 一回就被关控制通道。只看计数无法区分新旧，故另记时刻。
      */
-    @Volatile
-    var lastInviteAtMillis: Long = 0L
-        private set
+    val lastInviteAtMillis: Long get() = invitations.lastAt
 
     /**
      * 每次收到 ctrl 邀请时回调（诊断里程碑与推流中邀请重连用；在服务线程调用，回调方须自行转后台，不能阻塞）。
@@ -100,10 +130,7 @@ class CarPlayCtrlAdvertiser(
     var onInvite: (() -> Unit)? = null
 
     /** 新一轮连接开始时清零（避免把上一轮的邀请当成本轮信号）。 */
-    fun resetInviteCount() {
-        inviteCount = 0
-        lastInviteAtMillis = 0L
-    }
+    fun resetInviteCount() = invitations.reset()
 
     /** 注册时的 WiFi SSID：换网（2.4G→5G 或车机热点切换）后旧注册不可见，需重新注册。 */
     private var registeredSsid: String? = null
@@ -383,11 +410,15 @@ class CarPlayCtrlAdvertiser(
                 } catch (_: Exception) {
                     break
                 }
-            Bg.run("ctrl-client") { handleClient(client) }
+            val epoch = invitations.epoch
+            Bg.run("ctrl-client") { handleClient(client, epoch) }
         }
     }
 
-    private fun handleClient(client: Socket) {
+    private fun handleClient(
+        client: Socket,
+        epoch: Any,
+    ) {
         val peer = client.inetAddress?.hostAddress ?: "?"
         try {
             client.soTimeout = 10_000
@@ -416,10 +447,10 @@ class CarPlayCtrlAdvertiser(
                             it.substringBefore(':').trim().equals("AirPlay-Receiver-Device-ID", ignoreCase = true)
                         }?.substringAfter(':')
                         ?.trim()
-                inviteCount++
-                lastInviteAtMillis = android.os.SystemClock.uptimeMillis()
-                log("$TAG: ✓ 车机 ctrl 邀请（第 $inviteCount 次，receiver=${receiverId ?: "?"}）——AirPlay 窗口已开启")
-                runCatching { onInvite?.invoke() }
+                invitations.record(epoch, SystemClock.uptimeMillis())?.let { count ->
+                    log("$TAG: ✓ 车机 ctrl 邀请（第 $count 次，receiver=${receiverId ?: "?"}）——AirPlay 窗口已开启")
+                    if (invitations.epoch === epoch) runCatching { onInvite?.invoke() }
+                }
             }
 
             val output = client.getOutputStream()

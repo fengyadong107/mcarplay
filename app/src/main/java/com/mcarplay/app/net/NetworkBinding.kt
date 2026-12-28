@@ -6,10 +6,32 @@ internal class NetworkBinding<N : Any, R : Any>(
     private val isUsable: (N) -> Boolean,
 ) {
     private var request: R? = null
-    private var network: N? = null
+    private var active: Bound<N>? = null
+
+    /** 等邀请和 mDNS 时只读内存。即使系统重用同一个 Network，失效的绑定也不能复活。 */
+    class Bound<N : Any>(
+        val network: N,
+        private val bindingLock: Any,
+    ) {
+        @Volatile
+        var valid = true
+            private set
+
+        internal fun invalidate() {
+            valid = false
+        }
+
+        /** 与切网和 onLost 互斥。只提交内存状态，不能在此申请其他锁或调用系统 API。 */
+        fun publishIfValid(publish: () -> Unit): Boolean =
+            synchronized(bindingLock) {
+                if (!valid) return false
+                publish()
+                true
+            }
+    }
 
     /** current() 主动清掉、但同一请求的 onLost 尚未到达的网络；onLost 到达时仍需通知一次。 */
-    private var invalidated: N? = null
+    private var invalidated: Bound<N>? = null
 
     @Synchronized
     fun replaceRequest(next: R?): R? {
@@ -29,32 +51,38 @@ internal class NetworkBinding<N : Any, R : Any>(
         candidate: N,
     ): Boolean {
         if (request !== owner || !bindProcess(candidate)) return false
-        network = candidate
+        if (active?.network != candidate) {
+            active?.invalidate()
+            active = Bound(candidate, this)
+        }
         invalidated = null
         return true
     }
 
-    @Synchronized
     fun lost(
         owner: R,
         lost: N,
+        notify: (Bound<N>) -> Unit = {},
     ): Boolean {
-        if (request !== owner) return false
-        if (network == lost) {
-            clearNetwork()
-            return true
-        }
-        if (invalidated == lost) {
-            invalidated = null
-            return true
-        }
-        return false
+        val previous =
+            synchronized(this) {
+                if (request !== owner) return false
+                val binding = active ?: invalidated ?: return false
+                if (binding.network != lost) return false
+                clearNetwork()
+                invalidated = null
+                binding
+            }
+        notify(previous)
+        return true
     }
 
+    fun current(): N? = currentBinding()?.network
+
     @Synchronized
-    fun current(): N? {
-        val current = network ?: return null
-        if (!isUsable(current)) {
+    fun currentBinding(): Bound<N>? {
+        val current = active ?: return null
+        if (!isUsable(current.network)) {
             clearNetwork()
             invalidated = current
             return null
@@ -63,8 +91,9 @@ internal class NetworkBinding<N : Any, R : Any>(
     }
 
     private fun clearNetwork() {
-        if (network == null) return
-        network = null
+        val previous = active ?: return
+        previous.invalidate()
+        active = null
         bindProcess(null)
     }
 }

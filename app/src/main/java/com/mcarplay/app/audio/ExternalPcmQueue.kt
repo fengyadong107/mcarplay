@@ -82,7 +82,7 @@ internal class ExternalPcmQueue(
             lastMediaAt = null
             lastMediaReceivedNs = null
             lastInputAt = null
-            if (discardMusicTail) trimStoppedMusic(frameBytes)
+            if (discardMusicTail) trimMusicTail(frameBytes)
             // STOP 后允许提示稍晚到达。PAUSE 保留音乐，仅在未满帧里仍有提示时恢复收尾宽限。
             if (discardMusicTail || tailContainsPrompt(frameBytes)) {
                 promptDeadline = now + ExternalAudioPacer.FILL_AFTER_NANOS
@@ -107,8 +107,8 @@ internal class ExternalPcmQueue(
         return false
     }
 
-    // 整帧仍按原节拍发送。只清理末尾不足一帧内的纯音乐，避免换曲时与新歌拼帧。
-    private fun trimStoppedMusic(frameBytes: Int) {
+    // 整帧仍按原节拍发送。只清理末尾不足一帧内的纯音乐，保留提示和混音。
+    private fun trimMusicTail(frameBytes: Int) {
         var tail = (bytes % frameBytes).toInt()
         val iterator = chunks.descendingIterator()
         while (tail > 0) {
@@ -123,7 +123,7 @@ internal class ExternalPcmQueue(
         }
     }
 
-    // STOP 后可能没有下一块音乐。只补齐已有提示或混音的尾帧，不额外占一个队列位置。
+    // 停止或断流后可能没有下一块音乐。只补齐已有提示或混音的尾帧，不额外占一个队列位置。
     private fun padPromptTail(frameBytes: Int) {
         val tail = (bytes % frameBytes).toInt()
         if (tail == 0) return
@@ -166,7 +166,14 @@ internal class ExternalPcmQueue(
         lock.withLock {
             val promptWait = if (bytes > 0 && bytes < frame.size) promptDeadline?.minus(now) else null
             if (promptWait != null && promptWait <= 0) padPromptTail(frame.size)
+            val wasFilling = pacer.filling
             val step = pacer.next(now, bytes >= frame.size)
+            // 仅在 MEDIA 意外断流的首个补帧清旧尾音。PAUSE/STOP 已单独处理，后续补帧保留新到的片段。
+            if (step == ExternalAudioPacer.Step.Fill && !wasFilling && lastMediaAt != null) {
+                trimMusicTail(frame.size)
+                // 同 STOP 一样允许短提示独立收尾，音乐或混音恢复时由 offer 取消宽限。
+                promptDeadline = now + ExternalAudioPacer.FILL_AFTER_NANOS
+            }
             if (step is ExternalAudioPacer.Step.Wait && promptWait != null && promptWait > 0 && promptWait < step.nanos) {
                 return ExternalAudioPacer.Step.Wait(promptWait)
             }
