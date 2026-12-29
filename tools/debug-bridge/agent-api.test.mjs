@@ -119,7 +119,15 @@ test('readLogs hides a name declared in an older record wherever newer records r
 });
 
 test('keeps microphone results but hides legacy stream identifiers', () => {
-  const line = 'MIC_OBSERVATION round=3 mode=C_100 item=recognition result=matched complete=false tx0x58001=25';
+  const line = [
+    'MIC_SESSION enabled=true mode=C_100',
+    'MIC_SESSION enabled=false reason=network-mismatch action=enable-rejected',
+    'EVENT: requestSiri action=3 sequence=1 elapsedMs=3419 sawAction2=true',
+    'MIC_KEY sequence=1 result=sent key=0x21',
+    'MIC_REPLY_AUDIO round=3 mode=C_100 phase=after-stop udpPackets=12 VOICE{pcm=2 nonzero=1 phone=2} ' +
+      'possibleOverlap=true ignoredRequests=2 firstIgnoredRequestMs=3495',
+    'MIC_OBSERVATION round=3 mode=C_100 item=recognition result=matched complete=false tx0x58001=25',
+  ].join('\n');
   assert.equal(createRedactor()(line + ' connId=4938234 streamConnectionID=6117734'),
     line + ' connId=<redacted> streamConnectionID=<redacted>');
 });

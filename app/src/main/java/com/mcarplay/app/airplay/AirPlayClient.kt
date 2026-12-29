@@ -894,6 +894,8 @@ class AirPlayClient(
     @Volatile
     private var eventCommandSocket: Socket? = null
 
+    internal val eventChannelOpen: Boolean get() = eventCommandSocket?.isClosed == false
+
     /** null = 明文事件通道（et=NONE 的老车机会话，catplay `EventsServer::unencrypted`）。 */
     @Volatile
     private var eventCommandCipher: ControlCipher? = null
@@ -917,7 +919,7 @@ class AirPlayClient(
      */
     private val badEventSignatures = LinkedHashSet<String>()
 
-    /** 车机经事件通道发来的 /command 按 type 计数（会话结束时汇总；首次出现的 type 记一次参数形状）。 */
+    /** 车机经事件通道发来的 /command 按 type 计数。requestSiri 仅在上层记动作和相对时序。 */
     private val eventCommandCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     /** 车机对我们事件通道命令的非 200 应答计数（此前静默跳过）。 */
@@ -3275,7 +3277,7 @@ class AirPlayClient(
                                 continue
                             }
                             val type = command["type"]?.toString() ?: "?"
-                            if (eventCommandCounts.merge(type, 1, Int::plus) == 1) {
+                            if (eventCommandCounts.merge(type, 1, Int::plus) == 1 && type != "requestSiri") {
                                 log("EVENT: 首次收到车机命令 type=$type 形状=${PlistShape.describe(command.filterKeys { it != "type" })}")
                             }
                             try {

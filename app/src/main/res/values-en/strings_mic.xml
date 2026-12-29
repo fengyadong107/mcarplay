@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_car_mic_title">Use the car mic for this session</string>
+    <string name="session_car_mic_hint">Enable only while parked. Use the voice button on the screen or try the steering wheel button. Disconnecting turns this off.</string>
+    <string name="session_car_mic_busy">Wait for the mic to stop and finish any pending test feedback.</string>
+    <string name="session_car_mic_exclusive">To run a single test, turn off the car mic at the top of this page.</string>
+    <string name="session_car_mic_confirm_title">Allow the car mic for this session?</string>
+    <string name="session_car_mic_confirm_body">Park first. On the car screen, open CarWith → Voice assistant → Microphone source and select Car.\n\nTap the voice button on screen or try holding the steering wheel voice button. Voice button requests go to CarWith. Wait for the assistant to appear before speaking. Releasing the button does not stop the mic.\n\nThe mic captures audio only when CarWith requests it, for up to 30 seconds each time. Wait for the mic to stop before trying again.\n\nThis stays enabled after you leave this page. Turn it off here or at the top right of the phone app at any time. Disconnecting ends permission.</string>
+    <string name="session_car_mic_confirm_action">Parked, enable</string>
+    <string name="session_car_mic_connect_first">Connect to the car and wait for projection to start.</string>
+    <string name="session_car_mic_changed">The connection changed. Please confirm again.</string>
+    <string name="session_car_mic_enabled">Car mic enabled. Use the on-screen voice button or try the steering wheel voice button.</string>
+    <string name="session_car_mic_enable_failed">Could not enable the car mic. Check the connection and mic source, then try again when audio is free.</string>
+    <string name="session_car_mic_revoked">Car mic permission revoked for this session.</string>
+    <string name="session_car_mic_stop_ready">Car mic ready · Turn off</string>
+    <string name="session_car_mic_stop_active">Car mic in use · Turn off</string>
+    <string name="session_car_mic_stop_pending">Mic stopping · Turn off</string>
+    <string name="session_car_mic_disconnect">Mic may be on · Disconnect</string>
+    <string name="session_car_mic_release_warning">Car mic may still be active</string>
+    <string name="session_car_mic_release_action">Disconnect projection and check the car microphone.</string>
+    <string name="session_car_mic_notif_ready">Car mic enabled on demand. Open the app to turn it off.</string>
+    <string name="session_car_mic_notif_active">Car mic in use. Open the app to turn it off.</string>
+    <string name="session_car_mic_notif_stopping">Car mic stopping. Please wait or open the app to turn it off.</string>
+</resources>

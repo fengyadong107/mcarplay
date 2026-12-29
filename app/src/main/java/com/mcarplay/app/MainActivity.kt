@@ -105,6 +105,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var deviceSubtitle: TextView
     private lateinit var shizukuChip: TextView
+    private lateinit var stopSessionCarMic: TextView
     private lateinit var shizukuDesc: TextView
     private lateinit var shizukuBadge: TextView
     private lateinit var btIdentityDesc: TextView
@@ -950,6 +951,18 @@ class MainActivity : AppCompatActivity() {
         appVersionFooter.text = "${getString(R.string.app_name)} v${BuildConfig.VERSION_NAME}"
         deviceSubtitle = findViewById(R.id.deviceSubtitle)
         shizukuChip = findViewById(R.id.shizukuChip)
+        stopSessionCarMic = findViewById(R.id.btnStopSessionCarMic)
+        if (BuildConfig.FLAVOR == "standard" && BuildConfig.DEBUG) {
+            stopSessionCarMic.setOnClickListener {
+                if (SessionController.carMicReleaseWarning()) {
+                    promptDisconnect()
+                } else if (SessionController.sessionCarMicEnabled()) {
+                    SessionController.stopCarMicExperiment()
+                    snack(getString(R.string.session_car_mic_revoked))
+                }
+                updateSessionCarMic()
+            }
+        }
         shizukuDesc = findViewById(R.id.shizukuDesc)
         shizukuBadge = findViewById(R.id.shizukuBadge)
         btIdentityDesc = findViewById(R.id.btIdentityDesc)
@@ -1582,6 +1595,7 @@ class MainActivity : AppCompatActivity() {
         updateAudioTag()
         updateReadyRow()
         updateShizukuChip()
+        updateSessionCarMic()
         updateCarLifeSelfTestRow()
         updateExternalHuRow()
         val selected = TargetDevicePrefs.get(this)
@@ -2017,6 +2031,28 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             Build.MODEL
         }
+
+    private fun updateSessionCarMic() {
+        if (BuildConfig.FLAVOR != "standard" || !BuildConfig.DEBUG) return
+        val warning = SessionController.carMicReleaseWarning()
+        val show = warning || SessionController.sessionCarMicEnabled()
+        // 三个标签页共用顶栏，Shizuku 状态仍在设备副标题中显示。
+        shizukuChip.visibility = if (show) View.GONE else View.VISIBLE
+        stopSessionCarMic.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        stopSessionCarMic.apply {
+            setBackgroundResource(if (warning) R.drawable.ui_btn_danger else R.drawable.ui_btn_secondary)
+            setTextColor(getColorStateList(if (warning) R.color.ui_btn_danger_text else R.color.ui_btn_secondary_text))
+            setText(
+                when {
+                    warning -> R.string.session_car_mic_disconnect
+                    SessionController.sessionCarMicStopping() -> R.string.session_car_mic_stop_pending
+                    SessionController.sessionCarMicCapturing() -> R.string.session_car_mic_stop_active
+                    else -> R.string.session_car_mic_stop_ready
+                },
+            )
+        }
+    }
 
     private fun updateShizukuChip() {
         val ready =

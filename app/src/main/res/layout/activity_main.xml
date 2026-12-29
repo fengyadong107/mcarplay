@@ -69,6 +69,17 @@
                     android:textColor="@color/m3_on_var"
                     android:textSize="11.5sp"
                     android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnStopSessionCarMic"
+                    style="@style/Widget.Ui.Button.Secondary"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:maxWidth="168dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:textSize="@dimen/ui_text_label"
+                    android:visibility="gone" />
             </LinearLayout>
 
             <!-- 内容区容器：竖屏时 ScrollView 包住英雄卡与详情；

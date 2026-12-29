@@ -2,6 +2,7 @@ package com.mcarplay.app.airplay
 
 import com.mcarplay.app.iap2.Iap2SenderSession
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
@@ -67,9 +68,25 @@ class AirPlayChannelObservationTest {
                         displayUuid = null,
                         maxFps = 30,
                     )
-                client.connectEventChannel(null, setup)
-                server.accept().close()
-                assertTrue(closed.await(2, TimeUnit.SECONDS))
+                val delivered = CountDownLatch(1)
+                assertFalse(client.eventChannelOpen)
+                client.connectEventChannel(null, setup) {
+                    if (it["type"] == "requestSiri") delivered.countDown()
+                }
+                server.accept().use { peer ->
+                    assertTrue(client.eventChannelOpen)
+                    val params = mapOf("siriAction" to 1L, "timestamp" to 123456789L)
+                    val body = BinaryPlist.encode(mapOf("type" to "requestSiri", "params" to params))
+                    val header = "POST /command RTSP/1.0\r\nCSeq: 1\r\nContent-Length: ${body.size}\r\n\r\n"
+                    peer.getOutputStream().write(header.toByteArray(Charsets.US_ASCII) + body)
+                    assertTrue(delivered.await(2, TimeUnit.SECONDS))
+                    // 保持读侧打开，避免未读的 RTSP 200 让整连接关闭变成 RST。
+                    peer.shutdownOutput()
+                    assertTrue(closed.await(2, TimeUnit.SECONDS))
+                }
+                assertFalse(client.eventChannelOpen)
+                assertTrue(logs.any { "requestSiri=1" in it })
+                assertFalse(logs.any { "timestamp" in it || "123456789" in it || "type=requestSiri" in it })
                 assertEquals(generation, seen.get())
                 assertTrue(logs.any { "EVENT: 通道关闭（EOF）" in it })
             } finally {

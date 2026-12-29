@@ -39,7 +39,9 @@ import com.mcarplay.app.carmic.CarMicExperiment
 import com.mcarplay.app.carmic.CarMicExperimentController
 import com.mcarplay.app.carmic.CarMicObservation
 import com.mcarplay.app.carmic.MicInputRoute
+import com.mcarplay.app.carmic.MicReplyObserver
 import com.mcarplay.app.carmic.MicType100Mutex
+import com.mcarplay.app.carmic.SiriRequestTrace
 import com.mcarplay.app.compat.CompatibilityPrefs
 import com.mcarplay.app.compat.PassatReturnPolicy
 import com.mcarplay.app.compat.PassatReturnStrategy
@@ -630,7 +632,26 @@ object SessionController {
         round: Long,
         index: Int,
         code: String,
-    ): Boolean = carMicController.observations.answer(round, index, code)
+    ): Boolean {
+        val complete = carMicController.observations.answer(round, index, code)
+        if (complete) carMicController.replies.feedbackComplete(round)
+        return complete
+    }
+
+    private fun watchCarMicCalls(onBusy: () -> Unit): (() -> Unit)? {
+        val context = appContext ?: return null
+        val manager = context.getSystemService(AudioManager::class.java) ?: return null
+        val listener = AudioManager.OnModeChangedListener { mode -> if (mode != AudioManager.MODE_NORMAL) onBusy() }
+        try {
+            manager.addOnModeChangedListener(context.mainExecutor, listener)
+        } catch (_: RuntimeException) {
+            return null
+        }
+        return {
+            // 注销可能跨进程，不能占用语音线程。迟到回调只对应原授权。
+            carMicHandler.post { runCatching { manager.removeOnModeChangedListener(listener) } }
+        }
+    }
 
     private val carMicController: CarMicExperimentController by lazy {
         CarMicExperimentController(
@@ -648,6 +669,15 @@ object SessionController {
             type100Mutex = carMicType100Mutex,
             isPlayback100Running = { audioSender?.isRunning == true && activeAudioProfile?.streamType == 100L },
             callBusy = { callAudioBusy() },
+            connectionReady = { !connectCancelled && !isDisconnecting() && currentClient?.eventChannelOpen == true },
+            sessionBinding = { boundCarWifi?.binding },
+            watchCallMode = ::watchCarMicCalls,
+            dispatchVoiceKey = { task -> Bg.run("car-voice-key", task) },
+            scheduleVoiceKeyTimeout = { delay, task -> carMicHandler.postDelayed(task, delay) },
+            onSessionMicChanged = { runCatching { CarPlayService.refreshConnectionNotification() } },
+            scheduleReplySummary = {
+                carMicHandler.postDelayed({ finishExpiredReplyWindow() }, MicReplyObserver.WINDOW_MS + 100L)
+            },
             onRunFinished = { _, _ ->
                 carMicHandler.post { carMicFinishedListener?.invoke() }
             },
@@ -656,12 +686,38 @@ object SessionController {
 
     internal fun isCarMicExperimentSupported(): Boolean = carMicController.isSupported()
 
+    private fun finishExpiredReplyWindow() = carMicController.replies.tick()
+
+    internal fun sessionCarMicTarget(): CarLifeSession? =
+        currentCarLifeSession?.takeIf {
+            !connectCancelled && !isDisconnecting() && it.isRunning && it.isVideoRunning() && videoSender?.isRunning == true
+        }
+
+    internal fun enableSessionCarMic(target: CarLifeSession): Boolean =
+        if (sessionCarMicTarget() === target) {
+            carMicController.enableSessionMic(target)
+        } else {
+            carMicController.rejectSessionEnable("session-changed")
+        }
+
+    internal fun reportSessionCarMicRejection(reason: String) {
+        carMicController.rejectSessionEnable(reason)
+    }
+
+    internal fun sessionCarMicEnabled(): Boolean = carMicController.sessionMicEnabled()
+
+    internal fun sessionCarMicCapturing(): Boolean = carMicController.sessionMicCapturing()
+
+    internal fun sessionCarMicStopping(): Boolean = carMicController.sessionMicStopping()
+
+    internal fun carMicReleaseWarning(): Boolean = carMicController.releaseWarning()
+
     internal fun armCarMicExperiment(mode: CarMicExperiment): Boolean = carMicController.arm(mode)
 
     internal fun startCarMicB0(route: MicInputRoute): Boolean = carMicController.startImmediate(route)
 
     internal fun stopCarMicExperiment(leavingPage: Boolean = false) {
-        carMicController.stopAll(if (leavingPage) "page-left" else "user-stop")
+        if (leavingPage) carMicController.leaveExperimentPage() else carMicController.stopAll("user-stop")
     }
 
     internal fun carMicExperimentStatus(): String = carMicController.panelStatus()
@@ -1280,6 +1336,10 @@ object SessionController {
                     if (attempt != null && event is CarLifeAudioEvent.Pcm) {
                         ConnectionDiagnostics.timeline.media(attempt, false, event.littleEndian.size)
                     }
+                    val replies = carMicController.replies
+                    if (replies.observing) {
+                        replies.onAudio(channel, event, currentClient?.modes?.phoneOwnsAudio, audioSender?.isRunning == true)
+                    }
                     nativeAudioBridge?.submit(channel, event)
                 },
                 log = { line -> appendLog(line) },
@@ -1296,7 +1356,7 @@ object SessionController {
                 },
                 onVoiceCommand = voiceCommand@{ kind, modules ->
                     if (currentCarLifeSession !== session) return@voiceCommand
-                    carMicController.onVoiceCommand(kind, modules)
+                    carMicController.onVoiceCommand(kind, modules, session)
                 },
                 onVoiceChannelClosed = voiceClosed@{
                     if (currentCarLifeSession !== session) return@voiceClosed
@@ -2239,6 +2299,7 @@ object SessionController {
         ssid: String,
         lost: NetworkBinding.Bound<Network>,
     ) {
+        carMicController.onNetworkLost(lost)
         if (boundCarWifi?.binding !== lost || isDisconnecting()) return
         boundCarWifi = null
         if (connectCancelled && !sessionStarting.get()) {
@@ -3016,7 +3077,15 @@ object SessionController {
                     // 接收端只能「按到达时刻猜」，严格的实现干脆不排播（2026-10-20 实测）。
                     controlPort = audio.controlPort,
                     backoffOnSyncRefusal = client.receiverCompatibility().backoffOnSyncRefusal,
-                    onPacketSent = { diagnosticAttempt?.let { ConnectionDiagnostics.timeline.audioPacket(it) } },
+                    onPacketSent = {
+                        diagnosticAttempt?.let { ConnectionDiagnostics.timeline.audioPacket(it) }
+                        if (currentClient === client &&
+                            client.connectionGeneration == connectionGeneration &&
+                            audioSender === startingSender
+                        ) {
+                            carMicController.replies.onPacketSent()
+                        }
+                    },
                 )
             startingSender = sender
             val bridge =
@@ -4654,6 +4723,9 @@ object SessionController {
                                 client.activeHost ?: EndpointHosts.candidates(client.currentEndpoint.ipAddresses).firstOrNull()
                             // 每台媒体键 HID 设备一个边沿判定器；随本条 event 通道重建，旧轮按住状态不残留
                             val mediaKeyEdges = HashMap<String, MediaKeyEdge>()
+                            val siriTrace = SiriRequestTrace()
+                            val eventClient = client
+                            val eventEpoch = eventClient.connectionGeneration
                             client.connectEventChannel(sessionKey, setup) onEvent@{ command ->
                                 if (currentClient !== client || wasCancelled()) return@onEvent
                                 when (command["type"]) {
@@ -4819,6 +4891,14 @@ object SessionController {
                                             appendLog("AUDIO: 车机已归还主音频——后台重试建立音频流")
                                             Bg.run("audio-claim-retry") { retryAudioAfterClaimReturned(client) }
                                         }
+                                    }
+
+                                    "requestSiri" -> {
+                                        val trace =
+                                            siriTrace.record(command["params"], SystemClock.elapsedRealtime()) { sequence ->
+                                                carMicController.onVoiceKey(eventClient, eventEpoch, sequence)
+                                            }
+                                        appendLog(trace)
                                     }
 
                                     "requestUI" -> {

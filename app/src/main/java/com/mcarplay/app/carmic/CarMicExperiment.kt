@@ -44,6 +44,9 @@ internal class MicVoiceModuleTracker {
     private var active = false
 
     @Synchronized
+    fun isActive(): Boolean = active
+
+    @Synchronized
     fun reset() {
         active = false
     }
@@ -125,7 +128,10 @@ internal class CarMicExperimentGate(
 
     private var armed: CarMicExperiment? = null
     private var armedAtMs = 0L
-    private var ticketId = 0L
+
+    @Volatile
+    var ticketId = 0L
+        private set
 
     @Synchronized
     fun isSupported(): Boolean = buildSupported()
@@ -147,7 +153,8 @@ internal class CarMicExperimentGate(
 
     /** 以请求到达时刻判定授权，通话状态查询等后续预检不能再消费或清除新票。 */
     @Synchronized
-    fun takeForRecognition(): CarMicExperiment? {
+    fun takeForRecognition(expectedTicketId: Long): CarMicExperiment? {
+        if (ticketId != expectedTicketId) return null
         val mode = currentTicketLocked()?.mode ?: return null
         if (!mode.isImmediateInput) armed = null
         return mode

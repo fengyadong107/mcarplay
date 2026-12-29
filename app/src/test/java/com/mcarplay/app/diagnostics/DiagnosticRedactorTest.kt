@@ -11,8 +11,16 @@ class DiagnosticRedactorTest {
     fun micResultsRetainRoundAndAudioCountersWithoutStreamIdentifiers() {
         val line = "MIC_OBSERVATION round=3 mode=C_100 item=recognition result=matched complete=false"
         val counters = "MIC_LEVEL samples=16000 rmsPct=12 peakPct=35 round=3 experiment=C_100 tx0x58001=25"
-        val safe = DiagnosticRedactor().redact("$line\n$counters connId=4938234 streamConnectionID=6117734")
-        assertEquals("$line\n$counters connId=<redacted> streamConnectionID=<redacted>", safe)
+        val session = "MIC_SESSION enabled=true mode=C_100"
+        val rejected = "MIC_SESSION enabled=false reason=network-mismatch action=enable-rejected"
+        val reply =
+            "MIC_REPLY_AUDIO round=3 mode=C_100 phase=after-stop udpPackets=12 VOICE{pcm=2 nonzero=1 phone=2} " +
+                "possibleOverlap=true ignoredRequests=2 firstIgnoredRequestMs=3495"
+        val action = "EVENT: requestSiri action=3 sequence=1 elapsedMs=3419 sawAction2=true"
+        val key = "MIC_KEY sequence=1 result=sent key=0x21"
+        val details = listOf(session, rejected, action, key, reply, line, counters).joinToString("\n")
+        val safe = DiagnosticRedactor().redact("$details connId=4938234 streamConnectionID=6117734")
+        assertEquals("$details connId=<redacted> streamConnectionID=<redacted>", safe)
     }
 
     @Test

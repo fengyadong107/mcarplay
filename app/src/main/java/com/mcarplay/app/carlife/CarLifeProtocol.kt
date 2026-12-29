@@ -93,6 +93,10 @@ object CarLifeProtocol {
     // 取自 CarLife SDK 的 CommonParams：媒体开始/停止是 31/32，与上一首/下一首（15/16）不同。
     // 自动起播用 31，避免切歌。
     const val HARD_KEY_MEDIA_START = 31
+
+    // 语音启动只从本次投屏授权的方向盘语音入口发送，不作为 Android 媒体键映射。
+    const val HARD_KEY_VR_START = 0x21
+
     const val VIDEO_FRAME = 0x20001
     const val VIDEO_HEARTBEAT = 0x20002
     const val MEDIA_INIT = 196609

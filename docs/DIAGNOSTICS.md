@@ -264,7 +264,32 @@ still-redacted recent runtime history.
   `speechMode` and resource constraints can be reviewed without payload content.
   Control/event channel EOF callbacks are recorded as `EVENT: … EOF（连接代次 N）——停止麦克风实验`;
   in standardDebug they revoke an active microphone experiment and clear its authorization.
-- The single-use `standardDebug` microphone panel offers `C_100` (live uplink), `A1`
+  For `requestSiri`, the event channel logs only the action, local sequence,
+  relative milliseconds and whether action 2 was observed. The first command skips
+  the generic parameter dump. Action 1 is optional prewarm. The first action 2
+  signals a press. Action 3 releases the button without stopping capture.
+  Only an idle, authorized `standardDebug` C100 session can forward the press as
+  `0x68008` with key `0x21` on the existing CarLife TOUCH channel.
+  `MIC_KEY` uses the event channel's `sequence`, independent of capture `round`.
+  `ignored`, `cancelled` and `not-sent` indicate suppressed or unsuccessful attempts.
+  `sent` confirms a local write. `request` means that when handling a real `0x10024`,
+  the key had passed its pre-write checks and was still within the two-second
+  window from the press. A screen tap can also cause
+  that request. `timeout` ends the wait without retries. A key alone never opens
+  a microphone, and later requests still follow normal C100 admission.
+- The `standardDebug` panel has a manual, connection-scoped C100 switch.
+  `MIC_SESSION` logs enablement and revocation. Each rejected enable attempt logs
+  `action=enable-rejected` once with a fixed reason such as `feedback-pending`,
+  `binding-invalid`, `network-mismatch` or `call-busy`. Check `enabled` for the
+  current permission state. It stays true if an existing permission survives a
+  duplicate attempt. Authorization survives leaving the
+  panel, expires on disconnect, and requires a fresh `0x10024` for each capture.
+  Requests during capture or release are discarded. A call during standby or capture,
+  a failed round or a lost binding revokes authorization. A pending release warning
+  survives manual deactivation and blocks input on the same connection. Check the
+  receiver and disconnect if the warning appears. `MIC_RESULT session=true` describes
+  transport only. These rounds have no questionnaire or per-round automatic export.
+- The separate single-use panel offers `C_100` (live uplink), `A1`
   (fixed weather phrase) and `B0_100` (capture only). Type 107 is disabled. Correlate
   `CAR-MIC:` lines by local `round` within the same process. On input lines,
   `mode=100` denotes the stream type and `experiment` identifies the test.
@@ -288,6 +313,18 @@ still-redacted recent runtime history.
     writer errors. For C100, compare `firstPcmMs` with `firstWriteMs` from the same
     request to the first successful 9242 write. A value of `-1` means the event was
     not observed. Local writes alone cannot confirm recognition.
+  - `MIC_REPLY_AUDIO` splits C100 and A1 into `request` and `after-stop`. The latter
+    includes release and up to five more seconds, ending early at feedback completion,
+    reset or the start of the next C100/A1 round. An ignored `0x10024` from the
+    current connection keeps the window open and sets `possibleOverlap=true`.
+    `ignoredRequests` counts commands, which may include duplicates from one tap.
+    `firstIgnoredRequestMs` measures time from stop to the first such command
+    (-1 if none). Overlap makes attribution of later audio uncertain.
+    MEDIA, TTS and VOICE counters cover format
+    initialization, stops, PCM blocks, nonzero blocks, first arrival times, audio
+    ownership and sender state. `nonzeroPhoneRunning` counts nonzero blocks with
+    phone ownership and a running sender. UDP counts cover the whole output stream.
+    Music and silence padding can contribute. Only the listener can confirm a reply.
   - `MIC_END` records the stop reason and remote release. When release is expected,
     check `remoteRelease=ok`, `observeComplete=true`, `observeMs>=3000` and
     `observePeerPackets=0`. `observeDrained` counts backlog removed before the window.

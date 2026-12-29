@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.mcarplay.app.BuildConfig
 import com.mcarplay.app.MainActivity
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
@@ -453,11 +454,29 @@ class CarPlayService : Service() {
                 android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
             )
         val waiting = SessionController.waitingForCarWithForeground()
+        val micSupported = BuildConfig.FLAVOR == "standard" && BuildConfig.DEBUG
+        val warning = micSupported && SessionController.carMicReleaseWarning()
+        val micEnabled = micSupported && SessionController.sessionCarMicEnabled()
+        val title =
+            when {
+                warning -> R.string.session_car_mic_release_warning
+                waiting -> R.string.ma_carwith_waiting_title
+                else -> R.string.notif_running_title
+            }
+        val body =
+            when {
+                warning -> R.string.session_car_mic_release_action
+                micEnabled && SessionController.sessionCarMicStopping() -> R.string.session_car_mic_notif_stopping
+                micEnabled && SessionController.sessionCarMicCapturing() -> R.string.session_car_mic_notif_active
+                waiting -> R.string.ma_carwith_waiting_hint
+                micEnabled -> R.string.session_car_mic_notif_ready
+                else -> R.string.notif_running_text
+            }
         return NotificationCompat
             .Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle(text.getString(if (waiting) R.string.ma_carwith_waiting_title else R.string.notif_running_title))
-            .setContentText(text.getString(if (waiting) R.string.ma_carwith_waiting_hint else R.string.notif_running_text))
+            .setContentTitle(text.getString(title))
+            .setContentText(text.getString(body))
             .setContentIntent(contentIntent)
             .setOnlyAlertOnce(true)
             .setAutoCancel(false)

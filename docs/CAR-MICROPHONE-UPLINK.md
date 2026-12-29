@@ -1,13 +1,21 @@
 # 车机麦克风上行详细设计
 
-2026-12-28 更新。原设计基线为 `5eaa796a`（mcarplay 0.1.6）。屏幕点按的 A1 消费和 B0/B1 的 100 采集已分别通过，详见第 10 节。**C100 实时识别已接入 `standardDebug`，待实车验证。** 正式版未开放。
+2026-12-29 更新。原设计基线为 `5eaa796a`（mcarplay 0.1.6）。**单轮 C100 两次现场点选均为识别匹配，回复听感有差异。** 本次新增 `standardDebug` 单次投屏内多轮点按，待驻车验证。正式版未开放。
 
 **第一版交付目标**是连接奇瑞 450.14 后，在车机系统内的 CarWith「语音助手 → 麦克风来源」中选择车机（该选项在车机侧操作，不属于手机端 mcarplay，见第 2 节），点小爱或导航的语音入口，说出指令，得到正确识别结果。结束后车机停止收音，音乐、导航播报、画面和触控继续可用。保留用户已验证的手机麦克风选择。
 
 ## 驻车验证 C100
 
+### 同一次投屏多轮使用（standardDebug）
+
+1. 等投屏画面出现，在车机 CarWith「语音助手 → 麦克风来源」选「车机」。在手机 mcarplay「车机设置」顶部开启「本次投屏使用车机麦克风」，点「已驻车，开启」。
+2. 点车机屏幕语音入口，或试着长按方向盘语音键。等车机出现语音界面后说一句短句。每轮等手机显示「车机麦待命」后再试。离开设置页后仍可用。每轮最长 30 秒，待命时不收音。连续模式自动记本地诊断日志，不逐轮弹问卷或自动导出。
+3. 点手机主页右上角「关闭」或关闭原开关可撤销。换回手机来源前先关闭，本应用读不到 CarWith 的来源设置。遇到「停麦未确认」须断开投屏并检查车机。重连需重新开启。
+
+### 单轮实验和现场反馈
+
 1. 连上投屏，在车机 CarWith「语音助手 → 麦克风来源」选「车机」。手机附近保持安静，打开 mcarplay「车机设置 → 车机麦克风实验」。
-2. 选「C100 车机麦克风语音识别」，点「已驻车，开始」。30 秒内点一次**车机屏幕**语音入口，靠近车机麦克风说一句临时想的短句，每轮换一句。方向盘语音键本次未生效。
+2. 选「C100 车机麦克风语音识别」，点「已驻车，开始」。30 秒内点一次**车机屏幕**语音入口，靠近车机麦克风说一句临时想的短句，每轮换一句。本项只验点屏，方向盘仍待独立对照。
 3. 停留在手机实验页，随时可点「停止实验」。结束后逐项选择识别情况和回复听感，注意开头漏字、重复播报及回声。未完成的轮次只选中断时的屏幕状态。若提示未确认停麦，先断开投屏并检查车机。
 4. 每点一项立即记录。选完、选「投屏退出或断开」或跳过即自动导出本地诊断报告，不自动上传。待答期间不能开新一轮。同一进程返回页面可续答，授权和收音不会恢复。
 
@@ -60,16 +68,16 @@ P1 同期可做 P3/P4 的只读能力检查和驻车对照，不必等待 P2。�
 
 ### 源码落点
 
-下表按 12 月 23 日基线记录原有路径与设计提议。当前实验入口和实际数据路径见第 4 节。
+下表以 12 月 23 日设计为基线，补充当前会话、输入和事件通道落点。实验入口和数据路径见第 4 节。
 
 | 当前路径 | 现状及改动边界 |
 | --- | --- |
 | [CarLifeCommandRouter.kt 第 25–40、124–141 行](../app/src/main/java/com/mcarplay/app/carlife/CarLifeCommandRouter.kt#L124) | 命令解码后按类型路由，未知命令按 `UNKNOWN_LOG_FIRST=3` 抽样记录（仅前 3 次与第 2ⁿ 次）。批次 1 对 `0x10022/0x10023/0x10024/0x10026/0x10071/0x18072/0x58001` 等语音相关 kind 改为全量记录，并解析 `0x10026` 重复子项（模块号、状态、重复计数）；默认关闭时走原逻辑，但只读观察不依赖实验开关。在这里产生语音事件，禁止执行网络操作 |
 | [CarLifeSession.kt 第 580–615、635–665、703–736 行](../app/src/main/java/com/mcarplay/app/carlife/CarLifeSession.kt#L580) | 7240 读取命令，9242 目前读取助手回复。新增单写线程，保留现有读线程和提示音解析 |
-| [SessionController.kt 第 1096–1188 行](../app/src/main/java/com/mcarplay/app/SessionController.kt#L1096) | 正式会话装配点。沿用会话身份检查，语音事件独立投递，原有下行仍送 `nativeAudioBridge` |
-| [SessionController.kt 第 4527–4592 行](../app/src/main/java/com/mcarplay/app/SessionController.kt#L4527) | 事件命令分发现有 `iAPSendMessage`、`forceKeyFrame`、`changeModes`（4563）、`requestUI`（4575）与 else（4577–4591）分支，**没有 `requestSiri` 分支**（全仓无 `requestSiri`/`siriAction`，三份报告也无该事件）。P2a 需在此新增 `requestSiri`（解析 `params.siriAction` 1/2/3）并接线 `VoiceKeyRouter`；HID Consumer `0xCF` 与 iAP2 `0x6803` 接收同样需新增，参考 `CarPToCarL` `SessionController.kt:7944-7959` |
-| [AirPlayClient.kt 第 2407–2429、2471–2499、2656–2657 行](../app/src/main/java/com/mcarplay/app/airplay/AirPlayClient.kt#L2407) | 现有 SETUP 固定 `input=false`，依赖车机播放端口并探测音量。保留媒体代码，新建输入协商入口（不调用 `startAudioAndRecord`/`probeAndFixVolume`，不补发 RECORD、不重建 102） |
-| [AirPlayClient.kt 第 3505–3511、3010–3013、3100–3112、713–714 行](../app/src/main/java/com/mcarplay/app/airplay/AirPlayClient.kt#L3505) | 控制通道读线程 EOF 只置 `controlChannelClosed` 并 `failAllPending`，事件通道 EOF（3010–3013；异常与 finally 注销/统计 3100–3112）只记日志并注销，feedback 线程 IOException 只 break；均无回调到 `SessionController`（`/command` 分发 3089–3098 不属于 EOF 路径）。需新增控制/事件通道 EOF 回调（携带 `connectionGeneration` 并核对当前 client 实例），由 `SessionController` 映射到 `MicrophoneBridge.stop`（见 3.4 与 5.2） |
+| [SessionController.kt](../app/src/main/java/com/mcarplay/app/SessionController.kt#L1326) | 正式会话向控制器投递带原会话身份的语音命令，原有下行仍送 `nativeAudioBridge`。旁路只计数 |
+| [SiriRequestTrace.kt](../app/src/main/java/com/mcarplay/app/carmic/SiriRequestTrace.kt) | 记录 `params.siriAction` 的相对时间，将首次按下交给 `CarMicExperimentController.onVoiceKey` 判断是否转发。按键本身不开麦 |
+| [AirPlayClient.kt](../app/src/main/java/com/mcarplay/app/airplay/AirPlayClient.kt#L2563) | `setupMicInput` 独立协商输入，不调用 `startAudioAndRecord` 或 `probeAndFixVolume`，不补发 RECORD、不重建 102 |
+| [SessionController.kt](../app/src/main/java/com/mcarplay/app/SessionController.kt#L4517) | 控制和事件通道关闭回调核对原 client 和连接代次后撤销授权。连续模式要求事件通道仍然可用 |
 | [ModeArbiter.kt 第 222–238 行](../app/src/main/java/com/mcarplay/app/airplay/ModeArbiter.kt#L222) 和 [AirPlayClient.kt 第 995–1013 行](../app/src/main/java/com/mcarplay/app/airplay/AirPlayClient.kt#L995) | 现只仲裁资源，`modesChanged` 的 appStates 固定 `entity=0, speechMode=-1`。批次 1 先记录车机全部 `appStates`（含 `/info` 初始值与借屏行）；之后再增加应用状态快照，所有 `modesChanged` 由同一快照构造，规则见 5.3 |
 | [CarLifeProtocol.kt 第 154–168、494–524 行](../app/src/main/java/com/mcarplay/app/carlife/CarLifeProtocol.kt#L154) 和 `CarLifePayloadCipher` | 9240 视频帧头 `>III`（body length、timestamp、service type）与 AES/ECB/PKCS5 加密器；`0x58001` 写回沿用该头与正式会话加密器。9242 现有读方向只处理助手回复，先核对其是否加密再确定写方向契约 |
 | [SessionController.kt 第 2917–2960 行](../app/src/main/java/com/mcarplay/app/SessionController.kt#L2917) | 拆链可能写入媒体兼容性记忆。隔离有输入实验干扰的样本，详见第 5 节 |
@@ -77,6 +85,8 @@ P1 同期可做 P3/P4 的只读能力检查和驻车对照，不必等待 P2。�
 ## 3. P1 控制面
 
 ### 3.1 正式开关设计（未开放）与准入
+
+以下持久化和来源对照门槛用于规划正式版。当前调试版只支持手动确认的单轮或本次投屏授权，不写入偏好，不随重连继承。无法确认车机来源时请保持关闭。
 
 - 在手机端「设置」的音频区域增加「车机麦克风上行（实验）」。默认关闭，按已选车机保存布尔值，沿用现有本地车机标识，身份不确定时不跨设备继承。开关打开后下次连接生效，关闭立即停收并禁止本次重启。开关打开不等于切换来源：**必须同时在车机系统内的 CarWith「语音助手 → 麦克风来源」中选择车机**。收到请求本身不能证明来源。
 - 开启前提示“先在车机系统内的 CarWith 语音助手里把麦克风来源选成车机；点语音按钮后使用车机麦克风，结束后停止。若无声，请回到车机系统内的麦克风来源设置选回手机”。连接页和常驻通知显示「待命 / 正在连接麦克风 / 正在收音 / 已停止 / 车机停麦未确认」，从申请开始便提供「停止本次」。通知不可用且无其它可见停止入口时禁止申请，采集中失去最后一个停止入口立即撤销。未确认释放时提示断开投屏。
@@ -87,7 +97,7 @@ P1 同期可做 P3/P4 的只读能力检查和驻车对照，不必等待 P2。�
 
 ### 3.2 模块接口与所有权
 
-下表为设计接口。当前 `SessionController` 通过 `CarMicExperimentController` 管理单轮授权与撤销。`CarMicInputSession` 接收和转换音频，`LiveMicUplink` 通过 `CarLifeSession` 的 `MicVoiceWriter` 写回原 9242。
+下表为设计接口。当前 `SessionController` 通过 `CarMicExperimentController` 管理互斥的单轮和本次投屏授权与撤销。`CarMicInputSession` 接收和转换音频，`LiveMicUplink` 通过 `CarLifeSession` 的 `MicVoiceWriter` 写回原 9242。
 
 | 生产方 → 消费方 | 提议接口 | 数据与执行规则 |
 | --- | --- | --- |
@@ -115,7 +125,7 @@ sequenceDiagram
     participant H as 车机
     participant R as 输入接收器
     C->>M: 7240 识别开始 0x10024
-    M->>M: 消耗单次授权，检查准入和 100 互斥
+    M->>M: 核对授权、会话归属和 100 互斥
     M->>R: 绑定当前车机网络和本地 UDP 端口
     R-->>M: 本地 dataPort
     M->>C: 取得原 VOICE 写入权
@@ -153,7 +163,9 @@ sequenceDiagram
 
 `DISABLED`（关闭或缺少能力）→ `READY`（待命）→ `OPENING`（申请中）→ `WAIT_AUDIO`（等首帧）→ `STREAMING`（有有效 PCM）→ `CLOSING`（回收）→ `READY`。任何活动状态都可进入 `CLOSING`。无资源分配且明确拒绝可直接结束。远端释放不确定进入 `BLOCKED`，本连接禁止再开流。
 
-C100 和 A1 的授权在首个有效 `0x10024` 时消耗一次。重复开始不延长时限，不触发第二次开流。未用授权 30 秒过期，未触发时不采集、不写出。仍留在页面时，下次刷新记 `MIC_RESULT valid=false reason=not-triggered`，点选 `interruption` 后导出。离页已清除的授权不补记。
+单轮实验中，C100 和 A1 的授权在首个有效 `0x10024` 时消耗一次。请求到达时记录授权编号，处理时只允许使用同一份授权，旧请求不能消耗随后授予的新授权。重复开始不延长时限，不触发第二次开流。未用授权 30 秒过期，未触发时不采集、不写出。仍留在页面时，下次刷新记 `MIC_RESULT valid=false reason=not-triggered`，点选 `interruption` 后导出。离页已清除的授权不补记。
+
+连续模式在确认时绑定 CarLife、AirPlay 实例与代次及本次 Wi-Fi 绑定。只在新 `0x10024` 到达时申请独立输入，每轮重新检查 7240/9242、音频占用和输入能力。正常语音结束、有完整写出且释放确认后回到待命。待命和收音期间的通话占用、用户关闭、断链、网络失效或本轮失败会撤销授权。系统通话模式监听注册失败时拒绝开启。
 
 清理中收到新开始直接拒绝，不重放，要求重新点按。迟到的无编号停止若无法区分，按停止处理。正常结束后只接收新的开始事件。用户取消、资源归还和超时均不合成开始事件。
 
@@ -171,11 +183,11 @@ C100 和 A1 的授权在首个有效 `0x10024` 时消耗一次。重复开始不
 | B1 · 真实开始请求下的供音 | 在 A0 确认后，于真实 `0x10024` 后重复 B0（仅接收丢弃），确认 CarWith 语境差异 | 同 B0，且与真实开始信号对应 | 开始信号到输入流的时间关系、CarWith 语境下的车机行为 |
 | C100 · 端到端 | 单轮内将车机实时 PCM 送往原 9242。用不同的短句，隔离手机和车机声源 | 正确识别来自车机的语音，原媒体保留，提示音只播一次 | 实时延迟、采样率、过期帧、回声、回复路由 |
 
-当前仅 `standardDebug` 显示 `C_100`、`A1` 和 `B0_100`。`A1_PREPARED`、`A1_DONE`、`A1_OTHER`、`A1_NO_INPUT` 和 `B1_100` 仅作历史对照，两个 107 入口均已禁用。`remoteDebug` 与正式版无实验入口。禁止远程开麦、注入外部音频或读取 PCM。
+当前仅 `standardDebug` 显示本次投屏开关与单轮 `C_100`、`A1`、`B0_100`。`A1_PREPARED`、`A1_DONE`、`A1_OTHER`、`A1_NO_INPUT` 和 `B1_100` 仅作历史对照，两个 107 入口均已禁用。`remoteDebug` 与正式版无实验入口。禁止远程开麦、注入外部音频或读取 PCM。
 
 C100 收到 `0x10024` 后检查正式会话和原 7240/9242，取得 100 互斥和原 VOICE 写入权，再发 SETUP。从 `0x10024` 起计时，1500 ms 内须得到首个有效 PCM（含 SETUP），此后连续 1 秒无有效 PCM 或总计 30 秒即停止。有效静音样本与无包分开计数。
 
-`0x10023`、语音模块明确退出、离开实验页、手动停止、通话占用、链路失效或写入失败均撤销本轮。先停止接收数据的转发并丢弃队列及不足一帧的尾部，再按第 5 节在原连接按 type 释放，并观察 3 秒。清理未确认时禁止原连接重开输入。
+`0x10023`、语音模块明确退出、单轮实验离页、手动停止、通话占用、链路失效或写入失败均撤销本轮。先停止接收数据的转发并丢弃队列及不足一帧的尾部，再按第 5 节在原连接按 type 释放，并观察 3 秒。清理未确认时禁止原连接重开输入。
 
 ### 4.2 输入档位和端口
 
@@ -224,7 +236,7 @@ SETUP streams[0]
 
 首版只接受按顺序到达的有效包。迟到、重复、丢包分别计数，拒绝未认证数据和跨轮重放。序号回绕用模 65536 比较。小缺口可在解码器支持时做一次有界丢包补偿，持续无包触发超时。音频时间以样本计数维持，计时与排队年龄使用单调时钟。
 
-**CarLife 写入契约（A1 已验证消费，C100 待实车）**
+**CarLife 写入契约（A1 和单轮 C100 已验证消费）**
 
 C100 将 24 kHz PCM16 转为 16 kHz 单声道小端 PCM16。每 512 个样本组成 1024 B 明文，使用本轮加密器封装为 `0x58001`，经原 9242 单写线程发送。
 
@@ -258,7 +270,7 @@ C100 的收音时限从触发请求起按单调时间计算。授权等待和释
 | --- | --- | --- |
 | 无匹配能力、初始化失败、请求确定未发出 | 停本地，保留原播放，提示可选手机麦 | 条件变化后重新点按 |
 | SETUP 明确拒绝且未分配资源 | 记录拒绝，不连续重试 | 本连接不再自动尝试该档。兼容实验由下一次显式操作触发 |
-| C100 从 `0x10024` 起 1500 ms 内未得到有效 PCM（含 SETUP），或首帧后连续 1 秒无有效 PCM | 停止并按 type 清理。静音的有效样本与无包分开计数 | 释放确认并完成结果点选后需重新授权 |
+| C100 从 `0x10024` 起 1500 ms 内未得到有效 PCM（含 SETUP），或首帧后连续 1 秒无有效 PCM | 停止并按 type 清理。静音的有效样本与无包分开计数 | 释放确认后需重新授权，单轮实验还需完成结果点选 |
 | 单轮点按超过 30 秒（已观测 0x10024 到媒体重新初始化/结束的间隔 3.2–3.5 秒到 22.3 秒）、用户取消、输入流失败、控制或事件通道 EOF | 立即撤销。即便 UDP 仍有数据也禁止转发 | 资源归还不自动复开，失去控制通道时禁止本轮重开 |
 | 9242 EOF、写失败或单帧写入超过 500 ms | 终止输入，隔离失败的 VOICE 连接，保留其它可用通道 | 等新的有效七路连接 |
 | SETUP 超时、应答冲突、拒绝却带已分配流或端口 | 视作可能已启动。只在原连接按 type 补偿一次，晚到成功不能发布；补偿 TEARDOWN 早于 SETUP 终态，即使 1.5 秒内收到 200 也不视为清理确认，直接进入 `BLOCKED`（除非该设备的取消顺序保证已单独验证） | 进入 `BLOCKED`：不切 100、不复开、不重放原请求 |
@@ -280,10 +292,14 @@ C100 的收音时限从触发请求起按单调时间计算。授权等待和释
 
 ### P2a 按键唤起
 
-- 事件分发入口 [SessionController.kt 第 4527–4592 行](../app/src/main/java/com/mcarplay/app/SessionController.kt#L4527) 目前只有 `iAPSendMessage`、`forceKeyFrame`、`changeModes`（4563）、`requestUI`（4575）与 else，**没有 `requestSiri` 分支**（全仓无 `requestSiri`/`siriAction`，三份报告也无该事件；不要引用 4563–4590 当作现有处理）。P2a 需新增：AirPlay 事件 `requestSiri`（解析 `params.siriAction` 1/2/3）→ `VoiceKeyRouter` 的接线、HID Consumer `0xCF` 与 iAP2 `0x6803` 接收（参考 `CarPToCarL/SessionController.kt:7944-7959` 与 `CarPToCarL/CHANGELOG.md` 1.2.98 第 339–349 行），并先只读观察 450.14 是否会发 `requestSiri`。该链路工作量计入 P2 估算（见 9.1）。记录按键动作和相对时间，分别对照短按、长按、松开、车机自己处理、HID 入口，确认该车型的映射后再启用。方向盘与屏幕点按最终共用 P1。
-- `VoiceKeyRouter` 为同一按压只产生一次启动。对短时间内连续的按下和松开去重，松开只复位按键，不直接停麦。DiPlay 会连续发动作 2 和 3，应作为回归样本。按键超时、断线和目标更换清除按压状态。
-- 已验证的启动事件通过 [CarLifeSession.sendHardKey 第 925–943 行](../app/src/main/java/com/mcarplay/app/carlife/CarLifeSession.kt#L925) 发送 `9340 / 0x68008 / field1=0x21`。等待实际 `0x10024`，2 秒未到就结束按键等待，不直接收音。若 CarWith 已自行启动，不重复发键。明确取消可对照 `0x22`，本地撤销不依赖对端处理。
-- 原车明确语音占用或来电时不抢资源；车机借屏是否算语音占用待批次 1 实测（见 5.3）。没有可观测按键事件则保留点屏入口，记录本车型未验证。
+12 月 29 日的旧版日志中，450.14 两次发送 `requestSiri` 动作 1 → 2 → 3，均无随后 `0x10024`。按用户反馈将其作为方向盘语音键候选。车机也可能通过其他入口发送同一事件，实际来源和 CarWith 响应仍须驻车核实。
+
+- `SiriRequestTrace` 每条事件通道独立判定。动作 1 预热，首次 2 按下，3 松开只复位。兼容直接 2 → 3。过滤重复按下及间隔小于 300 ms 的抖动，缺少松开且 10 秒没再收到按下时允许新按键。
+- 限 `standardDebug` 本次投屏已手动授权且待命。已知 CarLife 语音活跃、通话、播放占用 100、启动、收音或释放中均不转发。单轮实验、未授权和旧连接都不响应。开关开启前的语音占用保留至模块退出、识别结束或新会话。
+- 后台通过 [CarLifeSession.sendHardKey](../app/src/main/java/com/mcarplay/app/carlife/CarLifeSession.kt#L1084) 向原 9340 发送一次 `0x68008 / field1=0x21`。取得写锁后复核授权、连接、占用和时限。若点屏识别抢先到达，取消待发按键。
+- 按下后观察 2 秒，未见 `0x10024` 就结束本次等待，不补发，不发送停止键，不直接开麦。真实 `0x10024` 始终走 C100 的独立准入流程。超时后的请求按普通请求处理，不归因于按键。HID `0xCF` 和 iAP2 `0x6803` 尚未接入。
+
+驻车先单独长按方向盘语音键，松开后看是否出现一次语音界面。等本轮结束再单独点屏对照。只需反馈是否出现界面、能否识别和是否听到回复。若按键无反应，保留点屏入口，用报告核对事件、写键、识别请求和收音四步。
 
 ### P2b 直接喊“小爱同学”
 
@@ -362,18 +378,22 @@ flowchart TD
 
 | 事件 | 允许记录的字段 | 能证明什么 |
 | --- | --- | --- |
+| `MIC_SESSION` | 开启、撤销或拒绝开启。拒绝时每次记一条 `action=enable-rejected` 和具体 `reason`，如 `feedback-pending`、`binding-invalid`、`network-mismatch`、`call-busy` | `enabled` 表示当前授权状态。重复开启被拒且原许可仍在时为 `true`。待命时不收音 |
+| `MIC_KEY` | 同一事件通道的 `sequence`、处理结果、键码或原因、相对耗时 | `sent` 仅表示本地写出。`request` 表示处理真实识别请求时按键已通过写前校验且仍在等待窗内，无法排除同期点屏。`timeout` 表示等待结束。按键序号与收音轮次独立 |
 | `MIC_REQUEST` | 模式、入口、是否接受、拒绝原因，A1 记录内置短句编号 | 区分授权、实际触发与拒绝。来源设置须人工确认 |
 | `MIC_SETUP` | 流类型、格式、控制应答分类、耗时、应答回显要素布尔（streamID/dataPort/方向/格式是否存在，不记原值）、应答 streams 摘要（`missing`/`[]`/`[type[:status],…]` 与顶层 status） | 车机是否接受候选；拒绝时区分空 streams 与类型不匹配 |
 | `MIC_RX` | 首个认证包、首个有效 PCM 的耗时，认证、解码、丢包、有效样本及整轮电平 | C100 的 `timingOrigin=request` 从请求起算，B0 的 `receive` 从接收循环起算 |
 | `MIC_LEVEL` | 约每秒记录 `samples`、`peakPct`、`rmsPct` | 对照安静、说话时的电平变化。百分比取整，零值不能单独证明静音 |
 | `MIC_VR_WRITE` | C100 的 `firstPcmMs` 与 `firstWriteMs` 均从 `0x10024` 起算，另记写出帧数、丢弃、写入失败及线程退出 | `-1` 表示未观察到该事件。首次写出只证明本地 9242 写入成功 |
+| `MIC_REPLY_AUDIO` | 分 `request` 和 `after-stop`，记 MEDIA、TTS、VOICE 各通道初始化、停止、PCM 和非零块数、首包耗时、音频归属、发送器状态和本地 UDP 发送数 | 停麦后包含释放过程，释放完成后最多再观察 5 秒。下一轮 C100/A1 启动、反馈完成或重置时提前结算。音乐也可非零，UDP 可能是补静音，不能据此断言回复已播出 |
+| `MIC_REPLY_AUDIO phase=after-stop` 附加字段 | 忽略本连接的 `0x10024` 时保留观察窗并标记 `possibleOverlap=true`。`ignoredRequests` 按命令条数计，`firstIgnoredRequestMs` 从停麦算起，无干扰时分别为 0 和 -1 | 一次操作可能产生多条命令。存在干扰时，后续音频可能来自别的请求，需结合现场点选判断 |
 | `MIC_NO_INPUT` | 历史无输入对照的退出原因（`voice-exit`/`timeout`/`user-stop` 等）与耗时 | 无输入对照按预期结束，未加载或写出音频 |
 | `MIC_END` | 退出原因、释放结果、观察时长、积压包及新增包 | 需要释放时核对 `remoteRelease=ok`、`observeComplete=true`、`observeMs>=3000` 和 `observePeerPackets=0` |
 | `MIC_RESULT` | `round`、`mode`、`valid`、`reason`、`releaseWarning` | `valid=true` 仅表示满足该模式的反馈条件，识别成功由现场点选确认 |
 | `MIC_OBSERVATION` | `round`、`mode`、`item`、`result`、`complete` | C100/A1 选 `recognition` 和 `reply`，B0 选 `capture`，未完成轮次选 `interruption`。只存固定类别，`complete=true` 触发导出 |
 | `CALL_ROUTE` | 路由类别、是否匹配目标、HFP/SCO 三态、占用变化和撤销原因 | 辅助人工确认，无通话身份和内容 |
 
-C100 要求正常语音退出（`voice-exit` 或 `recognition-end`）、原连接仍有效、建流和解码成功、有成功写出且无写失败、释放无告警，才询问识别和回复。手停或到时限的 C100 只问中断状态。B0 独立采集允许手停或 30 秒到期，符合采集和释放条件即可填写声音情况。
+连续模式的 `MIC_RESULT session=true` 只表示技术结果，不替用户判定识别或回复。单轮实验中，C100 要求正常语音退出（`voice-exit` 或 `recognition-end`）、原连接仍有效、建流和解码成功、有成功写出且无写失败、释放无告警，才询问识别和回复。手停或到时限的 C100 只问中断状态。B0 独立采集允许手停或 30 秒到期，符合采集和释放条件即可填写声音情况。
 
 错误按阶段归类为 `UNSUPPORTED`、`BUSY`、`SETUP_REJECTED`、`SETUP_UNKNOWN`、`NO_RTP`、`AUTH_FAILED`、`DECODE_FAILED`、`VOICE_WRITE_FAILED`、`RELEASE_UNKNOWN`、`CALL_ROUTE_UNAVAILABLE`。若有包却未通过认证，不能合并报“无包”。连续静音只记录观测，不归因硬件故障。
 
@@ -391,7 +411,7 @@ C100 要求正常语音退出（`voice-exit` 或 `recognition-end`）、原连�
 | 2a · 消费端（与 2b 独立，可并行） | 单写线程、会话代次、加密分包、明确结束，调试短句；仅记录准备握手，并以独立受控臂验证 `0x18072` | 实验 A1 通过才进入批次 4；A1 证伪按终止表停止 P1、不进入批次 4。没有上行时保持原握手和下行 |
 | 2b · 供音端（与 2a 独立，可并行） | 独立输入流（100 input-only，107 禁用）、接收解码、按 type 释放、播放记忆隔离 | B0/B1 通过才进入批次 4；释放不可靠时停止扩大使用范围 |
 | 4 · 首版闭环 | 连接控制、指示、停止入口、异常路径及回滚 | 批次 2a 与 2b 均通过后做 C，并通过下表基础回归。100 双工另行验证和启用 |
-| 5 · 独立增强 | 方向盘（含新增 `requestSiri`/HID `0xCF`/iAP2 `0x6803` 接收链路）、持续唤醒、蜂窝、微信分别评审 | 各项有对应设备和版本的独立结果。未通过项不改变已有可用路径 |
+| 5 · 独立增强 | 方向盘（`requestSiri` 已接入本次投屏授权，待实车，HID `0xCF` 和 iAP2 `0x6803` 待验证）、持续唤醒、蜂窝、微信分别评审 | 各项有对应设备和版本的独立结果。未通过项不改变已有可用路径 |
 
 初估 P1 需 4–7 人日（含 A0/B0 与 9242 消费端实验；100 input-only 输入实现若 B0 通过则另估约 1–2 人日，不含双工实验），P2 需 3–6 人日另加按键接收链路约 1–2 人日。P3 的系统桥若能力成立，另估 5–10 人日。P4 先投入 2–4 人日验证可行性。均不含等待实车、车型扩展或取得系统接口的时间。若某项缺少必要接口，先交付验证结果和明确限制。
 
@@ -420,6 +440,9 @@ C100 要求正常语音退出（`voice-exit` 或 `recognition-end`）、原连�
 | T10 | 方向盘短按、长按、松开、纯喊唤醒、原车助手占用、多人说话及音乐背景 | 一次按压最多唤起一次。分别记录唤醒和识别来源、误唤醒与漏唤醒。未授权不持续采集 |
 | T11 | 每种通话独立测试，启停投屏、拨入拨出、保持、静音、切设备、锁屏、撤权、第二通、断网；投屏中蓝牙/iAP2 DEAD、HFP 断开与重连 | 远端经同意盲听分辨车机声源，双方可听，静音期间无上行。中断不串音、不强制解除静音 |
 | T12 | 混合导航和音乐连续 10 分钟，交替开停识别 10 轮，断开重连 3 次 | 无新增黑屏、卡触控、悬挂录音、明显失步或残留线程。核查首包、失败原因与音乐恢复 |
+| T13 | 连续模式离开设置页后两次点屏，释放中再点、待命来电、手动关停后释放失败、断开重连 | 正常两轮独立开停，释放中不排队。来电撤销，未确认停麦时主页和通知告警，原连接禁止重开。下一连接默认关闭 |
+| T14 | 单轮停麦后连续收到两条未授权 `0x10024`，随后有迟到的 TTS。最后一次点选与无授权请求并发 | 不重开麦、不新增上行写出。计入结算前忽略的命令，保留迟到的音频计数，按轮只结算一次 |
+| T15 | 等待反馈、连接切换、通话占用和已授权时尝试开启连续模式 | 每次拒绝只有一条带原因的 `action=enable-rejected`，已有许可状态准确。界面刷新和取消确认不记为拒绝 |
 
 自动化测试在 `app/src/test/java/com/mcarplay/app/` 下就近扩展 `CarLifeCommandRouterTest`、`CarLifeSessionTest`、`AirPlayRecordLifecycleTest`、`AirPlayOrderlyStopTest`、`ModeArbiterTest`、`AudioProfileMemoryTest` 和 `CarProfileRecoveryTest`。新增纯逻辑状态机、可控时钟、回环假车机及合成 PCM 用例。真实录音不进入测试仓库。
 
@@ -435,12 +458,17 @@ C100 要求正常语音退出（`voice-exit` 或 `recognition-end`）、原连�
 
 ## 10. 实车记录
 
+### 2026-12-29 单轮 C100 现场反馈
+
+- 旧版两轮分别写入 50 和 54 帧，首次写出耗时 214 和 147 ms。两轮点选识别匹配，回复分别为无和一次，停麦观察均无新增对端包。第二轮与反馈之间还有未授权请求，不能仅凭回复听感还原下行路径。
+- 详见 [CarWith 调查记录](CARWITH-ENTRY-FINDINGS.md)。连续模式、回复分段统计和按键记录为本次新增，尚待实车验证。
+
 ### 2026-12-28 屏幕点按消费和 100 采集通过
 
 - 小米 12，Android 15，CarWith 3.8.3 / CarLife 8.6.6，奇瑞 450.14。环境、8 轮明细与脱敏证据见 [CarWith 调查记录](CARWITH-ENTRY-FINDINGS.md)。
 - 现场确认屏幕点按后天气和时间两句分别匹配，无输入没有结果，方向盘键无效果。报告只确认 A1 / A1_OTHER 写出 49 / 35 帧，A1_NO_INPUT 未写出。
 - B0_100 / B1_100 认证 1494 / 148 包，首个有效 PCM 为 114 / 103 ms（从接收循环起算）。两轮按 type 释放后观察 3 秒，均无新增对端包。B0 在两次语音模块退出后继续采集至 30 秒，B1 随语音退出停止。
-- **尚未验证 C100**。需用真实短句核实车机声源、首字、识别与回复，按第 9 节复测停止和媒体共存。方向盘、语音唤醒及通话能力单独验收。
+- **截至 12 月 28 日尚未验证 C100**。需用真实短句核实车机声源、首字、识别与回复，按第 9 节复测停止和媒体共存。方向盘、语音唤醒及通话能力单独验收。
 
 ### 2026-12-26 批次 2a/2b 首轮验证
 

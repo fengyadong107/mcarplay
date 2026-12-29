@@ -1081,13 +1081,20 @@ class CarLifeSession(
     }
 
     /** 车机硬按键 → CarWith（0x68008）；未进入视频阶段或发送失败返回 false。 */
-    fun sendHardKey(keyCode: Int): Boolean {
+    fun sendHardKey(
+        keyCode: Int,
+        authorize: () -> Boolean = { true },
+    ): Boolean {
         if (stateMachine.state != CarLifeStateMachine.State.VIDEO_RUNNING) return false
         val socket = connector?.socket(CarLifeChannel.TOUCH) ?: return false
         return runCatching {
             val payload = CarLifeProtocol.hardKeyPayload(keyCode)
             val body = stateMachine.payloadCipher?.encrypt(payload) ?: payload
             synchronized(socket) {
+                // 等待触摸通道期间可能已切换会话、撤销授权，或 CarWith 已自行发起识别。
+                if (connector?.socket(CarLifeChannel.TOUCH) !== socket || !isVideoRunning() || !authorize()) {
+                    return@runCatching false
+                }
                 socket.getOutputStream().apply {
                     write(CarLifeProtocol.encodeCommand(CarLifeProtocol.TOUCH_CAR_HARD_KEY_CODE, body))
                     flush()
