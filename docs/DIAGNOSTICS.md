@@ -161,6 +161,17 @@ still-redacted recent runtime history.
   record completion of the last fragment's write, receipt of a cumulative ACK,
   and the read completing the first endpoint message. A link ACK alone cannot
   establish that the receiver started CarPlay. Missing evidence is marked `unconfirmed`.
+- `CARWITH-ENTRY retry_refused` records one extra request to the public entry
+  after at least five seconds of uninterrupted local command port refusals.
+  It requires the same live session and the unlocked mcarplay UI in front.
+  The original 25-second budget applies to foreground starts and self-tests.
+  A partial connection or any other socket error disables this retry. The
+  foreground retry, background recovery and handshake retry share one retry
+  budget for the public entry. Check `entryRetries` for entry retries and
+  `HANDSHAKE_RETRY` for the separate handshake event.
+  `carwith.featureSwitch` describes only the global `ex_func_carWith` key
+  (`UNSET` when absent). `carwith.connectionPrompt=UNKNOWN` means the app
+  cannot read the separate CarWith setting labelled “连接与提示”.
 - `CARWITH-ENTRY waiting_foreground` indicates that the public CarWith entry
   was requested in the background and the first local port (7240) kept
   refusing connections. Unlock the phone and open mcarplay from the existing
@@ -487,9 +498,10 @@ vehicle compatibility; the affected user's phone/head unit must still be reteste
 | `SETUP_FAILED` | SETUP status and advertised capabilities. |
 | `CARWITH_FAILED` | Component versions, entry, original permissions, handshake and source video. |
 | `CARWITH_HANDSHAKE_FAILED` | A command-channel decryption failure interrupted startup. An eligible foreground session may reopen the public entry once before video initialization. Check `HANDSHAKE_RETRY` and the first frame. |
-| `CARWITH_ENTRY_BLOCKED` | CarWith's seven listeners never appeared and the entry was requested while mcarplay was not in the foreground. Android/MIUI can drop such a background activity start without an error; on Xiaomi allow "Display pop-up windows while running in the background" (后台弹出界面) or keep mcarplay in front, then reconnect. When the Xiaomi permission is denied, mcarplay offers a shortcut to it before connecting. |
+| `CARWITH_COMMAND_PORT_REFUSED` | The public entry was requested. Every attempt through the timeout (at least two) failed at 7240 with a refusal, so `commandRefusals` equals `attempts`. Check “连接与提示” in CarWith settings. If enabled, wait a few seconds after stopping and repeat the self-test. |
+| `CARWITH_ENTRY_BLOCKED` | The listener wait timed out after a background entry request. This alone cannot confirm a system block. Check “连接与提示” in CarWith settings and reconnect with mcarplay in front. |
 | `CARWITH_ENTRY_NOT_OBSERVED` | The notification listener was bound, no CarWith notification was observed during the wait, and the seven ports stayed closed. This is not proof that CarWith's code never ran, but it points to entry/activation rather than the later protocol. Keep mcarplay in front and start Baidu CarLife wireless connection from CarWith settings. |
-| `CARWITH_ENTRY_STATUS_UNKNOWN` | The seven ports stayed closed and no notification listener was bound. The report cannot decide whether the CarWith entry ran. Use the CarWith settings entry manually; allowing notification access improves only future diagnostics. |
+| `CARWITH_ENTRY_STATUS_UNKNOWN` | The seven-channel connection timed out without a notification listener. The report cannot determine whether CarWith started. Check “连接与提示” in CarWith settings and retry the self-test after a few seconds. Notification access is optional. |
 | `CARWITH_LISTENERS_PENDING` | A CarWith notification was observed, but the seven ports stayed closed. CarWith reached at least its notification/service phase; check the CarWith and Xiaomi CarLife versions and restart the factory wireless connection. |
 | `CARWITH_PROTOCOL_SILENT` | All seven ports connected but the command channel delivered no CarLife frames. Listening sockets are not a valid cast session. Stop the existing CarWith connection and restart Baidu CarLife wireless connection from CarWith settings. |
 | `CARWITH_BUSY` | Stop the standalone self-test before starting a formal CarPlay connection. |

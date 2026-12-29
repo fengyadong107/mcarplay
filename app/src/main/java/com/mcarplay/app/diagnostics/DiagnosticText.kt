@@ -26,6 +26,7 @@ object DiagnosticText {
                 DiagnosticCode.SETUP_FAILED -> R.string.dc_setup_failed
                 DiagnosticCode.CARWITH_FAILED -> R.string.dc_carwith_failed
                 DiagnosticCode.CARWITH_HANDSHAKE_FAILED -> R.string.dc_carwith_handshake_failed
+                DiagnosticCode.CARWITH_COMMAND_PORT_REFUSED -> R.string.dc_carwith_command_port_refused
                 DiagnosticCode.CARWITH_ENTRY_BLOCKED -> R.string.dc_carwith_entry_blocked
                 DiagnosticCode.CARWITH_ENTRY_NOT_OBSERVED -> R.string.dc_carwith_entry_not_observed
                 DiagnosticCode.CARWITH_ENTRY_STATUS_UNKNOWN -> R.string.dc_carwith_entry_status_unknown

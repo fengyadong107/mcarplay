@@ -46,6 +46,29 @@ class DiagnoseTest(unittest.TestCase):
         self.assertIn("CARWITH_HANDSHAKE_FAILED", reply)
         self.assertIn("CarWith 自检", reply)
 
+    def test_command_port_refusal_suggests_checking_the_switch_without_guessing_its_state(self):
+        d = diagnose(report([
+            {"process": "p", "attempt": "s1", "track": "self_test", "event": "END", "stage": "SELF_TEST",
+             "status": "failed", "code": "CARWITH_COMMAND_PORT_REFUSED"},
+        ]))
+        finding = d.sorted_findings()[0]
+        self.assertEqual("error", finding.severity)
+        self.assertIn("7240", finding.title)
+        self.assertIn("持续拒绝", finding.title)
+        self.assertIn("连接与提示", finding.advice)
+        self.assertIn("若已开启", finding.advice)
+        self.assertIn("等几秒后重做 CarWith 自检", finding.advice)
+
+    def test_legacy_entry_codes_do_not_assume_blocking_or_require_notification_access(self):
+        for code in ("CARWITH_ENTRY_BLOCKED", "CARWITH_ENTRY_STATUS_UNKNOWN"):
+            with self.subTest(code=code):
+                reply = format_reply(diagnose(report([
+                    {"process": "p", "attempt": "a1", "event": "END", "stage": "CARWITH", "status": "failed", "code": code},
+                ])))
+                self.assertIn("连接与提示", reply)
+                self.assertNotIn("系统拦截", reply)
+                self.assertNotIn("通知使用权", reply)
+
     def test_primary_attempt_prefers_last_failure_over_later_user_stop(self):
         attempts = [
             {"attempt": "a1", "status": "failed", "code": "WIFI_JOIN_FAILED"},
@@ -88,6 +111,13 @@ class DiagnoseTest(unittest.TestCase):
         found = titles(diagnose(report(log=log)))
         self.assertFalse(any("接收端端口" in t for t in found))
         self.assertTrue(any("CarWith 本地端口" in t for t in found))
+
+    def test_one_refused_attempt_is_only_an_observation(self):
+        log = "[10:00:00.000] CARLIFE: 连接尝试 1 未完成 port=7240 opened=0 reason=REFUSED"
+        d = diagnose(log)
+        self.assertTrue(any("CarWith 本地端口" in t for t in titles(d)))
+        self.assertTrue(all(f.severity == "info" for f in d.findings))
+        self.assertNotIn("持续拒绝", format_reply(d))
 
     def test_enonet_with_unknown_binding(self):
         log = "\n".join(["[10:00:01.000] AIRPLAY: connect failed: ENONET"] * 3)

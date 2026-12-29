@@ -744,7 +744,12 @@ object SessionController {
             !isDisconnecting() &&
             currentCarLifeSession?.let { it.isRunning && it.entryRecovery?.waiting == true } == true
 
-    private fun canOpenCarWith(context: Context): Boolean =
+    internal fun shouldCheckCarWithSettings(): Boolean =
+        !connectCancelled &&
+            !isDisconnecting() &&
+            currentCarLifeSession?.let { it.isRunning && it.entryRecovery?.checkSettings == true } == true
+
+    internal fun canOpenCarWith(context: Context): Boolean =
         mainUiResumed &&
             context.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
             context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
@@ -1150,15 +1155,17 @@ object SessionController {
     }
 
     private fun stopFormalCarLife() {
-        appContext?.let(CarWithSessionFlag::clear)
-        carLifeOutput = null
-        currentCarLifeSession?.let {
-            it.stop()
-            releaseCarLifeSession(it)
-        }
-        synchronized(carLifeSessions) {
-            formalCarLifeSession = null
-        }
+        // 与七路接通回调互斥，撤下旧会话后再清标记。关通道期间仍持有租约。
+        val session =
+            synchronized(carLifeSessions) {
+                val current = formalCarLifeSession
+                formalCarLifeSession = null
+                carLifeOutput = null
+                appContext?.let(CarWithSessionFlag::clear)
+                current
+            } ?: return
+        session.stop()
+        releaseCarLifeSession(session)
     }
 
     /**
@@ -1189,12 +1196,16 @@ object SessionController {
         requestedVideoSize: Pair<Int, Int>? = null,
     ): CarLifeSession {
         carMicController.resetForNewSession()
-        resetCarWithIfNeeded(context)
-        CarWithSessionFlag.markOpen(context)
         lateinit var session: CarLifeSession
         session =
             CarLifeSession(
                 application = context.applicationContext as android.app.Application,
+                onListenersConnected = {
+                    // 首口从未接通时没有协议状态，不应让下次连接误清理 CarWith。
+                    synchronized(carLifeSessions) {
+                        if (currentCarLifeSession === session && session.isRunning) CarWithSessionFlag.markOpen(context)
+                    }
+                },
                 onAccessUnit = onAccessUnit@{ unit ->
                     if (currentCarLifeSession !== session) return@onAccessUnit
                     val output = carLifeOutput ?: return@onAccessUnit
@@ -1247,8 +1258,14 @@ object SessionController {
                     // 车机主动收尾（无失败码）时七路已关闭、CarWith 侧不留会话，不能再算「残留」：
                     // 否则下一次连接的 force-stop 会白白重启 CarWith，丢掉它记住的音乐应用等内存状态。
                     // 只有带失败码的中断（如命令通道解密失败）才保留标记。
-                    if (session.endDiagnosticCode == null) appContext?.let(CarWithSessionFlag::clear)
-                    releaseCarLifeSession(session)
+                    synchronized(carLifeSessions) {
+                        if (currentCarLifeSession === session &&
+                            session.endDiagnosticCode == null
+                        ) {
+                            appContext?.let(CarWithSessionFlag::clear)
+                        }
+                        releaseCarLifeSession(session)
+                    }
                 },
                 onAudioEvent = onAudioEvent@{ channel, event ->
                     if (currentCarLifeSession !== session) return@onAudioEvent
@@ -1341,7 +1358,7 @@ object SessionController {
         if (!alreadyRunning) {
             if (automatic && automaticAudio != null) audioEnabledForSession = automaticAudio
             // 必须在任何 retireSession 之前取：retireSession → stopFormalCarLife 会清标记。
-            pendingCarWithReset = CarWithSessionFlag.takeAbnormal(context)
+            pendingCarWithReset = synchronized(carLifeSessions) { CarWithSessionFlag.takeAbnormal(context) }
         }
         val diagnosticAttempt =
             if (alreadyRunning) {
@@ -5170,6 +5187,8 @@ object SessionController {
                                     appendLog("MODE: CarWith 自检正在占用 CarWith，本次 CarPlay 不启动视频桥接")
                                     return@run
                                 }
+                                // 只有确实取得正式会话后才处理上次异常残留，不能中断正在运行的自检。
+                                if (!startupCancelled() && currentCarLifeSession === createdCarLife) resetCarWithIfNeeded(context)
                                 val videoStarted = !startupCancelled() && sessionVideoSender.start {}
                                 if (!videoStarted || startupCancelled()) {
                                     releaseCarLifeSession(createdCarLife)

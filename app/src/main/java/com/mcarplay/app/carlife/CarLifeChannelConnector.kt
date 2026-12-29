@@ -30,7 +30,12 @@ class CarLifeChannelConnector(
         val lastFailure: Failure = Failure.NONE,
         val allConnectedOnce: Boolean = false,
         val timedOut: Boolean = false,
-    )
+        val commandRefusals: Int = 0,
+    ) {
+        // 最后一次 7240 拒绝不足以证明此前从未接通过。冷启动和部分接通要分开。
+        val refusedCommandOnly: Boolean
+            get() = timedOut && !allConnectedOnce && attempts >= 2 && commandRefusals == attempts
+    }
 
     private val closed = AtomicBoolean(false)
     private val sockets = EnumMap<CarLifeChannel, Socket>(CarLifeChannel::class.java)
@@ -58,7 +63,8 @@ class CarLifeChannelConnector(
         return "attempts=${current.attempts} waitMs=$elapsed pendingPort=${current.pendingPort?.takeUnless { closed.get() } ?: 0} " +
             "lastFailedPort=${current.lastFailedPort ?: 0} lastFailure=${current.lastFailure} " +
             "openedThisAttempt=${current.openedThisAttempt.joinToString(",").ifEmpty { "none" }} " +
-            "allConnectedOnce=${current.allConnectedOnce} timedOut=${current.timedOut} stopped=${closed.get()}"
+            "allConnectedOnce=${current.allConnectedOnce} timedOut=${current.timedOut} stopped=${closed.get()} " +
+            "commandRefusals=${current.commandRefusals}"
     }
 
     fun connectAll(
@@ -118,7 +124,14 @@ class CarLifeChannelConnector(
                 if (failure != Failure.CANCELLED && (attempt == 1 || changed || attempt % 25 == 0)) {
                     DiagnosticExportPolicy.exception("CARLIFE_CONNECT_PORT_${connecting?.port ?: 0}", error)
                 }
-                progress = progress.copy(pendingPort = null, lastFailedPort = connecting?.port, lastFailure = failure)
+                val refused = failure == Failure.REFUSED && connecting == CarLifeChannel.COMMAND && candidate.isEmpty()
+                progress =
+                    progress.copy(
+                        pendingPort = null,
+                        lastFailedPort = connecting?.port,
+                        lastFailure = failure,
+                        commandRefusals = progress.commandRefusals + if (refused) 1 else 0,
+                    )
                 candidate.values.forEach { runCatching { it.close() } }
                 if (failure != Failure.CANCELLED) {
                     runCatching { onAttemptFailed?.invoke(attempt, error) }
@@ -127,7 +140,7 @@ class CarLifeChannelConnector(
                 val remaining = deadline - nowMs()
                 if (!closed.get() && remaining > 0) {
                     // 只在启动时 7240 连续拒绝连接的短窗口加快重试。一旦连上过首口，不再加速重建七路。
-                    if (failure != Failure.REFUSED || connecting != CarLifeChannel.COMMAND || candidate.isNotEmpty()) startup = false
+                    if (!refused) startup = false
                     val delay = if (startup) STARTUP_RETRY_MS.getOrNull(attempt - 1) else retryDelayMs
                     sleep(minOf(delay ?: DEFAULT_RETRY_MS, remaining))
                 }

@@ -1,10 +1,16 @@
 # mcarplay：CarWith 转无线 CarPlay 实施计划
 
-更新于 2026-12-28。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
+更新于 2026-12-29。目标是在小米手机上取得 CarWith 的真实画面、声音和触控，再由 mcarplay 充当 CarPlay 手机端，连接支持无线 CarPlay 的车机。
 
 首版完成范围为：手机内手动发起连接、CarWith 画面、车机扬声器声音、车机触控回传。自动重连、车机麦克风、通话和语音上行不作为首版承诺。未在真实车机验证前，不声明任何车型“已适配”。
 
 ## 当前基线与结论
+
+- **12 月 29 日 CarWith 命令端口持续拒绝，修复后待实车复测。** 在 CarWith 设置中开启「连接与提示」后，原安装包独立自检收到 1,289 帧。
+  停止后过快重试也出现过 7240 持续拒绝。正式前台和自检在持续拒绝 5 秒后，满足条件时补请求一次公开入口。
+  新增设置引导和 `CARWITH_COMMAND_PORT_REFUSED`，不推断开关状态，不改原厂设置。见[现场记录](docs/CARWITH-ENTRY-FINDINGS.md)和[诊断说明](docs/DIAGNOSTICS.md)。
+  本地 standard 1,552 项通过，蓝牙与隧道回放缺样本跳过 2 项。remote 桥接 24 项、Python 91 项、调试桥 Node 21 项通过。
+  音频回环曾有一次收包超时，单独复跑和完整回归均通过。Spotless、standard lint、standardDebug 构建与 APK 签名校验通过，未安装新版。
 
 - **12 月 28 日按本地流程适配三项上游修复，待实车复测。**
   [#328](https://github.com/wangxso/mcarplay/pull/328) 仅取命令握手部分。CarLife 在收到有效 `ENCRYPT_READY` 后才解密命令，渠道准入前语音只记脱敏观察。

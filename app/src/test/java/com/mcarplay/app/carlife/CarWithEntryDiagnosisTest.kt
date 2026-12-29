@@ -19,6 +19,41 @@ class CarWithEntryDiagnosisTest {
         )
 
     @Test
+    fun persistentCommandRefusalTakesPriorityOverForegroundAndNotificationHints() {
+        for (background in listOf(false, true)) {
+            for (notification in listOf(unknown, connected, observed)) {
+                assertEquals(
+                    DiagnosticCode.CARWITH_COMMAND_PORT_REFUSED,
+                    classify(
+                        listenersTimedOut = true,
+                        background = background,
+                        notification = notification,
+                        commandPortRefusedThroughout = true,
+                    ),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun refusalEvidenceCannotOverrideConnectedListenersOrProtocolTrafficOrCancellation() {
+        val evidence =
+            CarWithEntryDiagnosis.Evidence(
+                listenersTimedOut = true,
+                listenersConnectedOnce = false,
+                commandFramesReceived = 0L,
+                entryLaunchedInBackground = false,
+                notification = unknown,
+                notificationBaseline = null,
+                commandPortRefusedThroughout = true,
+            )
+        for (conflicting in listOf(evidence.copy(listenersConnectedOnce = true), evidence.copy(commandFramesReceived = 1L))) {
+            assertEquals(DiagnosticCode.CARWITH_ENTRY_STATUS_UNKNOWN, CarWithEntryDiagnosis.classify(conflicting))
+        }
+        assertEquals(DiagnosticCode.CARWITH_FAILED, CarWithEntryDiagnosis.classify(evidence.copy(listenersTimedOut = false)))
+    }
+
+    @Test
     fun backgroundTimeoutWithoutObservationKeepsBlockedEntryAdvice() {
         assertEquals(
             DiagnosticCode.CARWITH_ENTRY_BLOCKED,
@@ -122,6 +157,7 @@ class CarWithEntryDiagnosisTest {
         baseline: CarWithNotificationSnapshot? = null,
         connectedOnce: Boolean = false,
         commandFrames: Long = 0L,
+        commandPortRefusedThroughout: Boolean = false,
     ): DiagnosticCode =
         CarWithEntryDiagnosis.classify(
             CarWithEntryDiagnosis.Evidence(
@@ -131,6 +167,7 @@ class CarWithEntryDiagnosisTest {
                 entryLaunchedInBackground = background,
                 notification = notification,
                 notificationBaseline = baseline,
+                commandPortRefusedThroughout = commandPortRefusedThroughout,
             ),
         )
 }

@@ -74,6 +74,24 @@ import com.mcarplay.app.util.DeviceIdentity
 import com.mcarplay.app.util.LogExporter
 import com.mcarplay.app.util.copySensitiveText
 
+internal enum class HeroState {
+    IDLE,
+    CONNECTING,
+    CONNECTED,
+    ;
+
+    // 蓝牙等待期间也能跑自检。只有空闲时才让上一轮的结果决定主操作。
+    fun showCarWithSettings(
+        checkConnection: Boolean,
+        latest: ConnectionTimeline.Snapshot?,
+    ): Boolean =
+        when (this) {
+            IDLE -> latest?.status == "failed" && latest.code == DiagnosticCode.CARWITH_COMMAND_PORT_REFUSED
+            CONNECTING -> checkConnection
+            CONNECTED -> false
+        }
+}
+
 /**
  * 手机侧界面（Material 3 暗色重构，设计稿 design/phone-ui-proto.html）：
  * 英雄卡承载连接状态与主操作；连接准备清单化；Shell 状态与日志折叠收纳。
@@ -81,8 +99,6 @@ import com.mcarplay.app.util.copySensitiveText
  * 销毁重建不影响会话，重进界面日志自动续显；连接状态由 1s 轮询对账。
  */
 class MainActivity : AppCompatActivity() {
-    private enum class HeroState { IDLE, CONNECTING, CONNECTED }
-
     private companion object {
         const val KEY_DISCLAIMER_DEADLINE = "disclaimer_deadline"
     }
@@ -106,6 +122,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ctaIcon: ImageView
     private lateinit var ctaLabel: TextView
     private lateinit var retryCarButton: TextView
+    private lateinit var heroCarWithSettings: TextView
     private var retryCarDialog: androidx.appcompat.app.AlertDialog? = null
     private lateinit var audioTag: TextView
     private lateinit var readyCount: TextView
@@ -950,6 +967,7 @@ class MainActivity : AppCompatActivity() {
         ctaIcon = findViewById(R.id.ctaIcon)
         ctaLabel = findViewById(R.id.ctaLabel)
         retryCarButton = findViewById(R.id.retryCarButton)
+        heroCarWithSettings = findViewById(R.id.heroCarWithSettings)
         audioTag = findViewById(R.id.audioTag)
         readyCount = findViewById(R.id.readyCount)
         setupTabs()
@@ -1271,9 +1289,12 @@ class MainActivity : AppCompatActivity() {
         findViewById<LinearLayout>(R.id.rowExternalHu).setOnClickListener {
             toggleExternalHu()
         }
-        findViewById<TextView>(R.id.btnCarWithSettings).setOnClickListener {
-            if (!CarLifeLauncher.openSettings(this)) snack(getString(R.string.ma_carwith_settings_failed))
-        }
+        val openCarWithSettings =
+            View.OnClickListener {
+                if (!CarLifeLauncher.openSettings(this)) snack(getString(R.string.ma_carwith_settings_failed))
+            }
+        findViewById<TextView>(R.id.btnCarWithSettings).setOnClickListener(openCarWithSettings)
+        heroCarWithSettings.setOnClickListener(openCarWithSettings)
         findViewById<View>(R.id.btnNotificationAccess).setOnClickListener { openNotificationAccessSettings() }
         findViewById<View>(R.id.rowNotificationAccess).setOnClickListener { openNotificationAccessSettings() }
         updateNotificationAccessRow()
@@ -1502,20 +1523,35 @@ class MainActivity : AppCompatActivity() {
             }
         // 同处「连接中」时，蓝牙重连资格也会随握手进度和重连任务变化。
         val waitingForCarWith = s == HeroState.CONNECTING && SessionController.waitingForCarWithForeground()
+        val checkConnection = s == HeroState.CONNECTING && SessionController.shouldCheckCarWithSettings()
+        val showSettings = !waitingForCarWith && !startupCheckRunning && s.showCarWithSettings(checkConnection, latest)
         val showRetry =
             s == HeroState.CONNECTING &&
                 !waitingForCarWith &&
+                !showSettings &&
                 (SessionController.canRetryCarLightly() || SessionController.canRetryCarConnection())
-        if (s != heroState || showRetry != (retryCarButton.visibility == View.VISIBLE)) {
+        if (s != heroState ||
+            showRetry != (retryCarButton.visibility == View.VISIBLE) ||
+            showSettings != (heroCarWithSettings.visibility == View.VISIBLE)
+        ) {
             if (s == HeroState.CONNECTED) connectedAt = SystemClock.elapsedRealtime()
             heroState = s
-            applyHeroState(s, showRetry)
+            applyHeroState(s, showRetry, showSettings)
         }
         // 等待回前台期间优先显示操作提示，恢复后即使仍在「连接中」也要还原标题。
         when {
             waitingForCarWith -> {
                 heroStateText.text = getString(R.string.ma_carwith_waiting_title)
                 heroSubline.text = getString(R.string.ma_carwith_waiting_hint)
+            }
+            showSettings -> {
+                heroStateText.text = getString(if (checkConnection) R.string.ma_carwith_waiting_title else R.string.ma_hero_incomplete)
+                heroSubline.text =
+                    if (checkConnection) {
+                        getString(R.string.dc_carwith_check_connection)
+                    } else {
+                        DiagnosticText.advice(this, DiagnosticCode.CARWITH_COMMAND_PORT_REFUSED)
+                    }
             }
             s == HeroState.CONNECTING && SessionController.needsListenerRestart() -> {
                 heroStateText.text = getString(R.string.ma_listener_stopped)
@@ -1525,7 +1561,7 @@ class MainActivity : AppCompatActivity() {
                 heroStateText.text = getString(R.string.ma_carplay_waiting_title)
                 heroSubline.text = getString(R.string.ma_carplay_waiting_hint)
             }
-            s != HeroState.CONNECTED && diagnosis?.status == "failed" -> {
+            s != HeroState.CONNECTED && diagnosis?.status == "failed" && diagnosis.code != DiagnosticCode.CARWITH_COMMAND_PORT_REFUSED -> {
                 heroStateText.text =
                     getString(if (s == HeroState.CONNECTING) R.string.ma_hero_waiting_reconnect else R.string.ma_hero_incomplete)
                 heroSubline.text = diagnosis.code?.let { DiagnosticText.advice(this, it) }
@@ -1696,6 +1732,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyHeroState(
         s: HeroState,
         showRetry: Boolean = false,
+        showSettings: Boolean = false,
     ) {
         heroDot.backgroundTintList =
             android.content.res.ColorStateList.valueOf(
@@ -1717,7 +1754,8 @@ class MainActivity : AppCompatActivity() {
         heroProgress.visibility = if (s == HeroState.CONNECTING) View.VISIBLE else View.GONE
         heroStats.visibility = if (s == HeroState.CONNECTED) View.VISIBLE else View.GONE
         retryCarButton.visibility = if (showRetry) View.VISIBLE else View.GONE
-        ctaIcon.visibility = if (showRetry) View.GONE else View.VISIBLE
+        heroCarWithSettings.visibility = if (showSettings) View.VISIBLE else View.GONE
+        ctaIcon.visibility = if (showRetry || showSettings) View.GONE else View.VISIBLE
         if (!showRetry) retryCarDialog?.dismiss()
 
         when (s) {
@@ -1734,7 +1772,7 @@ class MainActivity : AppCompatActivity() {
             }
             HeroState.CONNECTING -> {
                 heroSubline.text = SessionController.phaseHint ?: getString(R.string.ma_connecting_hint)
-                if (showRetry) {
+                if (showRetry || showSettings) {
                     styleCta(R.drawable.bg_btn_tonal, R.color.ui_accent_text, R.drawable.ic_close, getString(R.string.action_cancel))
                 } else {
                     styleCta(R.drawable.bg_cta_fill, R.color.m3_on_primary, R.drawable.ic_close, getString(R.string.ma_cancel_connect))

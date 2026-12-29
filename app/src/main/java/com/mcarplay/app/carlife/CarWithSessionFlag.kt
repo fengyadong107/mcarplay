@@ -10,7 +10,7 @@ import android.content.Context
  * 表现为「连上了但 CarWith 不出来」。真机实测：把 com.miui.carlink 也 force-stop
  * 掉再连即恢复。
  *
- * 只在**建会话时置位、正常收尾时清除**：进程被杀时来不及清除，标记就留下了，
+ * 只在正式会话七路接通、开始握手前置位，正常收尾时清除。进程被杀时来不及清除，标记就留下了，
  * 下一次连接据此判断「上次是异常结束」。
  */
 internal object CarWithSessionFlag {

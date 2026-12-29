@@ -14,6 +14,7 @@ object CarWithEntryDiagnosis {
         val entryLaunchedInBackground: Boolean,
         val notification: CarWithNotificationSnapshot,
         val notificationBaseline: CarWithNotificationSnapshot?,
+        val commandPortRefusedThroughout: Boolean = false,
     ) {
         val notificationSeenDuringRun: Boolean =
             notification.activeNotifications > 0 ||
@@ -23,6 +24,10 @@ object CarWithEntryDiagnosis {
 
     fun classify(evidence: Evidence): DiagnosticCode =
         when {
+            evidence.listenersTimedOut && evidence.commandPortRefusedThroughout &&
+                !evidence.listenersConnectedOnce && evidence.commandFramesReceived == 0L ->
+                DiagnosticCode.CARWITH_COMMAND_PORT_REFUSED
+
             evidence.listenersTimedOut && evidence.notificationSeenDuringRun ->
                 DiagnosticCode.CARWITH_LISTENERS_PENDING
 

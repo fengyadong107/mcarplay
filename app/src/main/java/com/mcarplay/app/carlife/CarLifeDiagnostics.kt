@@ -1,6 +1,7 @@
 package com.mcarplay.app.carlife
 
 import android.content.Context
+import android.os.SystemClock
 import com.mcarplay.app.R
 import com.mcarplay.app.SessionController
 import com.mcarplay.app.diagnostics.ConnectionDiagnostics
@@ -64,6 +65,7 @@ object CarLifeDiagnostics {
                 },
                 log = ::log,
                 launchStrategy = CarLifeLaunchStrategy.COMPATIBLE,
+                isAppInForeground = { SessionController.canOpenCarWith(appContext) },
             )
         val candidate = created ?: return false
         if (!SessionController.claimCarLifeSession(CarLifeSessionRegistry.Owner.DIAGNOSTIC, candidate)) {
@@ -71,6 +73,16 @@ object CarLifeDiagnostics {
             return false
         }
         session = candidate
+        candidate.entryRecovery =
+            CarWithEntryRecovery(
+                current = { session === candidate && SessionController.runningDiagnosticCarLifeSession === candidate },
+                transportOpen = { candidate.isRunning },
+                foreground = { SessionController.canOpenCarWith(appContext) },
+                promptChanged = {},
+                log = ::log,
+                now = SystemClock::elapsedRealtime,
+                selfTest = true,
+            )
         lastCode = null
         lastReport = "schema=1 state=STARTING"
         attempt = ConnectionDiagnostics.selfTest.begin("carwith_self_test")
@@ -102,6 +114,7 @@ object CarLifeDiagnostics {
             session ?: return lastCode?.let {
                 context.getString(R.string.carlife_self_test_last_result, DiagnosticText.advice(context, it))
             } ?: context.getString(R.string.ma_hu_step_idle)
+        if (active.entryRecovery?.checkSettings == true) return context.getString(R.string.dc_carwith_check_connection)
         val phase =
             context.getString(
                 when (active.state) {

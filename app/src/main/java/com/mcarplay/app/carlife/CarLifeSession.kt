@@ -41,7 +41,8 @@ class CarLifeSession(
         { _, connect ->
             CarLifeChannelConnector(connect, log = log)
         },
-    private val requestPublicEntry: () -> CarLifeLauncher.EntryLaunchResult = { CarLifeLauncher.requestPublicEntry(application) },
+    private val requestPublicEntry: (canLaunch: () -> Boolean) -> CarLifeLauncher.EntryLaunchResult =
+        { canLaunch -> CarLifeLauncher.requestPublicEntry(application, canLaunch) },
     private val requestLegacyEntry: () -> CarLifeLauncher.EntryLaunchResult = { CarLifeLauncher.requestLegacyCarWithService(application) },
     private val requestSettingsEntry: () -> CarLifeLauncher.EntryLaunchResult = { CarLifeLauncher.requestCarWithSettings(application) },
     private val attachedFirstFrameWaitMs: Long = ATTACHED_FIRST_FRAME_WAIT_MS,
@@ -52,6 +53,7 @@ class CarLifeSession(
     private val onReturnToCar: () -> Unit = {},
     private val onVoiceCommand: (Int, List<CarLifeProtocol.ModuleStatus>) -> Unit = { _, _ -> },
     private val onVoiceChannelClosed: () -> Unit = {},
+    private val onListenersConnected: () -> Unit = {},
 ) {
     private val appContext: Application = application
     internal val lease = CarLifeSessionLease()
@@ -101,7 +103,7 @@ class CarLifeSession(
     @Volatile
     private var lastEntryRequestAtMs = 0L
 
-    /** 「回前台补请求」已进行的次数（首次请求不计）。 */
+    /** 入口补请求次数（首次请求不计）。 */
     @Volatile
     private var entryRetryCount = 0
 
@@ -124,7 +126,7 @@ class CarLifeSession(
     private val voiceMicLock = Any()
     private var voiceMicWriter: MicVoiceWriter? = null
 
-    /** 仅正式会话在 start 前设置。自检不持有 AirPlay 会话，沿用原超时。 */
+    /** 在 start 前设置。自检不持有 AirPlay 会话，沿用原超时。 */
     internal var entryRecovery: CarWithEntryRecovery? = null
 
     @Volatile
@@ -138,7 +140,7 @@ class CarLifeSession(
     var entryLaunchedInBackground: Boolean = false
         private set
 
-    /** 七口等待超时且入口是在后台发起的：诊断按 CARWITH_ENTRY_BLOCKED 归类。 */
+    /** 仅在没有更明确的端口证据时提示可能的后台启动限制。 */
     @Volatile
     var entryBlockedSuspected: Boolean = false
         private set
@@ -180,7 +182,7 @@ class CarLifeSession(
         val elapsed = startedAtMs?.let { ((endedAtMs ?: monotonicMs()) - it).coerceAtLeast(0) } ?: 0
         return "schema=1 run=$sourceRun running=${running.get() && !endReported} failed=$endReported " +
             "elapsedMs=$elapsed state=${state.name} " +
-            "entry=$entryResult route=$entryRoute background=$entryLaunchedInBackground " +
+            "entry=$entryResult route=$entryRoute background=$entryLaunchedInBackground entryRetries=$entryRetryCount " +
             "entryBlockedSuspected=$entryBlockedSuspected code=${endDiagnosticCode?.name ?: "NONE"} " +
             "commandFrames=$commandFramesReceived carwithNotification=[${notificationProbeSummary()}] " +
             "listeners=[${connector?.diagnosticSummary() ?: lastChannelSummary}] video=${videoInfo()} ${stats.snapshot().summary()} " +
@@ -207,7 +209,7 @@ class CarLifeSession(
         when (launchStrategy) {
             CarLifeLaunchStrategy.EXPORTED_ENTRY -> {
                 entryLaunchedInBackground = !isAppInForeground()
-                entryResult = requestPublicEntry()
+                entryResult = requestPublicEntry(::canRequestEntry)
                 ConnectionDiagnostics.runtimeLog(
                     "CARLIFE-DIAG run=$sourceRun event=ENTRY result=$entryResult background=$entryLaunchedInBackground",
                 )
@@ -368,7 +370,7 @@ class CarLifeSession(
         channelReaders.clear()
         heartbeatThread = null
         if (!isAppInForeground() || !canRetryHandshake()) return false
-        entryResult = requestPublicEntry()
+        entryResult = requestPublicEntry { isAppInForeground() && canRetryHandshake() }
         entryLaunchedInBackground = false
         ConnectionDiagnostics.runtimeLog("CARLIFE-DIAG run=$sourceRun event=HANDSHAKE_RETRY result=$entryResult")
         if (entryResult != CarLifeLauncher.EntryLaunchResult.REQUESTED || !canRetryHandshake()) return false
@@ -383,6 +385,8 @@ class CarLifeSession(
 
     private fun canRetryHandshake(): Boolean =
         running.get() && !endReported && accessUnitCount == 0L && entryRecovery?.handshakeRetryActive() == true
+
+    private fun canRequestEntry(): Boolean = running.get() && !endReported && !Thread.currentThread().isInterrupted
 
     private fun connectAndReadOnce(retrying: Boolean): CarLifeCommandRouter.Result? {
         val host = "127.0.0.1"
@@ -399,11 +403,20 @@ class CarLifeSession(
                 if (recovery != null && entryRoute == EntryRoute.CARWITH_ENTRY) {
                     recovery.failed(activeConnector.progressSnapshot(), entryLaunchedInBackground) {
                         // 已确认公开入口可用。补请求不再转去旧版服务或设置页。
-                        if (!running.get() || Thread.currentThread().isInterrupted || !isAppInForeground()) return@failed false
-                        entryResult = requestPublicEntry()
+                        val result =
+                            requestPublicEntry {
+                                isAppInForeground() &&
+                                    recovery.canLaunchRetry() &&
+                                    canRequestEntry() &&
+                                    connector === activeConnector &&
+                                    entryRetryCount == 0
+                            }
+                        if (result == CarLifeLauncher.EntryLaunchResult.NOT_REQUESTED) return@failed false
+                        entryRetryCount++
+                        entryResult = result
                         entryLaunchedInBackground = false
                         ConnectionDiagnostics.runtimeLog(
-                            "CARLIFE-DIAG run=$sourceRun event=ENTRY result=$entryResult route=$entryRoute background=false",
+                            "CARLIFE-DIAG run=$sourceRun event=ENTRY result=$entryResult route=$entryRoute background=false retry=true",
                         )
                         true
                     }
@@ -433,6 +446,7 @@ class CarLifeSession(
             failHandshake()
             return null
         }
+        if (!retrying) onListenersConnected()
         if (entryResult == CarLifeLauncher.EntryLaunchResult.NOT_REQUESTED) {
             entryResult = CarLifeLauncher.EntryLaunchResult.ATTACHED
             entryRoute = EntryRoute.ATTACHED
@@ -478,8 +492,8 @@ class CarLifeSession(
             lastEntryRequestAtMs = SystemClock.uptimeMillis()
         }
         entryLaunchedInBackground = !isAppInForeground()
-        val carWithEntry = requestPublicEntry()
-        if (!running.get() || Thread.currentThread().isInterrupted) return
+        val carWithEntry = requestPublicEntry(::canRequestEntry)
+        if (!canRequestEntry() || carWithEntry == CarLifeLauncher.EntryLaunchResult.NOT_REQUESTED) return
         val legacyEntry =
             if (carWithEntry == CarLifeLauncher.EntryLaunchResult.REQUESTED) {
                 CarLifeLauncher.EntryLaunchResult.NOT_REQUESTED
@@ -1164,6 +1178,8 @@ class CarLifeSession(
                 entryLaunchedInBackground = entryLaunchedInBackground,
                 notification = notificationSnapshot(),
                 notificationBaseline = notificationBaseline,
+                commandPortRefusedThroughout =
+                    entryRoute == EntryRoute.CARWITH_ENTRY && listenerProgress?.refusedCommandOnly == true,
             ),
         )
     }
@@ -1229,8 +1245,10 @@ class CarLifeSession(
             code: DiagnosticCode,
         ): String =
             when (code) {
+                DiagnosticCode.CARWITH_COMMAND_PORT_REFUSED ->
+                    "${code.advice}。$base"
                 DiagnosticCode.CARWITH_ENTRY_BLOCKED ->
-                    "$ENTRY_BLOCKED_HINT（小米需允许「后台弹出界面」，或保持 mcarplay 在前台后重连）；$base"
+                    "$ENTRY_BLOCKED_HINT。请保持 mcarplay 在前台后重连。$base"
                 DiagnosticCode.CARWITH_ENTRY_NOT_OBSERVED ->
                     "$ENTRY_NOT_OBSERVED_HINT；$base"
                 DiagnosticCode.CARWITH_ENTRY_STATUS_UNKNOWN ->
@@ -1242,9 +1260,9 @@ class CarLifeSession(
                 else -> base
             }
 
-        const val ENTRY_BLOCKED_HINT = "CarWith 入口在后台发起，可能被系统拦截"
+        const val ENTRY_BLOCKED_HINT = "后台请求 CarWith 后监听端口未就绪"
         const val ENTRY_NOT_OBSERVED_HINT = "七路未就绪，且通知使用权开启时未观察到 CarWith 通知"
-        const val ENTRY_STATUS_UNKNOWN_HINT = "七路未就绪；通知使用权不足，无法判断 CarWith 入口是否执行"
+        const val ENTRY_STATUS_UNKNOWN_HINT = "七路未就绪，无法判断 CarWith 入口是否执行。请检查 CarWith「连接与提示」"
         const val LISTENERS_PENDING_HINT = "已观察到 CarWith 通知，但七路端口未就绪"
         const val PROTOCOL_SILENT_HINT =
             "七路已连接，但未收到 CarLife 协议响应（CarWith 可能残留异常会话，请在最近任务划掉 CarWith 后重连）"

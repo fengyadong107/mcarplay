@@ -32,15 +32,15 @@ enum class DiagnosticCode(
     SETUP_FAILED("CarPlay 会话未建立，请提供诊断报告核对接收端响应"),
     CARWITH_FAILED("CarWith 未完成出流，请检查组件版本、原厂连接开关和授权"),
     CARWITH_HANDSHAKE_FAILED("CarWith 命令通道握手失败，请保持应用在前台并重新连接。若仍失败，请运行 CarWith 自检"),
-    CARWITH_ENTRY_BLOCKED("应用在后台时未能打开 CarWith 入口；小米请在应用权限中允许「后台弹出界面」，或保持 mcarplay 在前台后重连"),
+    CARWITH_COMMAND_PORT_REFUSED(
+        "CarWith 命令端口 7240 持续拒绝连接。请在 CarWith 设置中检查「连接与提示」。若已开启，等几秒后重做 CarWith 自检",
+    ),
+    CARWITH_ENTRY_BLOCKED("从后台请求启动 CarWith 后，七路端口未就绪。请检查 CarWith 设置中的「连接与提示」，并保持 mcarplay 在前台重试"),
     CARWITH_ENTRY_NOT_OBSERVED(
         "等待七路连接期间未观察到 CarWith 通知，端口也未就绪；请保持 mcarplay 在前台，" +
             "打开 CarWith 设置手动选择百度 CarLife 无线连接后重试",
     ),
-    CARWITH_ENTRY_STATUS_UNKNOWN(
-        "七路端口未就绪，且未绑定通知监听器，无法判断 CarWith 入口是否执行；" +
-            "请从 CarWith 设置手动发起百度 CarLife 无线连接；可允许 mcarplay 的通知使用权供下次诊断",
-    ),
+    CARWITH_ENTRY_STATUS_UNKNOWN("七路端口未就绪，无法确认 CarWith 是否启动。请检查 CarWith 设置中的「连接与提示」，若已开启，等几秒后重做 CarWith 自检"),
     CARWITH_LISTENERS_PENDING(
         "已观察到 CarWith 通知，但七路端口未就绪；请打开 CarWith 设置手动选择百度 CarLife 无线连接，" +
             "并核对 CarWith/CarLife 组件版本",

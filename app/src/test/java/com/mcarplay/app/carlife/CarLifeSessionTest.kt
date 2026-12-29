@@ -99,6 +99,15 @@ class CarLifeSessionTest {
     }
 
     @Test
+    fun refusedCommandMessageIdentifiesThePortAndSettingWithoutAssumingBackgroundBlocking() {
+        val timeout = CarLifeListenerTimeoutException("CarLife listener wait deadline: ECONNREFUSED")
+        val message = CarLifeSession.clientFailureMessage(timeout, DiagnosticCode.CARWITH_COMMAND_PORT_REFUSED)
+        assertTrue("7240" in message && "连接与提示" in message)
+        assertTrue("ECONNREFUSED" in message)
+        assertFalse("后台弹出" in message || "通知使用权" in message)
+    }
+
+    @Test
     fun protocolSilentMessageExplainsPortsAreNotAValidSession() {
         val message =
             CarLifeSession.clientFailureMessage(
@@ -171,12 +180,29 @@ class CarLifeSessionTest {
         run.connect()
         assertEquals(2, run.requests)
         assertEquals(2, run.connections)
+        assertEquals(1, run.listenersConnected)
         assertEquals(2, run.logs.count { "TX 0x18001" in it })
         assertEquals(2, run.logs.count { it == "CARLIFE: 收到 ENCRYPT_READY" })
         assertEquals(2, run.logs.count { it == "CARLIFE: 命令通道解密失败" })
         assertEquals(DiagnosticCode.CARWITH_HANDSHAKE_FAILED, run.session.endDiagnosticCode)
         assertEquals(1, run.ended.size)
         assertTrue((run.logs + run.ended + run.session.diagnosticSummary()).none { "private-input" in it })
+    }
+
+    @Test
+    fun listenersStartingOnlyAfterEntryRetryReachHandshakeWithoutAnotherLaunch() {
+        for (selfTest in listOf(false, true)) {
+            val run = HandshakeRun(selfTest)
+            run.openAfterRetry = true
+            run.connect()
+            assertEquals(2, run.requests)
+            assertEquals(1, run.connections)
+            assertEquals(1, run.listenersConnected)
+            assertEquals(1, run.logs.count { it == "CARLIFE: 收到 ENCRYPT_READY" })
+            assertEquals(DiagnosticCode.CARWITH_HANDSHAKE_FAILED, run.session.endDiagnosticCode)
+            assertFalse(run.session.entryRecovery!!.checkSettings)
+            assertEquals(1, run.ended.size)
+        }
     }
 
     @Test
@@ -198,6 +224,8 @@ class CarLifeSessionTest {
         run.attachExisting = true
         run.timeoutBeforeReady = true
         run.connect()
+        assertEquals(0, run.requests)
+        assertEquals(1, run.listenersConnected)
         assertTrue(run.readyTimeoutMs > CarLifeSession.ATTACHED_FIRST_FRAME_WAIT_MS)
         assertTrue(run.readyTimeoutMs <= CarLifeSession.ATTACHED_FIRST_FRAME_WAIT_MS + 5_000)
         assertEquals(1, run.connections)
@@ -241,14 +269,15 @@ class CarLifeSessionTest {
         replaced.onClose = { replaced.current = false }
         val background = HandshakeRun()
         background.foreground = false
-        val selfTest = HandshakeRun()
-        selfTest.session.entryRecovery = null
+        val noRecovery = HandshakeRun()
+        noRecovery.session.entryRecovery = null
+        val selfTest = HandshakeRun(selfTest = true)
         val initialized = HandshakeRun()
         CarLifeStateMachine::class.java
             .getDeclaredField("videoFormat")
             .apply { isAccessible = true }
             .set(field("stateMachine").get(initialized.session), CarLifeProtocol.VideoFormat(1280, 720, 30))
-        for (run in listOf(replaced, background, selfTest, initialized)) {
+        for (run in listOf(replaced, background, noRecovery, selfTest, initialized)) {
             run.connect()
             assertEquals(1, run.requests)
             assertEquals(1, run.connections)
@@ -306,13 +335,18 @@ class CarLifeSessionTest {
     }
 
     /** 仅用内存套接字。非命令通道一直阻塞到 close，用于检验旧读线程退出时的 EOF 隔离。 */
-    private inner class HandshakeRun {
+    private inner class HandshakeRun(
+        selfTest: Boolean = false,
+    ) {
+        private var now = 0L
         var connections = 0
+        var listenersConnected = 0
         var requests = 0
         var foreground = true
         var current = true
         var protocolErrorAt = 0
         var attachExisting = false
+        var openAfterRetry = false
         var readyTimeoutMs = 0
         var timeoutBeforeReady = false
         var timeoutOnRetry = false
@@ -342,8 +376,9 @@ class CarLifeSessionTest {
                 },
                 requestLegacyEntry = { error("unexpected legacy entry") },
                 requestSettingsEntry = { error("unexpected settings entry") },
+                onListenersConnected = { listenersConnected++ },
             ).also {
-                it.entryRecovery = CarWithEntryRecovery({ current }, { true }, { foreground }, {}, {}, { 0L })
+                it.entryRecovery = CarWithEntryRecovery({ current }, { true }, { foreground }, {}, {}, { now }, selfTest = selfTest)
             }
 
         fun connect() {
@@ -361,13 +396,14 @@ class CarLifeSessionTest {
             var refused = false
             return CarLifeChannelConnector(
                 connect = { port ->
-                    if (!attachExisting && !refused) {
+                    if (!attachExisting && (!refused || (openAfterRetry && requests < 2))) {
                         refused = true
                         throw ConnectException("connection refused")
                     }
                     MemorySocket(port).also { sockets.add(it) }
                 },
-                sleep = {},
+                sleep = { now += it },
+                nowMs = { now },
             )
         }
 

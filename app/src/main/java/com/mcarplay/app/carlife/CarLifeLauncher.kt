@@ -54,13 +54,18 @@ object CarLifeLauncher {
     fun launchPublicEntry(context: Context): Boolean = requestPublicEntry(context) == EntryLaunchResult.REQUESTED
 
     /** REQUESTED 只说明 startActivity 返回，不能证明 CarWith 真正收到入口请求。 */
-    fun requestPublicEntry(context: Context): EntryLaunchResult =
+    fun requestPublicEntry(
+        context: Context,
+        canLaunch: () -> Boolean = { true },
+    ): EntryLaunchResult =
         try {
             val component = ComponentName(CARWITH_PACKAGE, CARWITH_ENTRY)
             val info = context.packageManager.getActivityInfo(component, 0)
             when {
                 !info.enabled -> EntryLaunchResult.DISABLED
                 !info.exported -> EntryLaunchResult.NOT_EXPORTED
+                // 查询组件可能跨进程阻塞，发出 Intent 前再核对本轮资格。
+                !canLaunch() -> EntryLaunchResult.NOT_REQUESTED
                 else -> {
                     context.startActivity(Intent().setComponent(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     EntryLaunchResult.REQUESTED

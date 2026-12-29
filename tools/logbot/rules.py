@@ -43,9 +43,13 @@ CODE_ADVICE: dict[str, tuple[str, str]] = {
         "CarWith 命令通道握手失败，尚未收到画面。",
         "保持 mcarplay 在前台并重新连接。若仍失败，请运行 CarWith 自检并导出诊断报告。",
     ),
+    "CARWITH_COMMAND_PORT_REFUSED": (
+        "请求启动 CarWith 后，命令端口 7240 持续拒绝连接，直至超时。",
+        "请在 CarWith 设置中检查「连接与提示」。若已开启，上次会话可能刚结束，等几秒后重做 CarWith 自检。",
+    ),
     "CARWITH_ENTRY_BLOCKED": (
-        "应用在后台时系统拦截了 CarWith 入口，CarWith 的监听端口一直没有出现。",
-        "小米手机请在应用权限里允许「后台弹出界面」，或连接时保持 mcarplay 在前台，然后重连。",
+        "从后台请求启动 CarWith 后，七路端口未就绪。",
+        "请检查 CarWith 设置中的「连接与提示」，并保持 mcarplay 在前台重试。",
     ),
     "CARWITH_ENTRY_NOT_OBSERVED": (
         "通知监听可用，但等待七路连接期间没有观察到 CarWith 通知，端口也没有就绪。",
@@ -53,7 +57,7 @@ CODE_ADVICE: dict[str, tuple[str, str]] = {
     ),
     "CARWITH_ENTRY_STATUS_UNKNOWN": (
         "七路端口未就绪，且本进程没有绑定通知监听器，无法判断 CarWith 入口是否执行。",
-        "从 CarWith 设置手动发起百度 CarLife 无线连接；如允许 mcarplay 的通知使用权，下一次报告可区分入口是否启动到通知阶段。",
+        "请检查 CarWith 设置中的「连接与提示」。若已开启，等几秒后重做 CarWith 自检。",
     ),
     "CARWITH_LISTENERS_PENDING": (
         "已经观察到 CarWith 通知，但七路 CarLife 监听端口仍未就绪。",
@@ -125,9 +129,9 @@ LOG_PATTERNS = [
     LogPattern(
         "carlife_refused",
         "info",
-        re.compile(r"CARLIFE:.*(?:ECONNREFUSED|Connection refused)"),
-        "CarWith 本地端口暂未就绪，mcarplay 在重试。",
-        "启动时短暂重试是正常的；最终结论以 CARWITH_* 错误码和通知探针字段为准。",
+        re.compile(r"CARLIFE:.*(?:ECONNREFUSED|Connection refused|reason=REFUSED\b)"),
+        "CarWith 本地端口曾拒绝连接。",
+        "启动时可能短暂重试，请结合本轮最终的 CARWITH_* 诊断码判断。",
     ),
     LogPattern(
         "reset",

@@ -243,6 +243,22 @@
                         android:paddingEnd="4dp"
                         android:text="@string/ma_reconnect"
                         android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/heroCarWithSettings"
+                        style="@style/Widget.Ui.Button.Primary"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1.35"
+                        android:autoSizeMaxTextSize="15sp"
+                        android:autoSizeMinTextSize="12sp"
+                        android:autoSizeTextType="uniform"
+                        android:maxLines="2"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="@string/dc_carwith_check_settings"
+                        android:visibility="gone" />
                 </LinearLayout>
 
                 <TextView

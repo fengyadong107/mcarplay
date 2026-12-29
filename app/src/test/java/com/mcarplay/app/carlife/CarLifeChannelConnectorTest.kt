@@ -36,6 +36,61 @@ class CarLifeChannelConnectorTest {
             )
             assertEquals(listOf(1, 2, 3), failures)
             assertEquals(4, it.progressSnapshot().attempts)
+            assertFalse(it.progressSnapshot().refusedCommandOnly)
+        }
+    }
+
+    @Test
+    fun onlyTwoOrMoreCommandRefusalsAtTheDeadlineQualify() {
+        for (attempts in 1..2) {
+            var now = 0L
+            val inProgress = mutableListOf<CarLifeChannelConnector.Progress>()
+            val connector =
+                CarLifeChannelConnector(
+                    connect = { throw ConnectException("ECONNREFUSED") },
+                    sleep = { now += it },
+                    nowMs = { now },
+                )
+            connector.use {
+                connector.onAttemptFailed = { _, _ -> inProgress += connector.progressSnapshot() }
+                assertThrows(CarLifeListenerTimeoutException::class.java) {
+                    connector.connectAll(timeoutMs = attempts * 100L, retryDelayMs = 100L)
+                }
+                assertEquals((1..attempts).toList(), inProgress.map { it.commandRefusals })
+                assertTrue(inProgress.none { it.refusedCommandOnly })
+                val snapshot = connector.progressSnapshot()
+                assertEquals(attempts, snapshot.commandRefusals)
+                assertEquals(attempts == 2, snapshot.refusedCommandOnly)
+            }
+        }
+    }
+
+    @Test
+    fun laterCommandRefusalsCannotHideAnEarlierPartialConnectionOrOtherError() {
+        for (partial in listOf(false, true)) {
+            var now = 0L
+            val connector =
+                CarLifeChannelConnector(
+                    connect = { port ->
+                        if (now == 100L && port == 7240) {
+                            if (!partial) throw SocketTimeoutException()
+                            Socket()
+                        } else {
+                            throw ConnectException("ECONNREFUSED")
+                        }
+                    },
+                    sleep = { now += it },
+                    nowMs = { now },
+                )
+            connector.use {
+                assertThrows(CarLifeListenerTimeoutException::class.java) {
+                    connector.connectAll(timeoutMs = 400L, retryDelayMs = 100L)
+                }
+                val snapshot = connector.progressSnapshot()
+                assertEquals(4, snapshot.attempts)
+                assertEquals(3, snapshot.commandRefusals)
+                assertFalse(snapshot.refusedCommandOnly)
+            }
         }
     }
 
@@ -61,6 +116,7 @@ class CarLifeChannelConnectorTest {
         assertEquals(100L, now)
         assertEquals(2, connector.progressSnapshot().attempts)
         assertFalse(connector.progressSnapshot().timedOut)
+        assertFalse(connector.progressSnapshot().refusedCommandOnly)
     }
 
     @Test

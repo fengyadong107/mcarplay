@@ -31,16 +31,18 @@ object CarLifeSourceEnvironment {
             put("source.schema", "1")
             packageState(context, CarLifeLauncher.CARWITH_PACKAGE, "carwith", this)
             packageState(context, CarLifeLauncher.CARLIFE_PACKAGE, "carlife", this)
+            // 这是系统功能标记，不能据此推断原厂设置页的「连接与提示」开关。
             put(
                 "carwith.featureSwitch",
                 runCatching {
                     when (val value = Settings.Global.getString(context.contentResolver, "ex_func_carWith")) {
-                        null -> "DEFAULT_ON"
+                        null -> "UNSET"
                         "0" -> "OFF"
                         else -> value.toIntOrNull()?.let { if (it == 0) "OFF" else "ON" } ?: "UNKNOWN"
                     }
                 }.getOrDefault("UNKNOWN"),
             )
+            put("carwith.connectionPrompt", "UNKNOWN")
             put("mcarplay.backgroundStartAllowed", CarLifeLauncher.backgroundStartAllowed(context)?.toString() ?: "unknown")
             put(
                 "carlife.connectService",
