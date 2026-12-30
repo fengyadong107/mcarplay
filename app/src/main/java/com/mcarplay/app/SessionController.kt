@@ -32,15 +32,14 @@ import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.CarLifeMultiTouchState
 import com.mcarplay.app.carlife.CarLifeProtocol
 import com.mcarplay.app.carlife.CarLifeSession
+import com.mcarplay.app.carlife.CarLifeSessionLease
 import com.mcarplay.app.carlife.CarLifeSessionRegistry
 import com.mcarplay.app.carlife.CarWithEntryRecovery
 import com.mcarplay.app.carlife.CarWithSessionFlag
 import com.mcarplay.app.carlife.mapCarLifeTouch
-import com.mcarplay.app.carmic.CarMicExperiment
 import com.mcarplay.app.carmic.CarMicExperimentController
-import com.mcarplay.app.carmic.CarMicObservation
 import com.mcarplay.app.carmic.MicConsent
-import com.mcarplay.app.carmic.MicInputRoute
+import com.mcarplay.app.carmic.MicFieldCheck
 import com.mcarplay.app.carmic.MicReplyObserver
 import com.mcarplay.app.carmic.MicType100Mutex
 import com.mcarplay.app.carmic.SiriRequestTrace
@@ -615,8 +614,9 @@ object SessionController {
         carMicType100Mutex.releasePlayback(lease)
     }
 
-    @Volatile
-    private var carMicFinishedListener: (() -> Unit)? = null
+    // 只在主线程记录成功的自动授权，避免把同次投屏或手动开启算成自动待命。
+    private var autoMicLease: CarLifeSessionLease? = null
+    internal var parkedMicHint: (() -> Boolean)? = null
 
     private val carMicHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 
@@ -626,26 +626,6 @@ object SessionController {
             read = { micPrefs.getString("receiver", null) },
             write = { binding -> micPrefs.edit().putString("receiver", binding).apply() },
         )
-
-    internal fun setCarMicExperimentFinishedListener(listener: (() -> Unit)?) {
-        carMicFinishedListener = listener
-        if (listener != null && pendingCarMicObservation() != null) listener()
-    }
-
-    internal fun pendingCarMicObservation(): CarMicObservation? {
-        carMicController.expireAuthorization()
-        return carMicController.observations.pending
-    }
-
-    internal fun answerCarMicObservation(
-        round: Long,
-        index: Int,
-        code: String,
-    ): Boolean {
-        val complete = carMicController.observations.answer(round, index, code)
-        if (complete) carMicController.replies.feedbackComplete(round)
-        return complete
-    }
 
     private fun watchCarMicCalls(onBusy: () -> Unit): (() -> Unit)? {
         val context = appContext ?: return null
@@ -669,11 +649,7 @@ object SessionController {
             sharedSecret = { currentSharedSecret },
             network = { wifiConnector?.currentNetwork },
             carLife = { currentCarLifeSession },
-            loadWav = { phrase ->
-                appContext?.let { ctx ->
-                    runCatching { ctx.assets.open("carmic/$phrase.wav").use { it.readBytes() } }.getOrNull()
-                }
-            },
+            loadWav = { null },
             onInputSetupAttempt = { audioInputDisturbed = true },
             type100Mutex = carMicType100Mutex,
             isPlayback100Running = { audioSender?.isRunning == true && activeAudioProfile?.streamType == 100L },
@@ -687,11 +663,12 @@ object SessionController {
             onMicPermissionNeeded = { owner ->
                 carMicHandler.post {
                     if (sessionCarMicTarget() !== owner || carMicExperimentInProgress() ||
-                        pendingCarMicObservation() != null || carMicReleaseWarning() ||
+                        carMicReleaseWarning() ||
                         !owner.isChannelOpen(CarLifeChannel.COMMAND) || !owner.isChannelOpen(CarLifeChannel.VOICE)
                     ) {
                         return@post
                     }
+                    if (mainUiResumed && parkedMicHint?.invoke() == true) return@post
                     val message = t(R.string.session_car_mic_request_hint)
                     val sink = uiHintSink
                     if (mainUiResumed && sink != null) {
@@ -705,9 +682,6 @@ object SessionController {
             },
             scheduleReplySummary = {
                 carMicHandler.postDelayed({ finishExpiredReplyWindow() }, MicReplyObserver.WINDOW_MS + 100L)
-            },
-            onRunFinished = { _, _ ->
-                carMicHandler.post { carMicFinishedListener?.invoke() }
             },
         )
     }
@@ -732,6 +706,21 @@ object SessionController {
 
     internal fun carMicRemembered(): Boolean = isCarMicExperimentSupported() && micConsent.remembered
 
+    internal fun micCheckState(): MicFieldCheck.State {
+        val target = sessionCarMicTarget()
+        val binding = if (target != null) carMicBinding() else null
+        val enabled = sessionCarMicEnabled()
+        return MicFieldCheck.State(
+            lease = target?.lease,
+            binding = binding,
+            remembered = micConsent.remembers(binding),
+            automatic = target != null && target.lease === autoMicLease,
+            enabled = enabled,
+            stopping = sessionCarMicStopping(),
+            warning = carMicReleaseWarning(),
+        )
+    }
+
     internal fun forgetCarMic() {
         micConsent.forget()
         appendLog("CAR-MIC: MIC_CONSENT action=forget")
@@ -752,7 +741,10 @@ object SessionController {
             return carMicController.rejectSessionEnable("session-changed")
         }
         val enabled = micConsent.confirm(binding, remember) { carMicController.enableSessionMic(target) }
-        if (enabled) appendLog("CAR-MIC: MIC_CONSENT action=manual remember=$remember")
+        if (enabled) {
+            autoMicLease = null
+            appendLog("CAR-MIC: MIC_CONSENT action=manual remember=$remember")
+        }
         return enabled
     }
 
@@ -770,6 +762,7 @@ object SessionController {
                 val session = owner() ?: return@restore false
                 if (sessionCarMicTarget() !== session) return@restore false
                 val enabled = carMicController.enableSessionMic(session)
+                if (enabled) autoMicLease = session.lease
                 appendLog("CAR-MIC: MIC_CONSENT action=auto enabled=$enabled")
                 enabled
             },
@@ -787,20 +780,6 @@ object SessionController {
     internal fun sessionCarMicStopping(): Boolean = carMicController.sessionMicStopping()
 
     internal fun carMicReleaseWarning(): Boolean = carMicController.releaseWarning()
-
-    internal fun armCarMicExperiment(mode: CarMicExperiment): Boolean {
-        micConsent.userAction()
-        return carMicController.arm(mode)
-    }
-
-    internal fun startCarMicB0(route: MicInputRoute): Boolean {
-        micConsent.userAction()
-        return carMicController.startImmediate(route)
-    }
-
-    internal fun stopCarMicExperiment(leavingPage: Boolean = false) {
-        if (leavingPage) carMicController.leaveExperimentPage() else carMicController.stopAll("user-stop")
-    }
 
     internal fun carMicExperimentStatus(): String = carMicController.panelStatus()
 

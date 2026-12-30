@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools" tools:locale="zh-rCN">
     <string name="session_car_mic_title">本次投屏使用车机麦克风</string>
-    <string name="session_car_mic_hint">驻车后开启。可仅允许本次投屏，也可记住这台车机，下次连接自动待命。</string>
-    <string name="session_car_mic_busy">请等待麦克风停止并完成单次实验反馈。</string>
-    <string name="session_car_mic_exclusive">如需单次实验，请先关闭页面顶部的车机麦克风。</string>
+    <string name="session_car_mic_hint">驻车后开启。可仅允许本次投屏，也可记住此车，下次连接自动待命。如需测试，请到手机主页点「驻车验证」。</string>
+    <string name="session_car_mic_busy">车机麦克风正忙，请稍后再试。</string>
     <string name="session_car_mic_confirm_title">允许车机按需收音？</string>
     <string name="session_car_mic_confirm_body">请先驻车，在车机 CarWith 的「语音助手 → 麦克风来源」选「车机」。\n\n待命时不收音。点屏幕语音入口或尝试方向盘语音键，收到识别请求后才收音，每轮最长 30 秒。</string>
     <string name="session_car_mic_confirm_action">已驻车，仅本次开启</string>
@@ -31,6 +30,5 @@
     <string name="session_car_mic_request_hint">车机麦未开启。驻车后在手机主页点「开启车机麦」，等语音界面退出后再试。</string>
     <string name="session_car_mic_check">驻车验证</string>
     <string name="session_car_mic_check_resume">继续驻车验证</string>
-    <string name="session_car_mic_check_first">请先驻车，点右上角「开启车机麦」，等到待命后再开始验证。</string>
     <string name="session_car_mic_releasing">正在确认停麦</string>
 </resources>

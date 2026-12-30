@@ -11,6 +11,8 @@ internal class MicConsent(
     private var activeRemembered = false
     val remembered: Boolean get() = !read().isNullOrBlank()
 
+    fun remembers(binding: String?): Boolean = !binding.isNullOrBlank() && binding == read()
+
     fun userAction() {
         revision.incrementAndGet()
     }
@@ -58,7 +60,7 @@ internal class MicConsent(
         val expected = revision.get()
         return Startup {
             post {
-                if (expected == revision.get() && binding == read() && current() && enable()) activeRemembered = true
+                if (expected == revision.get() && remembers(binding) && current() && enable()) activeRemembered = true
             }
         }
     }

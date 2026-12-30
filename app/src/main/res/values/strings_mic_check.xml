@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="mic_check_progress">驻车验证 · %1$d/%2$d　点选本轮结果，立即记入本机日志</string>
+    <string name="mic_check_progress">驻车验证 · %1$d/%2$d　点选结果即记录</string>
     <string name="mic_check_state_disconnected">投屏连接未就绪</string>
     <string name="mic_check_state_off">车机麦未开启</string>
     <string name="mic_check_state_ready">车机麦待命</string>
@@ -10,15 +10,14 @@
     <string name="mic_check_weather">点车机语音入口，问「今天天气怎么样？」</string>
     <string name="mic_check_time">点车机语音入口，问「现在几点？」</string>
     <string name="mic_check_math">点车机语音入口，问「三加五等于几？」</string>
-    <string name="mic_check_screen_hint">请先驻车。投屏后确认车机麦已开启，每轮等到「车机麦待命」再点。看到语音界面后再说话。</string>
+    <string name="mic_check_screen_hint">等到「车机麦待命」再点。出现语音界面后再说话。</string>
     <string name="mic_check_short">短按方向盘语音键</string>
     <string name="mic_check_2s">长按方向盘语音键 2 秒</string>
     <string name="mic_check_4s">长按方向盘语音键 4 秒</string>
     <string name="mic_check_wheel_hint">每次间隔至少 10 秒，等到「车机麦待命」再按。出现语音界面后问「现在几点？」</string>
-    <string name="mic_check_off">手动关闭车机麦，再点车机语音入口</string>
-    <string name="mic_check_off_hint">暂停回主页关闭车机麦。关闭会清除「记住此车」，下一步开启时可重新选择。出现语音界面后问「现在几点？」</string>
-    <string name="mic_check_on">手动开启车机麦，等到「车机麦待命」再点车机语音入口</string>
-    <string name="mic_check_switch_hint">暂停回主页开启车机麦，再点「继续驻车验证」。出现语音界面后问「现在几点？」</string>
+    <string name="mic_check_off">车机麦已关闭，再点车机语音入口</string>
+    <string name="mic_check_off_hint">出现语音界面后问「现在几点？」。观察关闭后能否识别。</string>
+    <string name="mic_check_on">车机麦已开启，点车机语音入口问「现在几点？」</string>
     <string name="mic_check_ok">识别和语音回复都正常</string>
     <string name="mic_check_no_reply">已识别，没听到回复</string>
     <string name="mic_check_not_recognized">有语音界面，没识别出来</string>
@@ -27,6 +26,37 @@
     <string name="mic_check_still_recognized">关闭后仍能识别</string>
     <string name="mic_check_no_ui">没出现语音界面</string>
     <string name="mic_check_skip">跳过本轮</string>
-    <string name="mic_check_pause">暂停回主页，稍后点「继续驻车验证」</string>
+    <string name="mic_check_pause">暂停，回主页</string>
     <string name="mic_check_end">提前结束并导出报告</string>
+    <string name="mic_check_prompt">先不开麦，点一次车机语音入口</string>
+    <string name="mic_check_prompt_hint">请先驻车。在车机 CarWith「语音助手 → 麦克风来源」选「车机」，再点语音入口。看手机上方是否提示未开启。</string>
+    <string name="mic_check_hint_received">车机已请求语音，麦克风未开启。本步收到 %1$d 次提示。</string>
+    <string name="mic_check_hint_once">只提示了一次</string>
+    <string name="mic_check_no_hint">没看到提示</string>
+    <string name="mic_check_hint_repeated">同一次点按提示多次</string>
+    <string name="mic_check_enable">先开启车机麦</string>
+    <string name="mic_check_enable_hint">点下方按钮，选「仅本次开启」。等刚才的语音界面退出后再试。</string>
+    <string name="mic_check_remember_hint">要验证下次自动待命，请在确认时选「开启并记住此车」。也可仅开本次，跳过重连。</string>
+    <string name="mic_check_no_binding">暂时无法确认车机身份。可以仅开启本次，下一步跳过重连。</string>
+    <string name="mic_check_enable_failed">未能开启，记录本步失败</string>
+    <string name="mic_check_turn_off">这一步要在车机麦关闭时测试</string>
+    <string name="mic_check_disable_hint">关闭会取消本车的自动待命。想保留原设置可以跳过这一步。</string>
+    <string name="mic_check_disable">关闭车机麦并取消本车记忆</string>
+    <string name="mic_check_wait">停麦完成后会自动显示下一项操作。</string>
+    <string name="mic_check_reconnect">最后一步，验证同车重连</string>
+    <string name="mic_check_reconnect_hint">保持车机麦开启。点下方「断开连接」并确认，再从主页照常连接这台车。重连后会回到本步。</string>
+    <string name="mic_check_return">在主页重新连接这台车，再点「继续驻车验证」。</string>
+    <string name="mic_check_reconnected">已自动待命，点车机语音入口问「现在几点？」</string>
+    <string name="mic_check_wait_auto">已重连，等待车机麦自动待命</string>
+    <string name="mic_check_wait_auto_hint">请勿手动开启。准备好后会自动显示试说内容。若投屏稳定后仍未开启，请点下面的结果。</string>
+    <string name="mic_check_no_standby">重连后没有自动待命</string>
+    <string name="mic_check_interrupted_title">车机麦已从待命变为关闭</string>
+    <string name="mic_check_interrupted_hint">本步曾经开启。可以直接记录中断，无需重新开启。</string>
+    <string name="mic_check_interrupted">记录为待命后中断</string>
+    <string name="mic_check_manual">重连后是手动开启</string>
+    <string name="mic_check_unverified">无法确认是原来的车机</string>
+    <string name="mic_check_reconnect_failed">没有连上车机</string>
+    <string name="mic_check_not_saved">本次没有可验证的车机记忆</string>
+    <string name="mic_check_no_test">无法验证自动待命。可跳过并导出前面的结果。</string>
+    <string name="mic_check_skip_finish">跳过重连并导出报告</string>
 </resources>

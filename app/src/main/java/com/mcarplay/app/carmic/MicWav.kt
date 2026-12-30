@@ -1,6 +1,6 @@
 package com.mcarplay.app.carmic
 
-/** 读取随调试包内置的固定短句 WAV（16 kHz 单声道 PCM16），不读取外部文件。 */
+/** 解析协议回归使用的固定短句 WAV（16 kHz 单声道 PCM16）。 */
 internal object MicWav {
     private const val MAX_BYTES = 4 * 1024 * 1024
     private const val MAX_PHRASE_BYTES = 3 * 16000 * 2

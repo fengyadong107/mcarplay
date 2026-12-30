@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="session_car_mic_title">Use the car mic for this session</string>
-    <string name="session_car_mic_hint">Enable while parked. Choose once or allow automatic standby when this car reconnects.</string>
-    <string name="session_car_mic_busy">Wait for the mic to stop and finish any pending test feedback.</string>
-    <string name="session_car_mic_exclusive">To run a single test, turn off the car mic at the top of this page.</string>
+    <string name="session_car_mic_hint">Enable while parked. Choose once or allow automatic standby when this car reconnects. To test the mic, tap Parked check on the app home screen.</string>
+    <string name="session_car_mic_busy">The car mic is busy. Try again shortly.</string>
     <string name="session_car_mic_confirm_title">Allow the car mic on demand?</string>
     <string name="session_car_mic_confirm_body">Park first and select Car in CarWith → Voice assistant → Microphone source.\n\nStandby does not record. Tap the voice button on screen or try the steering wheel button. Capture starts only on a recognition request, for up to 30 seconds.</string>
     <string name="session_car_mic_confirm_action">Parked · Allow once</string>
@@ -31,6 +30,5 @@
     <string name="session_car_mic_request_hint">Car mic off. When parked, tap Enable car mic on your phone. Retry once the voice screen closes.</string>
     <string name="session_car_mic_check">Parked check</string>
     <string name="session_car_mic_check_resume">Resume parked check</string>
-    <string name="session_car_mic_check_first">Park and enable the car mic at the top right. Start when it is ready.</string>
     <string name="session_car_mic_releasing">Checking mic stop</string>
 </resources>

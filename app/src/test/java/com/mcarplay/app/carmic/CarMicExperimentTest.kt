@@ -40,12 +40,12 @@ import kotlin.concurrent.thread
 
 class CarMicExperimentTest {
     @Test
-    fun selectableModesSeparateLiveSpeechFromInjectionAndCaptureOnly() {
+    fun legacyFeedbackModesSeparateLiveSpeechFromInjectionAndCaptureOnly() {
         assertEquals(
             listOf(CarMicExperiment.C_100, CarMicExperiment.A1, CarMicExperiment.B0_100),
-            CarMicExperiment.selectableModes,
+            CarMicExperiment.legacyFeedbackModes,
         )
-        assertEquals(listOf("今天天气怎么样"), CarMicExperiment.selectableModes.mapNotNull { it.phraseText })
+        assertEquals(listOf("今天天气怎么样"), CarMicExperiment.legacyFeedbackModes.mapNotNull { it.phraseText })
         assertEquals(MicInputRoute.SHARED_100, CarMicExperiment.C_100.inputRoute)
         assertFalse(CarMicExperiment.C_100.isInjection)
         assertFalse(CarMicExperiment.C_100.isImmediateInput)
@@ -536,7 +536,7 @@ class CarMicExperimentTest {
     }
 
     @Test
-    fun otherPhraseModeLoadsSecondBundledWav() {
+    fun otherPhraseModeRequestsSecondTestWav() {
         val session = CarLifeSession(Application(), onAccessUnit = {}, onEnded = {}, log = {})
         val phrases = mutableListOf<String>()
         val finished = java.util.Collections.synchronizedList(mutableListOf<Pair<CarMicExperiment, String>>())

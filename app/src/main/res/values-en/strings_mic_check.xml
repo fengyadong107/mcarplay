@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="mic_check_progress">Parked check · %1$d/%2$d · Tap a result to log it on this phone</string>
+    <string name="mic_check_progress">Parked check · %1$d/%2$d · Tap a result to log it</string>
     <string name="mic_check_state_disconnected">Projection not ready</string>
     <string name="mic_check_state_off">Car mic off</string>
     <string name="mic_check_state_ready">Car mic ready</string>
@@ -10,15 +10,14 @@
     <string name="mic_check_weather">Tap the voice button on the car screen and ask “How is the weather today?”</string>
     <string name="mic_check_time">Tap the voice button on the car screen and ask “What time is it?”</string>
     <string name="mic_check_math">Tap the voice button on the car screen and ask “What is three plus five?”</string>
-    <string name="mic_check_screen_hint">Park first. Once projection starts, check that the car mic is on. Wait for “Car mic ready” before each tap. Speak when the assistant appears.</string>
+    <string name="mic_check_screen_hint">Wait for “Car mic ready” before tapping. Speak when the assistant appears.</string>
     <string name="mic_check_short">Briefly press the steering wheel voice button</string>
     <string name="mic_check_2s">Hold the steering wheel voice button for 2 seconds</string>
     <string name="mic_check_4s">Hold the steering wheel voice button for 4 seconds</string>
     <string name="mic_check_wheel_hint">Allow at least 10 seconds between presses. Wait for “Car mic ready” before pressing. When the assistant appears, ask “What time is it?”</string>
-    <string name="mic_check_off">Turn off the car mic, then tap the voice button on the car screen</string>
-    <string name="mic_check_off_hint">Pause and turn off the car mic on the home screen. This clears “Remember this car”. You can select it again in the next step. When the assistant appears, ask “What time is it?”</string>
-    <string name="mic_check_on">Turn on the car mic, wait for “Car mic ready” and tap the voice button on the car screen</string>
-    <string name="mic_check_switch_hint">Pause to turn on the car mic on the home screen. Tap “Resume parked check”. When the assistant appears, ask “What time is it?”</string>
+    <string name="mic_check_off">With the mic off, tap the car voice button again</string>
+    <string name="mic_check_off_hint">If the assistant appears, ask “What time is it?” and check if it recognizes speech.</string>
+    <string name="mic_check_on">With the mic on, tap the car voice button and ask “What time is it?”</string>
     <string name="mic_check_ok">Recognized and replied correctly</string>
     <string name="mic_check_no_reply">Recognized, no audible reply</string>
     <string name="mic_check_not_recognized">Assistant appeared, no recognition</string>
@@ -27,6 +26,37 @@
     <string name="mic_check_still_recognized">Still recognized speech while off</string>
     <string name="mic_check_no_ui">Assistant did not appear</string>
     <string name="mic_check_skip">Skip this step</string>
-    <string name="mic_check_pause">Pause and return home. Tap “Resume parked check” later</string>
+    <string name="mic_check_pause">Pause and return home</string>
     <string name="mic_check_end">Finish early and export report</string>
+    <string name="mic_check_prompt">Leave the mic off and tap the car voice button once</string>
+    <string name="mic_check_prompt_hint">Park first. On the car screen, open CarWith → Voice assistant → Microphone source and select Car. Tap the voice button and check for a mic alert here.</string>
+    <string name="mic_check_hint_received">Car mic off. Alerts received this step: %1$d.</string>
+    <string name="mic_check_hint_once">One alert</string>
+    <string name="mic_check_no_hint">No alert</string>
+    <string name="mic_check_hint_repeated">Multiple alerts for one tap</string>
+    <string name="mic_check_enable">Enable the car mic first</string>
+    <string name="mic_check_enable_hint">Tap below and choose “Allow once”. Wait for the previous voice screen to close.</string>
+    <string name="mic_check_remember_hint">To check automatic standby, choose “Allow and remember this car”. You can also allow this session only and skip reconnection.</string>
+    <string name="mic_check_no_binding">This car could not be verified. Allow this session only and skip reconnection.</string>
+    <string name="mic_check_enable_failed">Could not enable the mic</string>
+    <string name="mic_check_turn_off">Check with the car mic off</string>
+    <string name="mic_check_disable_hint">Turning it off also clears automatic standby for this car. Skip to keep your current settings.</string>
+    <string name="mic_check_disable">Turn off and forget this car</string>
+    <string name="mic_check_wait">The next action will appear once the mic stops.</string>
+    <string name="mic_check_reconnect">Last check · Reconnect to this car</string>
+    <string name="mic_check_reconnect_hint">Leave the mic enabled. Confirm disconnection below, then reconnect to the same car from home. This step will reopen.</string>
+    <string name="mic_check_return">Reconnect to the same car from home, then tap “Resume parked check”.</string>
+    <string name="mic_check_reconnected">Automatic standby is on. Tap the car voice button and ask “What time is it?”</string>
+    <string name="mic_check_wait_auto">Reconnected · Waiting for automatic standby</string>
+    <string name="mic_check_wait_auto_hint">Leave the switch alone. The test phrase will appear when ready. If projection is stable and the mic stays off, report it below.</string>
+    <string name="mic_check_no_standby">No automatic standby after reconnecting</string>
+    <string name="mic_check_interrupted_title">Car mic turned off after standby</string>
+    <string name="mic_check_interrupted_hint">The mic was enabled. You can log the interruption without turning it back on.</string>
+    <string name="mic_check_interrupted">Log interruption after standby</string>
+    <string name="mic_check_manual">Enabled manually after reconnecting</string>
+    <string name="mic_check_unverified">Could not verify the same car</string>
+    <string name="mic_check_reconnect_failed">Could not reconnect</string>
+    <string name="mic_check_not_saved">No saved car to check</string>
+    <string name="mic_check_no_test">Automatic standby cannot be verified. Skip to export the results so far.</string>
+    <string name="mic_check_skip_finish">Skip reconnection and export</string>
 </resources>

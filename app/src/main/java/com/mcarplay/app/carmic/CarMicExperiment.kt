@@ -35,7 +35,7 @@ internal enum class CarMicExperiment(
             }
 
     companion object {
-        val selectableModes: List<CarMicExperiment> = listOf(C_100, A1, B0_100)
+        val legacyFeedbackModes: List<CarMicExperiment> = listOf(C_100, A1, B0_100)
     }
 }
 

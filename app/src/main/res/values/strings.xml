@@ -45,9 +45,6 @@
     <string name="app_name">mcarplay</string>
     <string name="app_subtitle">非官方实验性 CarPlay 兼容发送端</string>
     <string name="car_settings">车机设置</string>
-    <string name="car_mic_panel_title">车机麦克风实验（standardDebug）· 仅限驻车，逐轮点选结果后自动导出</string>
-    <string name="car_mic_round_summary">第 %1$d 轮 · %2$s\n%3$s</string>
-    <string name="car_mic_question_progress">%1$d/%2$d　%3$s</string>
     <string name="carlife_self_test_content_description">CarWith 自检</string>
     <string name="carlife_self_test_title">CarWith 出流自检</string>
     <string name="carlife_self_test_idle">启动 CarWith 验证真实 H.264；请先断开其他接收端</string>

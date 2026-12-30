@@ -2,11 +2,20 @@ package com.mcarplay.app.carmic
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class MicWavTest {
+    @Test
+    fun legacyPhrasesAreReadableFromTestResources() {
+        for (mode in listOf(CarMicExperiment.A1, CarMicExperiment.A1_OTHER)) {
+            val bytes = checkNotNull(javaClass.getResourceAsStream("/carmic/${mode.phraseId}.wav")).use { it.readBytes() }
+            assertTrue(checkNotNull(MicWav.pcm16Mono16k(bytes)).isNotEmpty())
+        }
+    }
+
     @Test
     fun parsesPcm16Mono16kWavAndSkipsOddChunkPadding() {
         val pcm = ByteArray(16) { it.toByte() }

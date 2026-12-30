@@ -32,7 +32,7 @@ internal class CarMicObservations(
         reason: String,
         releaseWarning: Boolean = false,
     ) {
-        if (mode !in CarMicExperiment.selectableModes) return
+        if (mode !in CarMicExperiment.legacyFeedbackModes) return
         val valid = usable && !releaseWarning
         val summary =
             when {

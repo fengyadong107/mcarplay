@@ -300,15 +300,22 @@ still-redacted recent runtime history.
   survives manual deactivation and blocks input on the same connection. Check the
   receiver and disconnect if the warning appears. `MIC_RESULT session=true` describes
   transport only. Normal use has no questionnaire or per-round automatic export.
-- The optional parked check records each user selection immediately as `MIC_CHECK`
-  with `step`, `item` and `result`. Steps 1–3 cover screen taps, 4–6 cover
-  steering wheel presses and 7–8 cover manual deactivation and reactivation.
-  Early exit records `event=ended completed=N answered=A skipped=S`. The existing
-  `completed` count includes answered and skipped steps (`N = A + S`). It excludes
-  the current unanswered step. Completion and early exit export a local support
-  report. These answers do not prove audio origin or button source.
-- The separate single-use panel offers `C_100` (live uplink), `A1`
-  (fixed weather phrase) and `B0_100` (capture only). Type 107 is disabled. Correlate
+- The optional parked check records each selection immediately as `MIC_CHECK`
+  with `step`, `item` and `result`. Step 1 checks the permission alert in the
+  dialog. Steps 2–4 cover screen taps, 5–7 steering wheel presses and 8–9 turning
+  the mic off and back on. Step 10 checks automatic standby on a new projection
+  with the same verified car. A manual activation cannot pass this check.
+  `interrupted` records loss of permission after standby. `no_standby` means
+  the user did not observe automatic standby while the car was still remembered.
+  Use `item` across versions because the previous check had eight steps.
+  `event=finished` and `event=ended` (early exit) include the selected answers
+  again so they survive truncation of older log lines after reconnection.
+  `completed` is the sum of `answered` and `skipped`, excluding any open question.
+  Both paths export a local support report. The summary contains no car identity.
+  These answers do not establish audio origin or physical button source.
+- The old single-use panel has been removed. Historical reports may contain
+  `C_100` (live uplink), `A1` (fixed phrase) and `B0_100` (capture only).
+  Continuous use retains the C100 transport. Type 107 is disabled. Correlate
   `CAR-MIC:` lines by local `round` within the same process. On input lines,
   `mode=100` denotes the stream type and `experiment` identifies the test.
   - `MIC_REQUEST` records arming, entry, acceptance or rejection, and the debug phrase

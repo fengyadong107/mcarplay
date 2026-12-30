@@ -35,6 +35,7 @@ import com.mcarplay.app.carlife.CarLifeDiagnostics
 import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.ExternalHuController
 import com.mcarplay.app.carmic.MicFieldCheck
+import com.mcarplay.app.carmic.MicFieldCheckDialog
 import com.mcarplay.app.compat.ReceiverDetection
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.VehiclePreset
@@ -614,7 +615,7 @@ class MainActivity : AppCompatActivity() {
      * 「断开连接」确认弹窗（防误触）：断开会立即中断车机画面，
      * 且投屏授权随保活服务停止而失效（下次要车机侧声音需重新授权）。
      */
-    private fun promptDisconnect() {
+    private fun promptDisconnect(beforeDisconnect: () -> Boolean = { true }) =
         DarkMessageDialog.show(
             activity = this,
             title = getString(R.string.ma_disconnect_title),
@@ -629,11 +630,10 @@ class MainActivity : AppCompatActivity() {
                 listOf(
                     DarkMessageDialog.Action(getString(R.string.action_cancel)) {},
                     DarkMessageDialog.Action(getString(R.string.ma_disconnect), DarkMessageDialog.Emphasis.DANGER) {
-                        SessionController.disconnect(this)
+                        if (beforeDisconnect()) SessionController.disconnect(this)
                     },
                 ),
         )
-    }
 
     /**
      * 静默补授予通知使用权（幂等；后台线程）。
@@ -1001,15 +1001,7 @@ class MainActivity : AppCompatActivity() {
                 snack(getString(R.string.session_car_mic_forgotten))
                 updateSessionCarMic()
             }
-            findViewById<View>(R.id.btnCheckCarMic).setOnClickListener {
-                if (micDialog?.isShowing == true) return@setOnClickListener
-                if (!micCheck.inProgress && !SessionController.sessionCarMicEnabled()) {
-                    snack(getString(R.string.session_car_mic_check_first))
-                    return@setOnClickListener
-                }
-                micDialog = micCheck.show(this) { logExporter.export(LogExporter.Scope.SUPPORT) }
-                micDialog?.setOnDismissListener { updateSessionCarMic() }
-            }
+            findViewById<View>(R.id.btnCheckCarMic).setOnClickListener { showMicCheck() }
         }
         shizukuDesc = findViewById(R.id.shizukuDesc)
         shizukuBadge = findViewById(R.id.shizukuBadge)
@@ -2080,6 +2072,21 @@ class MainActivity : AppCompatActivity() {
             Build.MODEL
         }
 
+    private fun showMicCheck() {
+        if (micDialog?.isShowing == true || isFinishing || isDestroyed) return
+        val dialog =
+            MicFieldCheckDialog(this, micCheck).show(
+                disconnect = ::promptDisconnect,
+                onReconnect = { snack(getString(R.string.mic_check_return), 8_000L) },
+                onComplete = { logExporter.export(LogExporter.Scope.SUPPORT) },
+            )
+        micDialog = dialog
+        dialog.setOnDismissListener {
+            if (micDialog === dialog) micDialog = null
+            updateSessionCarMic()
+        }
+    }
+
     private fun micButtonLabel(): Int? {
         if (SessionController.carMicReleaseWarning()) return R.string.session_car_mic_disconnect
         val enabled = SessionController.sessionCarMicEnabled()
@@ -2100,6 +2107,7 @@ class MainActivity : AppCompatActivity() {
         val show = label != null
         val saved = SessionController.carMicRemembered()
         val check = show || micCheck.inProgress
+        if (hasWindowFocus() && micCheck.shouldResume(SessionController.sessionCarMicTarget()?.lease)) showMicCheck()
         findViewById<View>(R.id.carMicTools).visibility = if (check || saved) View.VISIBLE else View.GONE
         findViewById<View>(R.id.btnForgetCarMic).visibility = if (saved) View.VISIBLE else View.GONE
         findViewById<TextView>(R.id.btnCheckCarMic).apply {

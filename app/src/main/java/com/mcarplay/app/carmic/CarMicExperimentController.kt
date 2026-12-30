@@ -603,7 +603,7 @@ internal class CarMicExperimentController(
     fun expireAuthorization() {
         synchronized(lock) {
             val mode = gate.takeExpired() ?: return
-            if (activeMode != null || observations.pending != null || mode !in CarMicExperiment.selectableModes) return
+            if (activeMode != null || observations.pending != null || mode !in CarMicExperiment.legacyFeedbackModes) return
             lastResult = "授权到期，未收到车机语音请求"
             observations.completed(routeToken.incrementAndGet(), mode, false, "not-triggered")
         }

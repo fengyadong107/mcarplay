@@ -73,6 +73,10 @@ class MicConsentTest {
     @Test
     fun anotherCarAStaleSessionOrAnUnknownReceiverCannotInheritStandby() {
         stored = "a"
+        assertTrue(consent.remembers("a"))
+        assertFalse(consent.remembers("b"))
+        assertFalse(consent.remembers(null))
+        assertFalse(consent.remembers(""))
         assertNull(consent.projection(null, { error("unexpected task") }, { true }) { error("unknown receiver") })
         projection("b").apply {
             videoReady()
