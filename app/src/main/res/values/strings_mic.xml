@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools" tools:locale="zh-rCN">
     <string name="session_car_mic_title">本次投屏使用车机麦克风</string>
-    <string name="session_car_mic_hint">仅限驻车时开启。支持屏幕点按，可试用方向盘语音键。断开后自动关闭。</string>
+    <string name="session_car_mic_hint">驻车后开启。可仅允许本次投屏，也可记住这台车机，下次连接自动待命。</string>
     <string name="session_car_mic_busy">请等待麦克风停止并完成单次实验反馈。</string>
     <string name="session_car_mic_exclusive">如需单次实验，请先关闭页面顶部的车机麦克风。</string>
-    <string name="session_car_mic_confirm_title">本次投屏允许按需收音？</string>
-    <string name="session_car_mic_confirm_body">请先驻车，在车机 CarWith 的「语音助手 → 麦克风来源」中选择「车机」。\n\n点屏幕语音入口，或试着长按方向盘语音键。车机的语音键请求会转给 CarWith，看到语音界面后再说话。松开按键不会停麦。\n\n仅在 CarWith 请求时收音，每轮最长 30 秒。等停麦确认后再试下一次。\n\n离开本页后仍可用。可随时在本页或手机主页右上角关闭。断开投屏后授权失效。</string>
-    <string name="session_car_mic_confirm_action">已驻车，开启</string>
+    <string name="session_car_mic_confirm_title">允许车机按需收音？</string>
+    <string name="session_car_mic_confirm_body">请先驻车，在车机 CarWith 的「语音助手 → 麦克风来源」选「车机」。\n\n待命时不收音。点屏幕语音入口或尝试方向盘语音键，收到识别请求后才收音，每轮最长 30 秒。</string>
+    <string name="session_car_mic_confirm_action">已驻车，仅本次开启</string>
     <string name="session_car_mic_connect_first">请先连接车机，等投屏画面出现后再开启。</string>
     <string name="session_car_mic_changed">投屏连接已变更，请重新确认。</string>
     <string name="session_car_mic_enabled">已授权本次投屏，可点屏幕语音入口或试用方向盘语音键。</string>
     <string name="session_car_mic_enable_failed">未能开启车机麦克风。请检查投屏连接和麦克风来源，待音频空闲后再试。</string>
-    <string name="session_car_mic_revoked">已撤销本次投屏的麦克风授权。</string>
+    <string name="session_car_mic_revoked">已撤销车机麦授权，此车下次连接需重新开启。</string>
     <string name="session_car_mic_stop_ready">车机麦待命 · 关闭</string>
     <string name="session_car_mic_stop_active">车机麦收音中 · 关闭</string>
     <string name="session_car_mic_stop_pending">正在停麦 · 关闭</string>
@@ -20,5 +20,17 @@
     <string name="session_car_mic_release_action">请断开投屏并检查车机麦克风。</string>
     <string name="session_car_mic_notif_ready">车机麦克风已开启，按需收音。点开应用可关闭。</string>
     <string name="session_car_mic_notif_active">车机麦克风正在收音。点开应用可关闭。</string>
-    <string name="session_car_mic_notif_stopping">车机正在停麦，请稍候。点开应用可关闭。</string>
+    <string name="session_car_mic_notif_stopping">正在确认车机停麦，请稍候。</string>
+    <string name="session_car_mic_start">开启车机麦</string>
+    <string name="session_car_mic_remember">已驻车，开启并记住此车</string>
+    <string name="session_car_mic_remember_note">记住后，同一车机下次投屏会自动待命，包括后台连接。仅保留最近一台。手动关闭会取消记住，断开投屏只结束本次授权。</string>
+    <string name="session_car_mic_once_note">当前无法确认车机身份，仅支持本次投屏。断开后自动关闭。</string>
+    <string name="session_car_mic_saved">已记住此车，下次投屏自动待命。</string>
+    <string name="session_car_mic_forget">取消下次自动待命</string>
+    <string name="session_car_mic_forgotten">已取消自动待命，当前开关状态不变。</string>
+    <string name="session_car_mic_request_hint">车机请求语音，麦克风未开启。请驻车后在手机主页点「开启车机麦」，再试一次。</string>
+    <string name="session_car_mic_check">驻车验证</string>
+    <string name="session_car_mic_check_resume">继续驻车验证</string>
+    <string name="session_car_mic_check_first">请先驻车，点右上角「开启车机麦」，等到待命后再开始验证。</string>
+    <string name="session_car_mic_releasing">正在确认停麦</string>
 </resources>

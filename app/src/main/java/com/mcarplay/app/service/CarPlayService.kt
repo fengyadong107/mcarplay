@@ -466,7 +466,7 @@ class CarPlayService : Service() {
         val body =
             when {
                 warning -> R.string.session_car_mic_release_action
-                micEnabled && SessionController.sessionCarMicStopping() -> R.string.session_car_mic_notif_stopping
+                micSupported && SessionController.sessionCarMicStopping() -> R.string.session_car_mic_notif_stopping
                 micEnabled && SessionController.sessionCarMicCapturing() -> R.string.session_car_mic_notif_active
                 waiting -> R.string.ma_carwith_waiting_hint
                 micEnabled -> R.string.session_car_mic_notif_ready

@@ -25,6 +25,7 @@ import com.mcarplay.app.bt.Iap2BluetoothClient
 import com.mcarplay.app.bt.Iap2BluetoothServer
 import com.mcarplay.app.bt.TargetDevicePrefs
 import com.mcarplay.app.carlife.CarLifeAudioEvent
+import com.mcarplay.app.carlife.CarLifeChannel
 import com.mcarplay.app.carlife.CarLifeJoinGate
 import com.mcarplay.app.carlife.CarLifeLaunchStrategy
 import com.mcarplay.app.carlife.CarLifeLauncher
@@ -38,6 +39,7 @@ import com.mcarplay.app.carlife.mapCarLifeTouch
 import com.mcarplay.app.carmic.CarMicExperiment
 import com.mcarplay.app.carmic.CarMicExperimentController
 import com.mcarplay.app.carmic.CarMicObservation
+import com.mcarplay.app.carmic.MicConsent
 import com.mcarplay.app.carmic.MicInputRoute
 import com.mcarplay.app.carmic.MicReplyObserver
 import com.mcarplay.app.carmic.MicType100Mutex
@@ -618,6 +620,13 @@ object SessionController {
 
     private val carMicHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 
+    private val micPrefs by lazy { checkNotNull(appContext).getSharedPreferences("car_mic_consent", Context.MODE_PRIVATE) }
+    private val micConsent =
+        MicConsent(
+            read = { micPrefs.getString("receiver", null) },
+            write = { binding -> micPrefs.edit().putString("receiver", binding).apply() },
+        )
+
     internal fun setCarMicExperimentFinishedListener(listener: (() -> Unit)?) {
         carMicFinishedListener = listener
         if (listener != null && pendingCarMicObservation() != null) listener()
@@ -675,6 +684,25 @@ object SessionController {
             dispatchVoiceKey = { task -> Bg.run("car-voice-key", task) },
             scheduleVoiceKeyTimeout = { delay, task -> carMicHandler.postDelayed(task, delay) },
             onSessionMicChanged = { runCatching { CarPlayService.refreshConnectionNotification() } },
+            onMicPermissionNeeded = { owner ->
+                carMicHandler.post {
+                    if (sessionCarMicTarget() !== owner || carMicExperimentInProgress() ||
+                        pendingCarMicObservation() != null || carMicReleaseWarning() ||
+                        !owner.isChannelOpen(CarLifeChannel.COMMAND) || !owner.isChannelOpen(CarLifeChannel.VOICE)
+                    ) {
+                        return@post
+                    }
+                    val message = t(R.string.session_car_mic_request_hint)
+                    val sink = uiHintSink
+                    if (mainUiResumed && sink != null) {
+                        sink(message)
+                    } else {
+                        android.widget.Toast
+                            .makeText(appContext, message, android.widget.Toast.LENGTH_LONG)
+                            .show()
+                    }
+                }
+            },
             scheduleReplySummary = {
                 carMicHandler.postDelayed({ finishExpiredReplyWindow() }, MicReplyObserver.WINDOW_MS + 100L)
             },
@@ -693,12 +721,60 @@ object SessionController {
             !connectCancelled && !isDisconnecting() && it.isRunning && it.isVideoRunning() && videoSender?.isRunning == true
         }
 
-    internal fun enableSessionCarMic(target: CarLifeSession): Boolean =
-        if (sessionCarMicTarget() === target) {
-            carMicController.enableSessionMic(target)
-        } else {
-            carMicController.rejectSessionEnable("session-changed")
+    internal fun carMicBinding(): String? {
+        val client = currentClient ?: return null
+        val peer = client.currentEndpoint.observation ?: return null
+        if (!client.controlEncrypted || !ReceiverDetectionRuntime.isCurrent(peer)) return null
+        return client.verifiedReceiverBinding
+    }
+
+    internal fun beginCarMicConfirmation() = micConsent.userAction()
+
+    internal fun carMicRemembered(): Boolean = isCarMicExperimentSupported() && micConsent.remembered
+
+    internal fun forgetCarMic() {
+        micConsent.forget()
+        appendLog("CAR-MIC: MIC_CONSENT action=forget")
+    }
+
+    internal fun disableSessionCarMic() {
+        if (!sessionCarMicEnabled()) return
+        carMicController.stopAll("user-stop")
+        if (micConsent.disable()) appendLog("CAR-MIC: MIC_CONSENT action=forget")
+    }
+
+    internal fun enableSessionCarMic(
+        target: CarLifeSession,
+        binding: String?,
+        remember: Boolean,
+    ): Boolean {
+        if (sessionCarMicTarget() !== target || binding != carMicBinding() || (remember && binding.isNullOrBlank())) {
+            return carMicController.rejectSessionEnable("session-changed")
         }
+        val enabled = micConsent.confirm(binding, remember) { carMicController.enableSessionMic(target) }
+        if (enabled) appendLog("CAR-MIC: MIC_CONSENT action=manual remember=$remember")
+        return enabled
+    }
+
+    private fun prepareMicStandby(
+        binding: String?,
+        owner: () -> CarLifeSession?,
+        current: () -> Boolean,
+    ): MicConsent.Startup? {
+        if (BuildConfig.FLAVOR != "standard" || !BuildConfig.DEBUG) return null
+        return micConsent.projection(
+            binding,
+            post = { carMicHandler.post(it) },
+            current = { current() && binding == carMicBinding() },
+            enable = restore@{
+                val session = owner() ?: return@restore false
+                if (sessionCarMicTarget() !== session) return@restore false
+                val enabled = carMicController.enableSessionMic(session)
+                appendLog("CAR-MIC: MIC_CONSENT action=auto enabled=$enabled")
+                enabled
+            },
+        )
+    }
 
     internal fun reportSessionCarMicRejection(reason: String) {
         carMicController.rejectSessionEnable(reason)
@@ -712,9 +788,15 @@ object SessionController {
 
     internal fun carMicReleaseWarning(): Boolean = carMicController.releaseWarning()
 
-    internal fun armCarMicExperiment(mode: CarMicExperiment): Boolean = carMicController.arm(mode)
+    internal fun armCarMicExperiment(mode: CarMicExperiment): Boolean {
+        micConsent.userAction()
+        return carMicController.arm(mode)
+    }
 
-    internal fun startCarMicB0(route: MicInputRoute): Boolean = carMicController.startImmediate(route)
+    internal fun startCarMicB0(route: MicInputRoute): Boolean {
+        micConsent.userAction()
+        return carMicController.startImmediate(route)
+    }
 
     internal fun stopCarMicExperiment(leavingPage: Boolean = false) {
         if (leavingPage) carMicController.leaveExperimentPage() else carMicController.stopAll("user-stop")
@@ -4982,6 +5064,10 @@ object SessionController {
                                 val videoW: Int
                                 val videoH: Int
                                 var carLife: CarLifeSession? = null
+                                val micStartup =
+                                    prepareMicStandby(client.verifiedReceiverBinding, { carLife }) {
+                                        !startupCancelled() && sameTarget() && endpoint.observation == client.currentEndpoint.observation
+                                    }
                                 val sessionVideoSender: VideoSender
                                 if (host != null) {
                                     // 「显示」偏好：流画布/虚拟屏按车机分辨率百分比生成。
@@ -5050,7 +5136,10 @@ object SessionController {
                                                     if (videoSender !== sender || currentClient !== client || wasCancelled()) {
                                                         return@screenState
                                                     }
-                                                    if (!suspended) client.modes.onScreenIdrSent()
+                                                    if (!suspended) {
+                                                        client.modes.onScreenIdrSent()
+                                                        micStartup?.videoReady()
+                                                    }
                                                     ConnectionDiagnostics.timeline.screenOutput(diagnosticAttempt, suspended)
                                                     armScreenWithheldHint(client, suspended)
                                                     if (!suspended && ScreenDimmer.onFirstVideoFrame(diagnosticAttempt)) {
@@ -5336,6 +5425,7 @@ object SessionController {
                                         // 奥迪曾需流后补发；受影响车机由客户端策略跳过重复 RECORD。
                                         "AUDIO: 音频流已加入——检查会话激活",
                                     )
+                                if (carLifeStarted) micStartup?.audioSettled()
                                 // 主音频被车机约束占用时的“未启动”不是音频故障：不写结论码，
                                 // 否则它会长期盖住后续真正需要的诊断（如屏幕暂停）。
                                 if (audioEnabledForSession &&

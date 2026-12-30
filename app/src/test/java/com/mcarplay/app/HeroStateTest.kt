@@ -3,12 +3,25 @@ package com.mcarplay.app
 import com.mcarplay.app.diagnostics.ConnectionStage
 import com.mcarplay.app.diagnostics.ConnectionTimeline
 import com.mcarplay.app.diagnostics.DiagnosticCode
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HeroStateTest {
     private val selfTest = ConnectionTimeline(sink = {}, track = "self_test")
+
+    @Test
+    fun micStopRemainsTheSameActionAcrossCaptureStatesButNeverBecomesEnableOrDisconnect() {
+        assertEquals(MicHomeAction.DISABLE, MicHomeAction.forLabel(R.string.session_car_mic_stop_ready))
+        assertEquals(MicHomeAction.DISABLE, MicHomeAction.forLabel(R.string.session_car_mic_stop_active))
+        assertEquals(MicHomeAction.DISABLE, MicHomeAction.forLabel(R.string.session_car_mic_stop_pending))
+        assertEquals(MicHomeAction.ENABLE, MicHomeAction.forLabel(R.string.session_car_mic_start))
+        assertEquals(MicHomeAction.DISCONNECT, MicHomeAction.forLabel(R.string.session_car_mic_disconnect))
+        assertNull(MicHomeAction.forLabel(R.string.session_car_mic_releasing))
+        assertNull(MicHomeAction.forLabel(null))
+    }
 
     @Test
     fun selfTestRefusalDoesNotReplaceBluetoothWaitButIsShownWhenIdle() {

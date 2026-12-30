@@ -28,10 +28,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import com.mcarplay.app.bt.TargetDevicePrefs
 import com.mcarplay.app.carlife.CarLifeDiagnostics
 import com.mcarplay.app.carlife.CarLifeLauncher
 import com.mcarplay.app.carlife.ExternalHuController
+import com.mcarplay.app.carmic.MicFieldCheck
 import com.mcarplay.app.compat.ReceiverDetection
 import com.mcarplay.app.compat.ReceiverDetectionRuntime
 import com.mcarplay.app.compat.VehiclePreset
@@ -65,6 +68,7 @@ import com.mcarplay.app.ui.LogExportController
 import com.mcarplay.app.ui.PanelWindow
 import com.mcarplay.app.ui.ReceiverDetectionDialog
 import com.mcarplay.app.ui.ScreenDimmer
+import com.mcarplay.app.ui.SessionMicDialog
 import com.mcarplay.app.ui.TargetPickerController
 import com.mcarplay.app.ui.WhatsNewDialog
 import com.mcarplay.app.ui.kit.StepperView
@@ -73,6 +77,27 @@ import com.mcarplay.app.util.Bg
 import com.mcarplay.app.util.DeviceIdentity
 import com.mcarplay.app.util.LogExporter
 import com.mcarplay.app.util.copySensitiveText
+
+internal class MicCheckModel : ViewModel() {
+    val check = MicFieldCheck(SessionController::appendLog)
+}
+
+internal enum class MicHomeAction {
+    ENABLE,
+    DISABLE,
+    DISCONNECT,
+    ;
+
+    companion object {
+        fun forLabel(label: Int?): MicHomeAction? =
+            when (label) {
+                R.string.session_car_mic_start -> ENABLE
+                R.string.session_car_mic_disconnect -> DISCONNECT
+                R.string.session_car_mic_stop_ready, R.string.session_car_mic_stop_active, R.string.session_car_mic_stop_pending -> DISABLE
+                else -> null
+            }
+    }
+}
 
 internal enum class HeroState {
     IDLE,
@@ -106,6 +131,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var deviceSubtitle: TextView
     private lateinit var shizukuChip: TextView
     private lateinit var stopSessionCarMic: TextView
+    private val micCheck by lazy { ViewModelProvider(this)[MicCheckModel::class.java].check }
+    private var micDialog: androidx.appcompat.app.AlertDialog? = null
     private lateinit var shizukuDesc: TextView
     private lateinit var shizukuBadge: TextView
     private lateinit var btIdentityDesc: TextView
@@ -954,13 +981,34 @@ class MainActivity : AppCompatActivity() {
         stopSessionCarMic = findViewById(R.id.btnStopSessionCarMic)
         if (BuildConfig.FLAVOR == "standard" && BuildConfig.DEBUG) {
             stopSessionCarMic.setOnClickListener {
-                if (SessionController.carMicReleaseWarning()) {
-                    promptDisconnect()
-                } else if (SessionController.sessionCarMicEnabled()) {
-                    SessionController.stopCarMicExperiment()
-                    snack(getString(R.string.session_car_mic_revoked))
+                if (micDialog?.isShowing == true) return@setOnClickListener
+                // 顶栏每秒刷新。自动待命或异步撤销后，旧按钮不能执行相反操作。
+                val action = MicHomeAction.forLabel(micButtonLabel())
+                if (action != null && it.tag == action) {
+                    when (action) {
+                        MicHomeAction.DISCONNECT -> promptDisconnect()
+                        MicHomeAction.ENABLE -> micDialog = SessionMicDialog.show(this, { snack(it) }, ::updateSessionCarMic)
+                        MicHomeAction.DISABLE -> {
+                            SessionController.disableSessionCarMic()
+                            snack(getString(R.string.session_car_mic_revoked))
+                        }
+                    }
                 }
                 updateSessionCarMic()
+            }
+            findViewById<View>(R.id.btnForgetCarMic).setOnClickListener {
+                SessionController.forgetCarMic()
+                snack(getString(R.string.session_car_mic_forgotten))
+                updateSessionCarMic()
+            }
+            findViewById<View>(R.id.btnCheckCarMic).setOnClickListener {
+                if (micDialog?.isShowing == true) return@setOnClickListener
+                if (!micCheck.inProgress && !SessionController.sessionCarMicEnabled()) {
+                    snack(getString(R.string.session_car_mic_check_first))
+                    return@setOnClickListener
+                }
+                micDialog = micCheck.show(this) { logExporter.export(LogExporter.Scope.SUPPORT) }
+                micDialog?.setOnDismissListener { updateSessionCarMic() }
             }
         }
         shizukuDesc = findViewById(R.id.shizukuDesc)
@@ -2032,25 +2080,42 @@ class MainActivity : AppCompatActivity() {
             Build.MODEL
         }
 
+    private fun micButtonLabel(): Int? {
+        if (SessionController.carMicReleaseWarning()) return R.string.session_car_mic_disconnect
+        val enabled = SessionController.sessionCarMicEnabled()
+        return when {
+            SessionController.sessionCarMicStopping() ->
+                if (enabled) R.string.session_car_mic_stop_pending else R.string.session_car_mic_releasing
+            SessionController.sessionCarMicCapturing() -> R.string.session_car_mic_stop_active
+            enabled -> R.string.session_car_mic_stop_ready
+            SessionController.sessionCarMicTarget() != null -> R.string.session_car_mic_start
+            else -> null
+        }
+    }
+
     private fun updateSessionCarMic() {
         if (BuildConfig.FLAVOR != "standard" || !BuildConfig.DEBUG) return
-        val warning = SessionController.carMicReleaseWarning()
-        val show = warning || SessionController.sessionCarMicEnabled()
+        val label = micButtonLabel()
+        val warning = label == R.string.session_car_mic_disconnect
+        val show = label != null
+        val saved = SessionController.carMicRemembered()
+        val check = show || micCheck.inProgress
+        findViewById<View>(R.id.carMicTools).visibility = if (check || saved) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.btnForgetCarMic).visibility = if (saved) View.VISIBLE else View.GONE
+        findViewById<TextView>(R.id.btnCheckCarMic).apply {
+            visibility = if (check) View.VISIBLE else View.GONE
+            setText(if (micCheck.inProgress) R.string.session_car_mic_check_resume else R.string.session_car_mic_check)
+        }
         // 三个标签页共用顶栏，Shizuku 状态仍在设备副标题中显示。
         shizukuChip.visibility = if (show) View.GONE else View.VISIBLE
         stopSessionCarMic.visibility = if (show) View.VISIBLE else View.GONE
-        if (!show) return
+        if (label == null) return
         stopSessionCarMic.apply {
+            tag = MicHomeAction.forLabel(label)
+            isEnabled = tag != null
             setBackgroundResource(if (warning) R.drawable.ui_btn_danger else R.drawable.ui_btn_secondary)
             setTextColor(getColorStateList(if (warning) R.color.ui_btn_danger_text else R.color.ui_btn_secondary_text))
-            setText(
-                when {
-                    warning -> R.string.session_car_mic_disconnect
-                    SessionController.sessionCarMicStopping() -> R.string.session_car_mic_stop_pending
-                    SessionController.sessionCarMicCapturing() -> R.string.session_car_mic_stop_active
-                    else -> R.string.session_car_mic_stop_ready
-                },
-            )
+            setText(label)
         }
     }
 
@@ -2494,6 +2559,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        micDialog?.dismiss()
+        micDialog = null
         SessionController.onMainUiVisibilityChanged(false)
         mainHandler.removeCallbacks(heroTick)
     }

@@ -59,6 +59,17 @@ internal class ReceiverPairingStore(
     companion object {
         private const val PREFS = "airplay_receiver_pairings"
 
+        /** 仅在配对验证成功后调用。蓝牙来源相同而实际投屏接收端不同，也不能复用偏好。 */
+        fun verifiedBinding(
+            bluetoothBinding: String?,
+            verifiedPublicKey: ByteArray?,
+        ): String? {
+            if (bluetoothBinding.isNullOrBlank() || verifiedPublicKey == null || verifiedPublicKey.size != 32) return null
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(bluetoothBinding.toByteArray(Charsets.UTF_8))
+            return digest.digest(verifiedPublicKey).joinToString("") { "%02x".format(it) }
+        }
+
         fun key(
             endpoint: Iap2SenderSession.CarPlayEndpoint,
             controllerId: String,

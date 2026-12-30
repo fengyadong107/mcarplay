@@ -277,7 +277,18 @@ still-redacted recent runtime history.
   window from the press. A screen tap can also cause
   that request. `timeout` ends the wait without retries. A key alone never opens
   a microphone, and later requests still follow normal C100 admission.
-- The `standardDebug` panel has a manual, connection-scoped C100 switch.
+- The `standardDebug` home screen and car settings share one C100 permission.
+  `MIC_CONSENT action=manual remember=true` records an explicit choice to remember
+  one receiver. A future connection must match both the Bluetooth binding and
+  the verified AirPlay receiver. The app stores a local digest and omits it from
+  reports. `action=auto enabled=…` records the single standby attempt after the
+  first successful video output and initial audio negotiation. `action=forget`
+  clears future standby. Turning the mic off also forgets the current saved car.
+  `MIC_REQUEST entry=0x10024 accepted=false reason=no-permission` marks a request
+  without permission. Hints are limited to one per voice session and at least
+  five seconds apart. A hint never starts capture. Granting permission after a
+  request leaves duplicates blocked until voice exit or recognition end. Without
+  a voice module start signal, the duplicate window is two seconds.
   `MIC_SESSION` logs enablement and revocation. Each rejected enable attempt logs
   `action=enable-rejected` once with a fixed reason such as `feedback-pending`,
   `binding-invalid`, `network-mismatch` or `call-busy`. Check `enabled` for the
@@ -288,7 +299,12 @@ still-redacted recent runtime history.
   a failed round or a lost binding revokes authorization. A pending release warning
   survives manual deactivation and blocks input on the same connection. Check the
   receiver and disconnect if the warning appears. `MIC_RESULT session=true` describes
-  transport only. These rounds have no questionnaire or per-round automatic export.
+  transport only. Normal use has no questionnaire or per-round automatic export.
+- The optional parked check records each user selection immediately as `MIC_CHECK`
+  with `step`, `item` and `result`. Steps 1–3 cover screen taps, 4–6 cover
+  steering wheel presses and 7–8 cover manual deactivation and reactivation.
+  Early exit records `event=ended completed=N`. Completion and early exit export
+  a local support report. These answers do not prove audio origin or button source.
 - The separate single-use panel offers `C_100` (live uplink), `A1`
   (fixed weather phrase) and `B0_100` (capture only). Type 107 is disabled. Correlate
   `CAR-MIC:` lines by local `round` within the same process. On input lines,

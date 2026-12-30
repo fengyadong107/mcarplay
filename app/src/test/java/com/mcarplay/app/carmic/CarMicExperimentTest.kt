@@ -707,6 +707,250 @@ class CarMicExperimentTest {
     }
 
     @Test
+    fun unarmedRecognitionHintsOncePerRoundOutsideLocksAndCountsEveryIgnoredRequest() {
+        CarLifeChannelConnector(connect = { Socket() }).use { connector ->
+            val session = videoSession(connector)
+            var now = 0L
+            val hints = mutableListOf<CarLifeSession>()
+            val logs = mutableListOf<String>()
+            lateinit var controller: CarMicExperimentController
+            controller =
+                newController(
+                    carLife = { session },
+                    logs = logs,
+                    nowMs = { now },
+                    callBusy = { error("无授权不应预检") },
+                    onMicPermissionNeeded = {
+                        assertFalse(Thread.holdsLock(controller.replies))
+                        assertFalse(Thread.holdsLock(field(CarMicExperimentController::class.java, "lock").get(controller)))
+                        hints += it
+                    },
+                )
+
+            fun request() = controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = session)
+
+            controller.replies.begin(1, CarMicExperiment.C_100)
+            controller.replies.end(1)
+            request()
+            now = 4_999L
+            request()
+            now++
+            request()
+            assertEquals(listOf(session), hints)
+            controller.replies.feedbackComplete(1)
+            assertTrue(logs.single { "phase=after-stop" in it }.contains("ignoredRequests=2 firstIgnoredRequestMs=0"))
+            controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 1)), session)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 0)), session)
+            request()
+            assertEquals(2, hints.size)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END, source = session)
+            now += 4_999L
+            request()
+            now++
+            request()
+            assertEquals(2, hints.size)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END, source = session)
+            request()
+            assertEquals(3, hints.size)
+            assertEquals(3, logs.count { "entry=0x10024 accepted=false reason=no-permission" in it })
+            assertFalse(controller.inProgress())
+            assertNull(controller.observations.pending)
+        }
+    }
+
+    @Test
+    fun permissionHintRequiresTheCurrentLiveProjectionAndResetsWithIt() {
+        var supported = false
+        LiveMicRound(gate = CarMicExperimentGate(buildSupported = { supported }), clock = { 0L }).use { round ->
+            val controller = round.controller
+            val first = round.session
+
+            fun request() = controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+
+            request()
+            supported = true
+            round.connectionReady = false
+            request()
+            round.connectionReady = true
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_PREPARE, source = first)
+            val running = field(CarLifeSession::class.java, "running").get(first) as AtomicBoolean
+            running.set(false)
+            request()
+            running.set(true)
+            val machine = field(CarLifeSession::class.java, "stateMachine").get(first)
+            val state = field(CarLifeStateMachine::class.java, "state")
+            state.set(machine, CarLifeStateMachine.State.VIDEO_REQUESTED)
+            request()
+            state.set(machine, CarLifeStateMachine.State.VIDEO_RUNNING)
+            assertTrue(round.permissionHints.isEmpty())
+            request()
+            assertEquals(listOf(first), round.permissionHints)
+            CarLifeChannelConnector(connect = { Socket() }).use { connector ->
+                controller.resetForNewSession()
+                round.session = videoSession(connector)
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = first)
+                request()
+                assertEquals(listOf(first, round.session), round.permissionHints)
+            }
+            assertNull(round.loop.peer.next(100))
+            assertFalse(round.mutex.isInputBusy())
+        }
+    }
+
+    @Test
+    fun permissionHintRequiresBothCommandAndVoiceChannels() {
+        for (channel in listOf(CarLifeChannel.COMMAND, CarLifeChannel.VOICE)) {
+            CarLifeChannelConnector(connect = { Socket() }).use { connector ->
+                val session = videoSession(connector)
+                val logs = mutableListOf<String>()
+                val controller =
+                    newController(
+                        logs = logs,
+                        carLife = { session },
+                        onMicPermissionNeeded = { error("通道已关闭：$channel") },
+                    )
+                assertTrue(connector.closeChannel(channel, checkNotNull(connector.socket(channel))))
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = session)
+                assertFalse(logs.any { "reason=no-permission" in it })
+            }
+        }
+    }
+
+    @Test
+    fun unarmedRetryPreservesNewSingleUseTicketAndDoesNotExtendTheWait() {
+        var now = 0L
+        val gate = CarMicExperimentGate(buildSupported = { true }, clock = { now })
+        LiveMicRound(gate = gate, clock = { now }).use { round ->
+            val controller = round.controller
+
+            fun request() = controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+
+            request()
+            assertTrue(controller.arm(CarMicExperiment.C_100))
+            val ticket = checkNotNull(gate.ticket())
+            round.callBusy.set(true)
+            now = 1_999L
+            request()
+            assertEquals(ticket, gate.ticket())
+            assertNull(controller.observations.pending)
+            now++
+            request()
+            assertNull(gate.ticket())
+            assertTrue(round.logs.single { "MIC_RESULT" in it }.contains("reason=call-busy"))
+            assertEquals(listOf(round.session), round.permissionHints)
+            assertNull(round.loop.peer.next(100))
+        }
+    }
+
+    @Test
+    fun firstVoiceModuleStartAfterRetryWindowDoesNotReviveAnUnarmedRequest() {
+        var now = 0L
+        LiveMicRound(clock = { now }).use { round ->
+            val controller = round.controller
+            val session = round.session
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = session)
+            assertTrue(controller.enableSessionMic())
+            now = 2_000L
+            controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 1)), session)
+            round.callBusy.set(true)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = session)
+            assertFalse(controller.sessionMicEnabled())
+            assertTrue(round.logs.any { "MIC_SESSION enabled=false reason=call-busy" in it })
+            assertNull(round.loop.peer.next(100))
+        }
+    }
+
+    @Test
+    fun unarmedRetryCannotUseNewSessionPermissionUntilMicEndOrVoiceExit() {
+        for (moduleExit in listOf(false, true)) {
+            var now = 0L
+            LiveMicRound(clock = { now }).use { round ->
+                val controller = round.controller
+                val session = round.session
+                controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 1)), session)
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = session)
+                assertTrue(controller.enableSessionMic())
+                round.callBusy.set(true)
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = session)
+                assertTrue(controller.sessionMicEnabled())
+                now = 5_001L
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = session)
+                assertTrue(controller.sessionMicEnabled())
+                assertFalse(controller.sessionMicCapturing())
+                assertFalse(controller.sessionMicStopping())
+                if (moduleExit) {
+                    controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 0)), session)
+                } else {
+                    controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END, source = session)
+                }
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = session)
+                assertFalse(controller.sessionMicEnabled())
+                assertTrue(round.logs.any { "MIC_SESSION enabled=false reason=call-busy" in it })
+                assertEquals(listOf(session), round.permissionHints)
+                assertNull(round.loop.peer.next(100))
+            }
+        }
+    }
+
+    @Test
+    fun permissionHintSkipsAnImmediateExperimentDuringPreflight() {
+        LiveMicRound().use { round ->
+            val controller = round.controller
+            round.duringPreflight = {
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+                controller.stopAll("user-stop")
+            }
+            assertFalse(controller.startImmediate(MicInputRoute.SHARED_100))
+            assertTrue(round.permissionHints.isEmpty())
+            assertNull(round.loop.peer.next(100))
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END, source = round.session)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+            assertEquals(listOf(round.session), round.permissionHints)
+        }
+    }
+
+    @Test
+    fun permissionHintIgnoresReplacedRevokedAndAlreadyConsumedTickets() {
+        val gate = CarMicExperimentGate(buildSupported = { true })
+        LiveMicRound(gate = gate, clock = { 0L }).use { round ->
+            val controller = round.controller
+
+            fun request() = controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+
+            round.onClockRead = {
+                round.onClockRead = {}
+                assertTrue(controller.arm(CarMicExperiment.C_100))
+            }
+            request()
+            assertEquals(CarMicExperiment.C_100, gate.armedMode())
+            val granted = checkNotNull(gate.ticket())
+            round.callBusy.set(true)
+            request()
+            assertEquals(granted, gate.ticket())
+            assertNull(controller.observations.pending)
+            round.callBusy.set(false)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END, source = round.session)
+            round.onClockRead = {
+                round.onClockRead = {}
+                controller.stopAll("user-stop")
+            }
+            request()
+            assertFalse(controller.inProgress())
+            assertTrue(controller.arm(CarMicExperiment.C_100))
+            round.onCallCheck = {
+                round.onCallCheck = {}
+                request()
+                round.callBusy.set(true)
+            }
+            request()
+            assertTrue(round.logs.single { "MIC_RESULT" in it }.contains("reason=call-busy"))
+            assertTrue(round.permissionHints.isEmpty())
+            assertNull(round.loop.peer.next(100))
+        }
+    }
+
+    @Test
     fun unarmedRecognitionCannotConsumeASingleUseTicketGrantedAfterArrival() {
         val gate = CarMicExperimentGate(buildSupported = { true }, clock = { 0L })
         val logs = mutableListOf<String>()
@@ -896,6 +1140,7 @@ class CarMicExperimentTest {
             controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
             controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 0)))
             assertEquals("记录语音退出时应已停写", false, acceptedAtExit)
+            assertFalse(controller.sessionMicStopping())
             val pending = round.checkStopped(writer, "voice-exit", valid = true)
 
             val wire = round.voice.toByteArray()
@@ -1079,8 +1324,12 @@ class CarMicExperimentTest {
             assertFalse(controller.inProgress())
             assertTrue(controller.arm(CarMicExperiment.A1))
             now += CarMicExperimentGate.TTL_MS
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+            assertTrue(round.permissionHints.isEmpty())
             controller.expireAuthorization()
             val pending = checkNotNull(controller.observations.pending)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+            assertTrue(round.permissionHints.isEmpty())
             round.assertEnableRejected("feedback-pending")
             assertTrue(controller.observations.answer(pending.round, 0, "skipped"))
             assertTrue(controller.enableSessionMic())
@@ -1175,7 +1424,7 @@ class CarMicExperimentTest {
                 controller.leaveExperimentPage()
                 assertTrue(controller.sessionMicCapturing())
                 controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 1)))
-                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
                 if (reason == "voice-exit") {
                     controller.onVoiceCommand(CarLifeProtocol.MD_MODULE_STATUS, listOf(CarLifeProtocol.ModuleStatus(4, 0)))
                 } else {
@@ -1186,7 +1435,8 @@ class CarMicExperimentTest {
                 assertTrue(controller.sessionMicStopping())
                 assertTrue(controller.inProgress())
                 controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = stale)
-                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION)
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+                assertTrue(round.permissionHints.isEmpty())
                 assertEquals(index, round.logs.count { "phase=after-stop" in it })
                 teardown.respond(200)
                 assertTrue(round.logs.toString(), round.finished.await(6, TimeUnit.SECONDS))
@@ -1220,7 +1470,7 @@ class CarMicExperimentTest {
 
     @Test
     fun sessionMicDoesNotAcceptARequestAlreadyWaitingWhenPermissionIsPublished() {
-        LiveMicRound().use { round ->
+        LiveMicRound(clock = { 0L }).use { round ->
             val controller = round.controller
             val checking = CountDownLatch(1)
             val arrived = CountDownLatch(1)
@@ -1244,11 +1494,38 @@ class CarMicExperimentTest {
             }
             assertTrue(controller.enableSessionMic())
             assertTrue(handled.await(2, TimeUnit.SECONDS))
+            round.callBusy.set(true)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+            assertTrue(round.permissionHints.isEmpty())
             assertTrue(controller.sessionMicEnabled())
             assertFalse(controller.sessionMicCapturing())
             assertFalse(round.mutex.isInputBusy())
             assertNull(round.loop.peer.next(100))
             assertNull(controller.observations.pending)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END, source = round.session)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+            assertFalse(controller.sessionMicEnabled())
+            assertTrue(round.logs.any { "MIC_SESSION enabled=false reason=call-busy" in it })
+        }
+    }
+
+    @Test
+    fun recognitionEndedWhileWaitingForPermissionCannotSuppressTheNextRound() {
+        LiveMicRound(clock = { 0L }).use { round ->
+            val controller = round.controller
+            round.onClockRead = {
+                round.onClockRead = {}
+                assertTrue(controller.enableSessionMic())
+                controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END, source = round.session)
+            }
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+            assertTrue(controller.sessionMicEnabled())
+            round.callBusy.set(true)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+            assertFalse(controller.sessionMicEnabled())
+            assertTrue(round.logs.any { "MIC_SESSION enabled=false reason=call-busy" in it })
+            assertTrue(round.permissionHints.isEmpty())
+            assertNull(round.loop.peer.next(100))
         }
     }
 
@@ -1347,11 +1624,16 @@ class CarMicExperimentTest {
             val writer = round.triggerWithPcm(packets = 2)
             controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END)
             val teardown = round.nextTeardown(writer)
+            val stopping = CopyOnWriteArrayList<Boolean>()
+            round.onMicChanged = { stopping += controller.sessionMicStopping() }
             controller.stopAll("user-stop")
             assertFalse(controller.sessionMicEnabled())
+            assertTrue(controller.sessionMicStopping())
+            assertFalse(controller.sessionMicCapturing())
             round.assertEnableRejected("in-progress")
             teardown.respond(200)
             assertTrue(round.finished.await(6, TimeUnit.SECONDS))
+            assertEquals(listOf(true, false), stopping)
             assertFalse(controller.releaseWarning())
             assertFalse(round.mutex.isInputBusy())
             round.assertSessionOff()
@@ -1365,9 +1647,14 @@ class CarMicExperimentTest {
             assertTrue(controller.enableSessionMic())
             val writer = round.triggerWithPcm(packets = 2)
             controller.stopAll("user-stop")
+            assertTrue(controller.sessionMicStopping())
+            assertFalse(controller.sessionMicCapturing())
             val teardown = round.nextTeardown(writer)
             assertFalse(controller.sessionMicEnabled())
             assertFalse(controller.releaseWarning())
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_END, source = round.session)
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+            assertTrue(round.permissionHints.isEmpty())
             teardown.respond(500)
             assertTrue(round.finished.await(6, TimeUnit.SECONDS))
             assertTrue(controller.releaseWarning())
@@ -1377,6 +1664,8 @@ class CarMicExperimentTest {
             controller.resetForNewSession()
             assertTrue(controller.releaseWarning())
             round.assertEnableRejected("blocked")
+            controller.onVoiceCommand(CarLifeProtocol.MD_MIC_RECOGNITION, source = round.session)
+            assertTrue(round.permissionHints.isEmpty())
 
             LoopbackClient(recordAccepted = true).use { next ->
                 round.client = next.client
@@ -1728,7 +2017,9 @@ class CarMicExperimentTest {
         var busyOnWatch = false
         var onCallCheck: () -> Unit = {}
         var onClockRead: () -> Unit = {}
+        var onMicChanged: () -> Unit = {}
         val logs = CopyOnWriteArrayList<String>()
+        val permissionHints = CopyOnWriteArrayList<CarLifeSession>()
         val voice = ByteArrayOutputStream()
         val touch = ByteArrayOutputStream()
         val voiceKeys = ArrayDeque<() -> Unit>()
@@ -1789,6 +2080,8 @@ class CarMicExperimentTest {
                 connectionReady = { connectionReady },
                 gate = gate,
                 opusSupported = { true },
+                onSessionMicChanged = { onMicChanged() },
+                onMicPermissionNeeded = { permissionHints += it },
                 dispatchVoiceKey = { voiceKeys.addLast(it) },
                 scheduleVoiceKeyTimeout = { delay, timeout ->
                     assertEquals(2_000L, delay)
@@ -1994,6 +2287,8 @@ class CarMicExperimentTest {
         dispatchVoiceKey: (() -> Unit) -> Unit = { it() },
         scheduleVoiceKeyTimeout: (Long, () -> Unit) -> Unit = { _, _ -> },
         onRunFinished: (CarMicExperiment, String) -> Unit = { _, _ -> },
+        onSessionMicChanged: () -> Unit = {},
+        onMicPermissionNeeded: (CarLifeSession) -> Unit = {},
     ) = CarMicExperimentController(
         log = log,
         client = client,
@@ -2015,6 +2310,8 @@ class CarMicExperimentTest {
         dispatchVoiceKey = dispatchVoiceKey,
         scheduleVoiceKeyTimeout = scheduleVoiceKeyTimeout,
         onRunFinished = onRunFinished,
+        onSessionMicChanged = onSessionMicChanged,
+        onMicPermissionNeeded = onMicPermissionNeeded,
     )
 
     private fun field(

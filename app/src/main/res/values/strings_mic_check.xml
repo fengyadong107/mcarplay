@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mic_check_progress">驻车验证 · %1$d/%2$d　点选本轮结果，立即记入本机日志</string>
+    <string name="mic_check_state_disconnected">投屏连接未就绪</string>
+    <string name="mic_check_state_off">车机麦未开启</string>
+    <string name="mic_check_state_ready">车机麦待命</string>
+    <string name="mic_check_state_active">车机麦收音中</string>
+    <string name="mic_check_state_stopping">正在停麦，请稍候</string>
+    <string name="mic_check_state_warning">停麦未确认，请暂停验证并断开投屏</string>
+    <string name="mic_check_weather">点车机语音入口，问「今天天气怎么样？」</string>
+    <string name="mic_check_time">点车机语音入口，问「现在几点？」</string>
+    <string name="mic_check_math">点车机语音入口，问「三加五等于几？」</string>
+    <string name="mic_check_screen_hint">请先驻车。投屏后确认车机麦已开启，每轮等到「车机麦待命」再点。看到语音界面后再说话。</string>
+    <string name="mic_check_short">短按方向盘语音键</string>
+    <string name="mic_check_2s">长按方向盘语音键 2 秒</string>
+    <string name="mic_check_4s">长按方向盘语音键 4 秒</string>
+    <string name="mic_check_wheel_hint">每次间隔至少 10 秒，等到「车机麦待命」再按。出现语音界面后问「现在几点？」</string>
+    <string name="mic_check_off">手动关闭车机麦，再点车机语音入口</string>
+    <string name="mic_check_off_hint">暂停回主页关闭车机麦。关闭会清除「记住此车」，下一步开启时可重新选择。出现语音界面后问「现在几点？」</string>
+    <string name="mic_check_on">手动开启车机麦，等到「车机麦待命」再点车机语音入口</string>
+    <string name="mic_check_switch_hint">暂停回主页开启车机麦，再点「继续驻车验证」。出现语音界面后问「现在几点？」</string>
+    <string name="mic_check_ok">识别和语音回复都正常</string>
+    <string name="mic_check_no_reply">已识别，没听到回复</string>
+    <string name="mic_check_not_recognized">有语音界面，没识别出来</string>
+    <string name="mic_check_off_expected">有语音界面，未识别（符合预期）</string>
+    <string name="mic_check_still_capturing">关闭后仍显示收音中</string>
+    <string name="mic_check_still_recognized">关闭后仍能识别</string>
+    <string name="mic_check_no_ui">没出现语音界面</string>
+    <string name="mic_check_skip">跳过本轮</string>
+    <string name="mic_check_pause">暂停回主页，稍后点「继续驻车验证」</string>
+    <string name="mic_check_end">提前结束并导出报告</string>
+</resources>

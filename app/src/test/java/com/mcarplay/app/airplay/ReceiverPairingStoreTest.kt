@@ -22,6 +22,21 @@ class ReceiverPairingStoreTest {
         )
 
     @Test
+    fun rememberedPreferencesRequireBothTheSameBluetoothPeerAndVerifiedReceiver() {
+        val first = ByteArray(32) { 1 }
+        val second = ByteArray(32) { 2 }
+        val binding = ReceiverPairingStore.verifiedBinding("car-a", first)
+        assertNotNull(binding)
+        assertEquals(binding, ReceiverPairingStore.verifiedBinding("car-a", first.copyOf()))
+        assertNotEquals(binding, ReceiverPairingStore.verifiedBinding("car-a", second))
+        assertNotEquals(binding, ReceiverPairingStore.verifiedBinding("car-b", first))
+        assertNull(ReceiverPairingStore.verifiedBinding(null, first))
+        assertNull(ReceiverPairingStore.verifiedBinding("", first))
+        assertNull(ReceiverPairingStore.verifiedBinding("car-a", null))
+        assertNull(ReceiverPairingStore.verifiedBinding("car-a", ByteArray(31)))
+    }
+
+    @Test
     fun pairingKeySurvivesAddressPortAndNetworkChanges() {
         val changed =
             endpoint.copy(

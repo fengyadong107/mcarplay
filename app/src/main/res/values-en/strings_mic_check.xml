@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mic_check_progress">Parked check · %1$d/%2$d · Tap a result to log it on this phone</string>
+    <string name="mic_check_state_disconnected">Projection not ready</string>
+    <string name="mic_check_state_off">Car mic off</string>
+    <string name="mic_check_state_ready">Car mic ready</string>
+    <string name="mic_check_state_active">Car mic in use</string>
+    <string name="mic_check_state_stopping">Car mic stopping. Please wait</string>
+    <string name="mic_check_state_warning">Mic may still be active. Pause the check and disconnect projection</string>
+    <string name="mic_check_weather">Tap the voice button on the car screen and ask “How is the weather today?”</string>
+    <string name="mic_check_time">Tap the voice button on the car screen and ask “What time is it?”</string>
+    <string name="mic_check_math">Tap the voice button on the car screen and ask “What is three plus five?”</string>
+    <string name="mic_check_screen_hint">Park first. Once projection starts, check that the car mic is on. Wait for “Car mic ready” before each tap. Speak when the assistant appears.</string>
+    <string name="mic_check_short">Briefly press the steering wheel voice button</string>
+    <string name="mic_check_2s">Hold the steering wheel voice button for 2 seconds</string>
+    <string name="mic_check_4s">Hold the steering wheel voice button for 4 seconds</string>
+    <string name="mic_check_wheel_hint">Allow at least 10 seconds between presses. Wait for “Car mic ready” before pressing. When the assistant appears, ask “What time is it?”</string>
+    <string name="mic_check_off">Turn off the car mic, then tap the voice button on the car screen</string>
+    <string name="mic_check_off_hint">Pause and turn off the car mic on the home screen. This clears “Remember this car”. You can select it again in the next step. When the assistant appears, ask “What time is it?”</string>
+    <string name="mic_check_on">Turn on the car mic, wait for “Car mic ready” and tap the voice button on the car screen</string>
+    <string name="mic_check_switch_hint">Pause to turn on the car mic on the home screen. Tap “Resume parked check”. When the assistant appears, ask “What time is it?”</string>
+    <string name="mic_check_ok">Recognized and replied correctly</string>
+    <string name="mic_check_no_reply">Recognized, no audible reply</string>
+    <string name="mic_check_not_recognized">Assistant appeared, no recognition</string>
+    <string name="mic_check_off_expected">Assistant appeared, no recognition as expected</string>
+    <string name="mic_check_still_capturing">Mic still shown as active while off</string>
+    <string name="mic_check_still_recognized">Still recognized speech while off</string>
+    <string name="mic_check_no_ui">Assistant did not appear</string>
+    <string name="mic_check_skip">Skip this step</string>
+    <string name="mic_check_pause">Pause and return home. Tap “Resume parked check” later</string>
+    <string name="mic_check_end">Finish early and export report</string>
+</resources>

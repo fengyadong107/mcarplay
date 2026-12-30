@@ -151,6 +151,10 @@ internal class CarMicExperimentGate(
     @Synchronized
     fun armedMode(): CarMicExperiment? = currentTicketLocked()?.mode
 
+    /** 待登记的过期票和请求到达后才颁发的票都不能视为缺少授权。 */
+    @Synchronized
+    fun isUnarmedForRecognition(expectedTicketId: Long): Boolean = buildSupported() && ticketId == expectedTicketId && armed == null
+
     /** 以请求到达时刻判定授权，通话状态查询等后续预检不能再消费或清除新票。 */
     @Synchronized
     fun takeForRecognition(expectedTicketId: Long): CarMicExperiment? {

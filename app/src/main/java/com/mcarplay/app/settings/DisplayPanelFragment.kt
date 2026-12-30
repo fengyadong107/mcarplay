@@ -24,6 +24,7 @@ import com.mcarplay.app.compat.PassatReturnStrategy
 import com.mcarplay.app.ui.DarkMessageDialog
 import com.mcarplay.app.ui.LogExportController
 import com.mcarplay.app.ui.PanelWindow
+import com.mcarplay.app.ui.SessionMicDialog
 import com.mcarplay.app.ui.kit.SettingGroup
 import com.mcarplay.app.ui.kit.SettingRow
 import com.mcarplay.app.ui.kit.UiButtonKind
@@ -379,7 +380,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
                 if (requested) {
                     showSessionCarMicConfirmation()
                 } else {
-                    SessionController.stopCarMicExperiment()
+                    SessionController.disableSessionCarMic()
                     refreshCarMicStatus()
                     hostToast(getString(R.string.session_car_mic_revoked))
                 }
@@ -454,6 +455,7 @@ class DisplayPanelFragment : SettingsPanelFragment() {
             setSummary(
                 when {
                     warning -> getString(R.string.session_car_mic_release_action)
+                    SessionController.sessionCarMicStopping() -> getString(R.string.session_car_mic_notif_stopping)
                     enabled -> SessionController.carMicExperimentStatus()
                     canStart -> getString(R.string.session_car_mic_hint)
                     else -> getString(R.string.session_car_mic_busy)
@@ -488,81 +490,37 @@ class DisplayPanelFragment : SettingsPanelFragment() {
     }
 
     private fun showSessionCarMicConfirmation() {
-        val target = SessionController.sessionCarMicTarget()
-        val client = SessionController.currentClient
-        val sender = SessionController.videoSender
-        if (target == null || client == null || sender?.isRunning != true || SessionController.isDisconnecting()) {
-            SessionController.reportSessionCarMicRejection("connection-not-ready")
-            return hostToast(getString(R.string.session_car_mic_connect_first))
-        }
-        val generation = client.connectionGeneration
-        showCarMicConfirmation(
-            getString(R.string.session_car_mic_confirm_title),
-            getString(R.string.session_car_mic_confirm_body),
-            getString(R.string.session_car_mic_confirm_action),
-            onBlocked = SessionController::reportSessionCarMicRejection,
-        ) {
-            // 弹窗期间可能已重连，旧确认不能授权给新的投屏连接。
-            if (SessionController.isDisconnecting() ||
-                SessionController.sessionCarMicTarget() !== target ||
-                SessionController.videoSender !== sender ||
-                !sender.isRunning ||
-                SessionController.currentClient !== client ||
-                !client.isConnectionCurrent(generation)
-            ) {
-                SessionController.reportSessionCarMicRejection("session-changed")
-                hostToast(getString(R.string.session_car_mic_changed))
-            } else if (SessionController.enableSessionCarMic(target)) {
-                hostToast(getString(R.string.session_car_mic_enabled))
-            } else {
-                hostToast(getString(R.string.session_car_mic_enable_failed))
-            }
-            refreshCarMicStatus()
-        }
+        val act = activity as? AppCompatActivity ?: return
+        if (!carMicResumed || carMicStepsDialog?.isShowing == true) return
+        val dialog = SessionMicDialog.show(act, { hostToast(it) }, ::refreshCarMicStatus) ?: return
+        carMicStepsDialog = dialog
+        dialog.setOnDismissListener { if (carMicStepsDialog === dialog) carMicStepsDialog = null }
     }
 
     private fun showCarMicSteps(mode: CarMicExperiment) {
-        showCarMicConfirmation("${mode.label} 操作步骤", carMicSteps(mode), "已驻车，开始") {
-            startCarMicExperiment(mode)
-        }
-    }
-
-    private fun showCarMicConfirmation(
-        title: String,
-        message: String,
-        confirm: String,
-        onBlocked: ((String) -> Unit)? = null,
-        onConfirm: () -> Unit,
-    ) {
         val act = activity ?: return
 
-        fun pageReady() = carMicResumed && activity === act && !act.isFinishing && !act.isDestroyed
+        fun canStart() =
+            carMicResumed &&
+                activity === act &&
+                !act.isFinishing &&
+                !act.isDestroyed &&
+                !SessionController.carMicReleaseWarning() &&
+                SessionController.pendingCarMicObservation() == null &&
+                !SessionController.carMicExperimentInProgress()
 
-        fun canStart(): Boolean {
-            val reason =
-                when {
-                    SessionController.carMicReleaseWarning() -> "blocked"
-                    SessionController.pendingCarMicObservation() != null -> "feedback-pending"
-                    SessionController.carMicExperimentInProgress() -> "in-progress"
-                    else -> return true
-                }
-            onBlocked?.invoke(reason)
-            return false
-        }
-
-        if (!pageReady() || carMicStepsDialog?.isShowing == true) return
-        if (!canStart()) return refreshCarMicStatus()
+        if (carMicStepsDialog?.isShowing == true || !canStart()) return
         lateinit var dialog: AlertDialog
         dialog =
             DarkMessageDialog.show(
                 act,
-                title = title,
-                message = message,
+                title = "${mode.label} 操作步骤",
+                message = carMicSteps(mode),
                 actions =
                     listOf(
                         DarkMessageDialog.Action(getString(R.string.action_cancel)) {},
-                        DarkMessageDialog.Action(confirm, DarkMessageDialog.Emphasis.PRIMARY) {
-                            if (carMicStepsDialog === dialog && dialog.isShowing && pageReady() && canStart()) onConfirm()
+                        DarkMessageDialog.Action("已驻车，开始", DarkMessageDialog.Emphasis.PRIMARY) {
+                            if (carMicStepsDialog === dialog && dialog.isShowing && canStart()) startCarMicExperiment(mode)
                         },
                     ),
             )

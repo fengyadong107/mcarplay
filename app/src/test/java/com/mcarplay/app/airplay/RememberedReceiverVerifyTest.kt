@@ -6,6 +6,7 @@ import com.mcarplay.app.airplay.AirPlayPairingTest.MockReceiver
 import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest.Connection
 import com.mcarplay.app.airplay.AirPlayRecordLifecycleTest.Peer
 import com.mcarplay.app.compat.InfoRequest
+import com.mcarplay.app.compat.ReceiverObservation
 import com.mcarplay.app.iap2.Iap2SenderSession.CarPlayEndpoint
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -206,6 +207,25 @@ class RememberedReceiverVerifyTest {
             } else {
                 it.respond(200)
             }
+        }
+    }
+
+    @Test
+    fun verifiedBindingBelongsToTheLiveReceiverAndIsRemovedOnClose() {
+        Peer().use { peer ->
+            val observation = ReceiverObservation("local-car", 1L, 1L)
+            val client = client(endpoint.copy(airPlayPort = peer.port, observation = observation))
+            val expected = ReceiverPairingStore.verifiedBinding(observation.binding, receiver.staticKey.publicKey)
+            assertNotNull(expected)
+            serveVerification(peer)
+            try {
+                assertNull(client.verifiedReceiverBinding)
+                assertNotNull(client.verifyRememberedReceiver({}, { true }, { true }))
+                assertEquals(expected, client.verifiedReceiverBinding)
+            } finally {
+                client.close()
+            }
+            assertNull(client.verifiedReceiverBinding)
         }
     }
 

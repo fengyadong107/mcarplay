@@ -38,6 +38,7 @@ internal class CarMicExperimentController(
     private val scheduleReplySummary: () -> Unit = {},
     private val dispatchVoiceKey: (() -> Unit) -> Unit = {},
     private val scheduleVoiceKeyTimeout: (Long, () -> Unit) -> Unit = { _, _ -> },
+    private val onMicPermissionNeeded: (CarLifeSession) -> Unit = {},
 ) {
     private class InputContext(
         val client: AirPlayClient,
@@ -117,14 +118,24 @@ internal class CarMicExperimentController(
 
     // B0 预检时尚无 activeMode，只跟踪能撤销独立输入的停止事件。
     private var b0StartVersion = 0L
+
+    @Volatile
+    private var b0Preflights = 0
+
     private val random = SecureRandom()
     private val voiceModuleTracker = MicVoiceModuleTracker()
 
     // 轮内退出判定会在授权和开麦时复位。方向盘必须记住授权前已经活跃的助手。
     private val sessionVoiceModule = MicVoiceModuleTracker()
+    private var recognitionSeen = false
+    private var unarmedRequestMs: Long? = null
+    private var lastPermissionHintMs: Long? = null
     private val input100Leases = HashMap<Long, InputLease>()
     val observations = CarMicObservations(log)
     val replies = MicReplyObserver(log, nowMs)
+
+    @Volatile
+    private var recognitionRound = 0L
 
     @Volatile
     private var sessionMic: SessionPermission? = null
@@ -134,6 +145,10 @@ internal class CarMicExperimentController(
 
     @Volatile
     private var inputSession: CarMicInputSession? = null
+
+    // 连续授权撤销后，仍需等这轮输入完成释放。普通单轮 C100 不计入。
+    @Volatile
+    private var sessionMicInput: CarMicInputSession? = null
 
     @Volatile
     private var injectionRun: InjectionRun? = null
@@ -219,9 +234,9 @@ internal class CarMicExperimentController(
         return blockedReason != null && keyCurrent(key)
     }
 
-    fun sessionMicCapturing(): Boolean = sessionMic != null && inputSession?.isStopping() == false
+    fun sessionMicCapturing(): Boolean = sessionMic != null && sessionMicInput?.isStopping() == false
 
-    fun sessionMicStopping(): Boolean = sessionMic != null && inputSession?.isStopping() == true
+    fun sessionMicStopping(): Boolean = sessionMicInput?.let { sessionMic == null || it.isStopping() } == true
 
     fun onNetworkLost(lost: NetworkBinding.Bound<Network>) {
         synchronized(lock) {
@@ -393,15 +408,20 @@ internal class CarMicExperimentController(
         synchronized(lock) {
             if (sessionMic != null || activeMode != null || b0StartVersion != expectedRevoke || !gate.armAndConsume(mode)) return false
             voiceModuleTracker.reset()
+            b0Preflights++
         }
-        val prep = prepareInput(route, formalCarLife = false)
-        val context = prep.context
-        if (context == null) {
-            log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=user accepted=false reason=${prep.reason}")
-            lastResult = "拒绝：${prep.reason}"
-            return false
+        try {
+            val prep = prepareInput(route, formalCarLife = false)
+            val context = prep.context
+            if (context == null) {
+                log("CAR-MIC: MIC_REQUEST mode=${mode.name} entry=user accepted=false reason=${prep.reason}")
+                lastResult = "拒绝：${prep.reason}"
+                return false
+            }
+            return launchInput(mode, context, entry = "user", expectedRevoke = expectedRevoke, requestedAtMs = nowMs())
+        } finally {
+            synchronized(lock) { b0Preflights-- }
         }
-        return launchInput(mode, context, entry = "user", expectedRevoke = expectedRevoke, requestedAtMs = nowMs())
     }
 
     /** 只转发语音启动键。开流仍由收到的 0x10024 触发，按键等待不占用输入租约。 */
@@ -539,6 +559,8 @@ internal class CarMicExperimentController(
             invalidateStartsLocked()
             voiceModuleTracker.reset()
             sessionVoiceModule.reset()
+            resetRecognitionLocked()
+            lastPermissionHintMs = null
             if (blockedConnection == null) blockedReason = null
             lastResult = if (currentRun != null || currentInput != null) "停止中：session-reset" else "新会话已复位"
         }
@@ -587,11 +609,35 @@ internal class CarMicExperimentController(
         }
     }
 
+    private fun idleForPermissionHint(): Boolean =
+        activeMode == null && b0Preflights == 0 && observations.pending == null && blockedReason == null
+
+    private fun canHintForProjection(source: CarLifeSession): Boolean =
+        source === carLife() &&
+            source.isRunning &&
+            source.isVideoRunning() &&
+            connectionReady() &&
+            source.isChannelOpen(CarLifeChannel.COMMAND) &&
+            source.isChannelOpen(CarLifeChannel.VOICE)
+
+    private fun resetRecognitionLocked() {
+        recognitionRound++
+        recognitionSeen = false
+        unarmedRequestMs = null
+    }
+
     private fun onRecognition(source: CarLifeSession?) {
         // 等锁前快照授权。确认弹窗或上一轮收尾过程中到达的旧请求不能借用新授权。
+        val versionAtArrival = revokeVersion.get()
+        val roundAtArrival = recognitionRound
         val permission = sessionMic
         val ticketId = gate.ticketId
+        val unarmedAtArrival =
+            source != null &&
+                permission == null &&
+                (gate.isUnarmedForRecognition(ticketId) || ticketId != gate.ticketId)
         val busy = permission != null && activeMode != null
+        val idleAtArrival = permission == null && idleForPermissionHint()
         val previous = replies.afterStopRound
         val requestedAtMs = nowMs()
         if (source != null && source !== carLife()) return
@@ -607,11 +653,15 @@ internal class CarMicExperimentController(
             if (sessionMicStopping()) log("CAR-MIC: MIC_REQUEST mode=C_100 entry=0x10024 accepted=false reason=release-pending")
             return
         }
-        val armed: CarMicExperiment
+        val armed: CarMicExperiment?
         val expectedRevoke =
             synchronized(lock) {
                 if (source != null && source !== carLife()) return
+                // 等锁期间即使已发布许可、无需提示，也要记住无权首包。已结束的轮次不能影响下一轮。
+                val retry = unarmedRequestMs?.let { sessionVoiceModule.isActive() || requestedAtMs - it < UNARMED_RETRY_MS } == true
+                if (unarmedAtArrival && !retry && roundAtArrival == recognitionRound) unarmedRequestMs = requestedAtMs
                 if (permission !== sessionMic) return markIgnored()
+                if (retry && !unarmedAtArrival) return markIgnored()
                 if (permission != null) {
                     if (permission.starting || activeMode != null) return markIgnored()
                     permission.pendingKey?.let { key ->
@@ -626,21 +676,45 @@ internal class CarMicExperimentController(
                     armed = CarMicExperiment.C_100
                 } else {
                     // 无票判定和计数一起完成，避免最后一项反馈或定时器在两步之间结算。
-                    armed = synchronized(replies) { gate.takeForRecognition(ticketId) ?: return markIgnored() }
+                    armed =
+                        synchronized(replies) {
+                            gate.takeForRecognition(ticketId).also { if (it == null) markIgnored() }
+                        }
                 }
-                if (armed.isImmediateInput) {
-                    log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=immediate-only")
-                    return markIgnored()
+                if (armed == null) {
+                    if (!idleAtArrival || versionAtArrival != revokeVersion.get()) return
+                    if (!idleForPermissionHint()) return
+                    if (!gate.isUnarmedForRecognition(ticketId)) return
+                    if (source == null || !canHintForProjection(source)) return
+                    if (recognitionSeen) return
+                    recognitionSeen = true
+                    lastPermissionHintMs?.let { if (requestedAtMs - it < PERMISSION_HINT_INTERVAL_MS) return }
+                    lastPermissionHintMs = requestedAtMs
+                } else {
+                    // 单轮票在预检前已经消费，期间的重复请求也属于本轮。
+                    unarmedRequestMs = null
+                    recognitionSeen = true
+                    if (armed.isImmediateInput) {
+                        log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=immediate-only")
+                        return markIgnored()
+                    }
+                    if (rejectDisabled107(armed, "0x10024")) return markIgnored()
+                    if (activeMode != null || awaitingAnswer()) {
+                        log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=busy")
+                        return markIgnored()
+                    }
+                    permission?.starting = true
+                    voiceModuleTracker.reset()
                 }
-                if (rejectDisabled107(armed, "0x10024")) return markIgnored()
-                if (activeMode != null || awaitingAnswer()) {
-                    log("CAR-MIC: MIC_REQUEST mode=${armed.name} entry=0x10024 accepted=false reason=busy")
-                    return markIgnored()
-                }
-                permission?.starting = true
-                voiceModuleTracker.reset()
                 revokeVersion.get()
             }
+        if (armed == null) {
+            if (source != null && canHintForProjection(source)) {
+                log("CAR-MIC: MIC_REQUEST entry=0x10024 accepted=false reason=no-permission")
+                onMicPermissionNeeded(source)
+            }
+            return
+        }
         if (permission != null) {
             startSessionInput(permission, expectedRevoke, requestedAtMs)
         } else {
@@ -769,10 +843,17 @@ internal class CarMicExperimentController(
         synchronized(lock) {
             if (source != null && source !== carLife()) return
             if (modules != null) {
-                sessionVoiceModule.onModuleStatus(modules)
+                // 无模块起始的请求只保护 2 秒，之后首次出现的 4=1 属于新一轮。
+                val waitingSince = unarmedRequestMs?.takeUnless { sessionVoiceModule.isActive() }
+                if (sessionVoiceModule.onModuleStatus(modules) ||
+                    (waitingSince != null && sessionVoiceModule.isActive() && nowMs() - waitingSince >= UNARMED_RETRY_MS)
+                ) {
+                    resetRecognitionLocked()
+                }
                 if (!voiceModuleTracker.onModuleStatus(modules)) return
             } else {
                 // 0x10023 已明确结束，后到的 4=0 不能再次结束同一轮。
+                resetRecognitionLocked()
                 sessionVoiceModule.reset()
                 voiceModuleTracker.reset()
             }
@@ -1201,6 +1282,7 @@ internal class CarMicExperimentController(
                 )
             activeMode = mode
             inputSession = session
+            sessionMicInput = session.takeIf { permission != null }
             if (live != null) replies.begin(runToken, mode)
             lastResult = "运行中 ${mode.label}"
         }
@@ -1273,6 +1355,7 @@ internal class CarMicExperimentController(
         synchronized(lock) {
             if (current && inputSession === session) {
                 inputSession = null
+                sessionMicInput = null
                 val mode = activeMode
                 if (mode?.inputRoute != null) {
                     val reason = info?.reason ?: "start-failed"
@@ -1307,8 +1390,8 @@ internal class CarMicExperimentController(
                 voiceModuleTracker.reset()
             }
         }
-        // 手动关闭或退出面板后也可能异步收到释放失败，警告独立于授权状态。
-        if (keepLease || (context.permission != null && sessionMic === context.permission)) onSessionMicChanged()
+        // 授权可能已撤销，释放结束后仍要刷新停麦状态或警告。
+        if (keepLease || (context.permission != null && finished != null)) onSessionMicChanged()
         finished?.let { (mode, result) -> notifyRunFinished(mode, result) }
     }
 
@@ -1342,6 +1425,8 @@ internal class CarMicExperimentController(
         private const val FRAME_INTERVAL_MS = 32L
         private const val CALL_MONITOR_INTERVAL_MS = 250L
         private const val VOICE_KEY_WAIT_MS = 2_000L
+        private const val UNARMED_RETRY_MS = 2_000L
+        private const val PERMISSION_HINT_INTERVAL_MS = 5_000L
         private const val WRITER_STOP_WAIT_MS = MicVoiceWriter.WRITE_TIMEOUT_MS + 500L
     }
 }

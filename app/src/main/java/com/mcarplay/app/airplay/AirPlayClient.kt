@@ -140,6 +140,10 @@ class AirPlayClient(
     @Volatile
     private var cipher: ControlCipher? = null
 
+    @Volatile
+    internal var verifiedReceiverBinding: String? = null
+        private set
+
     /** 握手阶段缓存的 /info（音频协商用：audioType/格式/延迟按车机声明选）。 */
     @Volatile
     private var negotiatedInfo: Map<*, *>? = null
@@ -465,6 +469,7 @@ class AirPlayClient(
             synchronized(this) {
                 if (cancelled || !isSessionAlive(epoch) || socket !== client) return failed("已取消（控制连接已失效）")
                 recoveryBindingCurrent = isBindingCurrent
+                verifiedReceiverBinding = ReceiverPairingStore.verifiedBinding(target.observation?.binding, remembered.publicKey)
                 cipher = ControlCipher(keys.phoneReadKey, keys.phoneWriteKey)
             }
             milestone(ConnectionMilestone.PAIR_VERIFY, "savedTrust=true")
@@ -538,11 +543,14 @@ class AirPlayClient(
                         onSetupComplete = { milestone(ConnectionMilestone.PAIR_SETUP) },
                     )
                 val remembered = pairings.load(pairingEndpoint, identity.pairingId)
-                val result = handshake.run(remembered, pairingEndpoint.publicKey?.let(::hexToBytes))
+                val advertisedKey = pairingEndpoint.publicKey?.let(::hexToBytes)
+                val result = handshake.run(remembered, advertisedKey)
                 if (cancelled) return null
                 result.receiver?.let { pairings.save(pairingEndpoint, identity.pairingId, it) }
                 val keys = result.keys
                 // pair-verify 之后双方立即启用加密（接收端在 M4 应答后开启）
+                verifiedReceiverBinding =
+                    ReceiverPairingStore.verifiedBinding(pairingEndpoint.observation?.binding, result.receiver?.publicKey ?: advertisedKey)
                 cipher = ControlCipher(keys.phoneReadKey, keys.phoneWriteKey)
                 log("AIRPLAY: 控制通道加密已启用")
                 milestone(ConnectionMilestone.PAIR_VERIFY, "savedTrust=${remembered != null}")
@@ -831,6 +839,7 @@ class AirPlayClient(
             activeAddress = null
             // 新连接总是从明文开始；旧 cipher 不得带到新连接。
             cipher = null
+            verifiedReceiverBinding = null
             withRtspWriteLock {
                 readerSocket = null
                 readerThread = null

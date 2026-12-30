@@ -18,7 +18,10 @@ class DiagnosticRedactorTest {
                 "possibleOverlap=true ignoredRequests=2 firstIgnoredRequestMs=3495"
         val action = "EVENT: requestSiri action=3 sequence=1 elapsedMs=3419 sawAction2=true"
         val key = "MIC_KEY sequence=1 result=sent key=0x21"
-        val details = listOf(session, rejected, action, key, reply, line, counters).joinToString("\n")
+        val consent = "MIC_CONSENT action=manual remember=true"
+        val check = "MIC_CHECK step=4 item=wheel_short result=no_ui"
+        val ignored = "MIC_REQUEST entry=0x10024 accepted=false reason=no-permission"
+        val details = listOf(session, rejected, action, key, reply, line, counters, consent, check, ignored).joinToString("\n")
         val safe = DiagnosticRedactor().redact("$details connId=4938234 streamConnectionID=6117734")
         assertEquals("$details connId=<redacted> streamConnectionID=<redacted>", safe)
     }
