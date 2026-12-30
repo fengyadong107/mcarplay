@@ -303,8 +303,10 @@ still-redacted recent runtime history.
 - The optional parked check records each user selection immediately as `MIC_CHECK`
   with `step`, `item` and `result`. Steps 1–3 cover screen taps, 4–6 cover
   steering wheel presses and 7–8 cover manual deactivation and reactivation.
-  Early exit records `event=ended completed=N`. Completion and early exit export
-  a local support report. These answers do not prove audio origin or button source.
+  Early exit records `event=ended completed=N answered=A skipped=S`. The existing
+  `completed` count includes answered and skipped steps (`N = A + S`). It excludes
+  the current unanswered step. Completion and early exit export a local support
+  report. These answers do not prove audio origin or button source.
 - The separate single-use panel offers `C_100` (live uplink), `A1`
   (fixed weather phrase) and `B0_100` (capture only). Type 107 is disabled. Correlate
   `CAR-MIC:` lines by local `round` within the same process. On input lines,

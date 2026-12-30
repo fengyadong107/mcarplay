@@ -60,6 +60,7 @@ internal class MicFieldCheck(
     }
 
     private var current: Page? = null
+    private var skipped = 0
     private var nextTapMs = 0L
     val inProgress: Boolean get() = current != null
 
@@ -76,11 +77,13 @@ internal class MicFieldCheck(
         val index = page.step.ordinal
         if (answer == null) {
             current = null
-            log("CAR-MIC: MIC_CHECK event=ended completed=$index")
+            log("CAR-MIC: MIC_CHECK event=ended completed=$index answered=${index - skipped} skipped=$skipped")
         } else {
+            if (answer == Answer.SKIPPED) skipped++
             current = Step.entries.getOrNull(index + 1)?.let(::Page)
             log("CAR-MIC: MIC_CHECK step=${index + 1} item=${page.step.name.lowercase()} result=${answer.name.lowercase()}")
         }
+        if (current == null) skipped = 0
         return true
     }
 

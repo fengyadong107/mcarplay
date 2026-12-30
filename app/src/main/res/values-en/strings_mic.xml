@@ -28,7 +28,7 @@
     <string name="session_car_mic_saved">Saved. Standby will start when this car reconnects.</string>
     <string name="session_car_mic_forget">Forget auto standby</string>
     <string name="session_car_mic_forgotten">Automatic standby cleared. Current mic state unchanged.</string>
-    <string name="session_car_mic_request_hint">Car mic off. When parked, tap Enable car mic on the phone and try again.</string>
+    <string name="session_car_mic_request_hint">Car mic off. When parked, tap Enable car mic on your phone. Retry once the voice screen closes.</string>
     <string name="session_car_mic_check">Parked check</string>
     <string name="session_car_mic_check_resume">Resume parked check</string>
     <string name="session_car_mic_check_first">Park and enable the car mic at the top right. Start when it is ready.</string>

@@ -33,7 +33,10 @@ class MicFieldCheckTest {
             assertEquals("CAR-MIC: MIC_CHECK step=${index + 1} item=$expected", logs.last())
             assertEquals(index != rounds.lastIndex, check.inProgress)
         }
-        assertEquals(Step.SCREEN_WEATHER, check.resume().step)
+        val restart = check.resume()
+        assertEquals(Step.SCREEN_WEATHER, restart.step)
+        assertTrue(check.record(restart, null, 8_000L))
+        assertEquals("CAR-MIC: MIC_CHECK event=ended completed=0 answered=0 skipped=0", logs.last())
     }
 
     @Test
@@ -51,10 +54,29 @@ class MicFieldCheckTest {
         assertEquals(1, logs.size)
         assertTrue(check.record(next, null, 1_000L))
         assertFalse(check.inProgress)
-        assertEquals("CAR-MIC: MIC_CHECK event=ended completed=1", logs.last())
+        assertEquals("CAR-MIC: MIC_CHECK event=ended completed=1 answered=1 skipped=0", logs.last())
         assertFalse(check.record(next, null, 2_000L))
         assertEquals(2, logs.size)
         assertEquals(Step.SCREEN_WEATHER, check.resume().step)
+    }
+
+    @Test
+    fun earlyEndCountsOnlyAcceptedAnswersAndSkipsAcrossResumeThenResets() {
+        assertTrue(check.record(check.resume(), Answer.SKIPPED, 0L))
+        val paused = check.resume()
+        assertFalse(check.record(paused, Answer.SKIPPED, 499L))
+        val resumed = check.resume()
+        assertEquals(Step.SCREEN_TIME, resumed.step)
+        assertFalse(check.record(paused, Answer.SKIPPED, 500L))
+        assertTrue(check.record(resumed, Answer.NO_REPLY, 500L))
+        assertTrue(check.record(check.resume(), Answer.SKIPPED, 1_000L))
+        assertTrue(check.record(check.resume(), null, 1_500L))
+        assertEquals(4, logs.size)
+        assertEquals("CAR-MIC: MIC_CHECK event=ended completed=3 answered=1 skipped=2", logs.last())
+
+        assertTrue(check.record(check.resume(), Answer.SKIPPED, 2_000L))
+        assertTrue(check.record(check.resume(), null, 2_500L))
+        assertEquals("CAR-MIC: MIC_CHECK event=ended completed=1 answered=0 skipped=1", logs.last())
     }
 
     @Test

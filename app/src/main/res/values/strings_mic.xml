@@ -28,7 +28,7 @@
     <string name="session_car_mic_saved">已记住此车，下次投屏自动待命。</string>
     <string name="session_car_mic_forget">取消下次自动待命</string>
     <string name="session_car_mic_forgotten">已取消自动待命，当前开关状态不变。</string>
-    <string name="session_car_mic_request_hint">车机请求语音，麦克风未开启。请驻车后在手机主页点「开启车机麦」，再试一次。</string>
+    <string name="session_car_mic_request_hint">车机麦未开启。驻车后在手机主页点「开启车机麦」，等语音界面退出后再试。</string>
     <string name="session_car_mic_check">驻车验证</string>
     <string name="session_car_mic_check_resume">继续驻车验证</string>
     <string name="session_car_mic_check_first">请先驻车，点右上角「开启车机麦」，等到待命后再开始验证。</string>

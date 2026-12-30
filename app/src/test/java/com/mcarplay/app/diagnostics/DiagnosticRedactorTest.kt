@@ -20,8 +20,9 @@ class DiagnosticRedactorTest {
         val key = "MIC_KEY sequence=1 result=sent key=0x21"
         val consent = "MIC_CONSENT action=manual remember=true"
         val check = "MIC_CHECK step=4 item=wheel_short result=no_ui"
+        val ended = "MIC_CHECK event=ended completed=4 answered=3 skipped=1"
         val ignored = "MIC_REQUEST entry=0x10024 accepted=false reason=no-permission"
-        val details = listOf(session, rejected, action, key, reply, line, counters, consent, check, ignored).joinToString("\n")
+        val details = listOf(session, rejected, action, key, reply, line, counters, consent, check, ended, ignored).joinToString("\n")
         val safe = DiagnosticRedactor().redact("$details connId=4938234 streamConnectionID=6117734")
         assertEquals("$details connId=<redacted> streamConnectionID=<redacted>", safe)
     }

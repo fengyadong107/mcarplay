@@ -124,6 +124,7 @@ test('keeps microphone results but hides legacy stream identifiers', () => {
     'MIC_SESSION enabled=false reason=network-mismatch action=enable-rejected',
     'MIC_CONSENT action=manual remember=true',
     'MIC_CHECK step=4 item=wheel_short result=no_ui',
+    'MIC_CHECK event=ended completed=4 answered=3 skipped=1',
     'MIC_REQUEST entry=0x10024 accepted=false reason=no-permission',
     'EVENT: requestSiri action=3 sequence=1 elapsedMs=3419 sawAction2=true',
     'MIC_KEY sequence=1 result=sent key=0x21',
